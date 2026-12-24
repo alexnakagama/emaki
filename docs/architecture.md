@@ -1,7 +1,8 @@
 # Architecture
 
-> Planned design. Only `layout`, `term` and `server` without its socket exist so far;
-> create each other module when it has real code, and update this page as it lands.
+> Design, partly built. One session with one workspace of side-by-side columns runs, and
+> can be detached from and reattached to. Workspaces, stacked panes, animation and
+> configuration are planned. Update this page as they land.
 
 ## Layout model
 
@@ -17,6 +18,15 @@ One binary, two roles, talking over a Unix domain socket:
 
 - **Server**: owns PTYs, terminal state, layout and scrollback. Survives client exit.
 - **Client**: puts the host terminal in raw mode, forwards input, writes the frames it receives.
+
+[ADR 0011](decisions/0011-client-and-socket.md) covers how the client finds or starts the
+server, where the socket is and how they talk.
+
+## Keys
+
+After the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
+column, `x` closes it, `h` and `l` move the focus, `r` cycles the width presets, `-` and
+`=` shrink and grow the column, and `d` detaches.
 
 ## Server threads
 
@@ -64,8 +74,8 @@ colour, palette changes and replies to colour or pixel-size queries.
 
 `server::runtime` runs the core thread, which receives the events and carries out the
 effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
-`Server::attach` an in-memory `Client` that stands in for the socket. There is one client
-at a time.
+`Server::attach` an in-memory `Client`, which `server::socket` connects to a client
+process. There is one client at a time. `server::daemon` is the server process.
 
 ## Rendering
 
@@ -86,9 +96,9 @@ and sends the client its frames. The next frame waits for the client's ack
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: columns, focus, widths, viewport (exists)  |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
-| `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing) and `runtime` (threads); sockets to come |
-| `client`   | Raw mode, input forwarding, writing frames                           |
-| `protocol` | Length-prefixed messages between client and server, version-checked  |
+| `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
+| `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |
+| `protocol` | Length-prefixed, version-checked messages and the socket directory (exists) |
 
 ## Data flow
 
@@ -112,6 +122,5 @@ and sends the client its frames. The next frame waits for the client's ack
 ## Open questions
 
 - TODO(verify): thread and PTY behaviour on macOS; only Linux was measured.
-- TODO(verify): default scrollback size.
-- TODO(verify): encoding of `protocol` control messages.
-- TODO(verify): behaviour when clients of different sizes attach to one session. Until then, they share one size and viewport.
+- TODO(verify): default scrollback size. Panes keep 10,000 lines, but cannot be scrolled yet.
+- TODO(verify): whether several clients may attach to one session. For now a new one replaces the old.

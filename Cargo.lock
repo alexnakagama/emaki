@@ -93,6 +93,7 @@ dependencies = [
  "alacritty_terminal",
  "polling",
  "rustix",
+ "signal-hook",
 ]
 
 [[package]]

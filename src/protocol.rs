@@ -1,0 +1,276 @@
+//! Messages between a client and the server over their socket. Each is a `u32`
+//! little-endian payload length, a `u8` tag and the payload.
+
+pub mod dir;
+
+use std::io::{self, Read, Write};
+
+use crate::term::Size;
+
+/// The version of this protocol. Both ends must have the same one.
+pub const VERSION: u32 = 1;
+
+/// The name of the server's socket in [`dir::runtime_dir`].
+pub const SOCKET: &str = "socket";
+
+/// The largest payload either end sends or accepts.
+const MAX_PAYLOAD: usize = 16 << 20;
+
+/// What a client tells the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientMsg {
+    /// The first message: the client's version and its terminal's size.
+    Hello { version: u32, size: Size },
+    /// Bytes read from the client's terminal.
+    Input(Vec<u8>),
+    /// The client's terminal has this size now.
+    Resize(Size),
+    /// The last frame was written, so the next one can be sent.
+    Ack,
+}
+
+/// What the server tells a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerMsg {
+    /// The first message: the server's version.
+    Version(u32),
+    /// Bytes to write to the client's terminal.
+    Frame(Vec<u8>),
+    /// The client was let go; the session goes on.
+    Detached,
+    /// The session has ended.
+    Exited,
+}
+
+impl ClientMsg {
+    pub fn write(&self, to: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Hello { version, size } => {
+                let mut payload = version.to_le_bytes().to_vec();
+                payload.extend(encode_size(*size));
+                write_message(to, 0, &payload)
+            }
+            Self::Input(bytes) => write_message(to, 1, bytes),
+            Self::Resize(size) => write_message(to, 2, &encode_size(*size)),
+            Self::Ack => write_message(to, 3, &[]),
+        }
+    }
+
+    /// Returns `None` if the stream ended between two messages.
+    pub fn read(from: &mut impl Read) -> io::Result<Option<Self>> {
+        let Some((tag, payload)) = read_message(from)? else {
+            return Ok(None);
+        };
+        let message = match tag {
+            0 => {
+                let [a, b, c, d, size @ ..] = exact::<8>(&payload)?;
+                Self::Hello {
+                    version: u32::from_le_bytes([a, b, c, d]),
+                    size: decode_size(size),
+                }
+            }
+            1 => Self::Input(payload),
+            2 => Self::Resize(decode_size(exact(&payload)?)),
+            3 => {
+                let [] = exact(&payload)?;
+                Self::Ack
+            }
+            _ => return Err(invalid("unknown message tag")),
+        };
+        Ok(Some(message))
+    }
+}
+
+impl ServerMsg {
+    pub fn write(&self, to: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Version(version) => write_message(to, 0, &version.to_le_bytes()),
+            Self::Frame(bytes) => write_message(to, 1, bytes),
+            Self::Detached => write_message(to, 2, &[]),
+            Self::Exited => write_message(to, 3, &[]),
+        }
+    }
+
+    /// Returns `None` if the stream ended between two messages.
+    pub fn read(from: &mut impl Read) -> io::Result<Option<Self>> {
+        let Some((tag, payload)) = read_message(from)? else {
+            return Ok(None);
+        };
+        let message = match tag {
+            0 => Self::Version(u32::from_le_bytes(exact(&payload)?)),
+            1 => Self::Frame(payload),
+            2 => {
+                let [] = exact(&payload)?;
+                Self::Detached
+            }
+            3 => {
+                let [] = exact(&payload)?;
+                Self::Exited
+            }
+            _ => return Err(invalid("unknown message tag")),
+        };
+        Ok(Some(message))
+    }
+}
+
+/// Writes one message with a single `write_all`.
+fn write_message(to: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(invalid("message too long"));
+    }
+    let mut message = Vec::with_capacity(5 + payload.len());
+    // Fits: at most `MAX_PAYLOAD`.
+    message.extend((payload.len() as u32).to_le_bytes());
+    message.push(tag);
+    message.extend_from_slice(payload);
+    to.write_all(&message)
+}
+
+fn read_message(from: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut header = [0; 5];
+    // The first byte is read alone, to tell a clean end from a cut message.
+    loop {
+        match from.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    from.read_exact(&mut header[1..])?;
+    let [a, b, c, d, tag] = header;
+    let len = u32::from_le_bytes([a, b, c, d]) as usize;
+    if len > MAX_PAYLOAD {
+        return Err(invalid("message too long"));
+    }
+    let mut payload = vec![0; len];
+    from.read_exact(&mut payload)?;
+    Ok(Some((tag, payload)))
+}
+
+fn encode_size(size: Size) -> [u8; 4] {
+    let [a, b] = size.cols.to_le_bytes();
+    let [c, d] = size.rows.to_le_bytes();
+    [a, b, c, d]
+}
+
+fn decode_size([a, b, c, d]: [u8; 4]) -> Size {
+    Size {
+        cols: u16::from_le_bytes([a, b]),
+        rows: u16::from_le_bytes([c, d]),
+    }
+}
+
+/// The payload of a message whose length is fixed.
+fn exact<const N: usize>(payload: &[u8]) -> io::Result<[u8; N]> {
+    payload
+        .try_into()
+        .map_err(|_| invalid("wrong message length"))
+}
+
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::*;
+
+    const SIZE: Size = Size {
+        cols: 300,
+        rows: 50,
+    };
+
+    fn kind<T: std::fmt::Debug>(result: io::Result<T>) -> ErrorKind {
+        result.unwrap_err().kind()
+    }
+
+    #[test]
+    fn client_messages_survive_the_round_trip() {
+        let messages = [
+            ClientMsg::Hello {
+                version: VERSION,
+                size: SIZE,
+            },
+            ClientMsg::Input(b"hello\r".to_vec()),
+            ClientMsg::Resize(SIZE),
+            ClientMsg::Ack,
+        ];
+        let mut stream = Vec::new();
+        for message in &messages {
+            message.write(&mut stream).unwrap();
+        }
+        let mut from = stream.as_slice();
+        for message in messages {
+            assert_eq!(ClientMsg::read(&mut from).unwrap(), Some(message));
+        }
+        assert_eq!(ClientMsg::read(&mut from).unwrap(), None);
+    }
+
+    #[test]
+    fn server_messages_survive_the_round_trip() {
+        let messages = [
+            ServerMsg::Version(VERSION),
+            ServerMsg::Frame(b"\x1b[H".to_vec()),
+            ServerMsg::Detached,
+            ServerMsg::Exited,
+        ];
+        let mut stream = Vec::new();
+        for message in &messages {
+            message.write(&mut stream).unwrap();
+        }
+        let mut from = stream.as_slice();
+        for message in messages {
+            assert_eq!(ServerMsg::read(&mut from).unwrap(), Some(message));
+        }
+        assert_eq!(ServerMsg::read(&mut from).unwrap(), None);
+    }
+
+    #[test]
+    fn a_cut_message_is_not_a_clean_end() {
+        let mut stream = Vec::new();
+        ClientMsg::Resize(SIZE).write(&mut stream).unwrap();
+        for len in 1..stream.len() {
+            let read = ClientMsg::read(&mut &stream[..len]);
+            assert_eq!(kind(read), ErrorKind::UnexpectedEof, "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn unknown_tags_are_refused() {
+        let stream = [0, 0, 0, 0, 9];
+        assert_eq!(
+            kind(ClientMsg::read(&mut &stream[..])),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            kind(ServerMsg::read(&mut &stream[..])),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn wrong_lengths_are_refused() {
+        // One byte for an `Ack` or a `Detached`, which take none.
+        let stream = [1, 0, 0, 0, 3, 0];
+        assert_eq!(
+            kind(ClientMsg::read(&mut &stream[..])),
+            ErrorKind::InvalidData
+        );
+        let stream = [1, 0, 0, 0, 2, 0];
+        assert_eq!(
+            kind(ServerMsg::read(&mut &stream[..])),
+            ErrorKind::InvalidData
+        );
+        // Refused from the header, before anything is allocated or read.
+        let stream = [255, 255, 255, 255, 1];
+        assert_eq!(
+            kind(ClientMsg::read(&mut &stream[..])),
+            ErrorKind::InvalidData
+        );
+        let frame = ServerMsg::Frame(vec![0; MAX_PAYLOAD + 1]);
+        assert_eq!(kind(frame.write(&mut Vec::new())), ErrorKind::InvalidData);
+    }
+}

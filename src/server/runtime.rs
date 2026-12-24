@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ enum CoreMsg {
 pub struct Server {
     core: Sender<CoreMsg>,
     render: Sender<RenderMsg>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
     /// The id of the next client to attach.
     next_client: AtomicU64,
 }
@@ -42,16 +43,20 @@ impl Server {
         // Fails only if the session has ended, which drops the sender.
         let _ = self.core.send(CoreMsg::Attach(id, size, sender));
         Client {
-            id,
-            core: self.core.clone(),
-            render: self.render.clone(),
+            input: ClientInput {
+                id,
+                core: self.core.clone(),
+                render: self.render.clone(),
+            },
             messages,
         }
     }
 
     /// Blocks until the session ends.
-    pub fn wait(mut self) {
-        for thread in self.threads.drain(..) {
+    pub fn wait(&self) {
+        // Held while joining, so that every caller blocks until the end.
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+        for thread in threads.drain(..) {
             // A panic has already been reported by the thread itself.
             let _ = thread.join();
         }
@@ -67,14 +72,48 @@ impl Drop for Server {
 
 /// One client of the session. Dropping it detaches.
 pub struct Client {
-    id: ClientId,
-    core: Sender<CoreMsg>,
-    render: Sender<RenderMsg>,
+    input: ClientInput,
     messages: Receiver<ToClient>,
 }
 
-// Sends fail only once the session has ended, which `recv_timeout` reports.
 impl Client {
+    /// Sends bytes read from the client's terminal.
+    pub fn input(&self, bytes: Vec<u8>) {
+        self.input.input(bytes);
+    }
+
+    /// Tells the session that the client's terminal has this size now.
+    pub fn resize(&self, size: Size) {
+        self.input.resize(size);
+    }
+
+    /// Says that the last frame was written, so the next one can be sent.
+    pub fn ack(&self) {
+        self.input.ack();
+    }
+
+    /// Waits for what the session sends next. It is disconnected after
+    /// [`ToClient::Detached`] or [`ToClient::Exited`].
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ToClient, RecvTimeoutError> {
+        self.messages.recv_timeout(timeout)
+    }
+
+    /// Separates sending from receiving, for one thread each. The client is
+    /// detached when the [`ClientInput`] is dropped.
+    pub fn split(self) -> (ClientInput, Receiver<ToClient>) {
+        (self.input, self.messages)
+    }
+}
+
+/// The sending half of a [`Client`]. Dropping it detaches.
+pub struct ClientInput {
+    id: ClientId,
+    core: Sender<CoreMsg>,
+    render: Sender<RenderMsg>,
+}
+
+// Sends fail only once the session has ended, which the receiving half reports.
+impl ClientInput {
     /// Sends bytes read from the client's terminal.
     pub fn input(&self, bytes: Vec<u8>) {
         let _ = self.core.send(CoreMsg::Input(self.id, bytes));
@@ -89,15 +128,9 @@ impl Client {
     pub fn ack(&self) {
         let _ = self.render.send(RenderMsg::Ack(self.id));
     }
-
-    /// Waits for what the session sends next. It is disconnected after
-    /// [`ToClient::Detached`] or [`ToClient::Exited`].
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<ToClient, RecvTimeoutError> {
-        self.messages.recv_timeout(timeout)
-    }
 }
 
-impl Drop for Client {
+impl Drop for ClientInput {
     fn drop(&mut self) {
         let _ = self.core.send(CoreMsg::Detach(self.id));
     }
@@ -126,7 +159,7 @@ pub fn start(options: PaneOptions, size: Size) -> io::Result<Server> {
     Ok(Server {
         core,
         render,
-        threads: vec![core_thread, render_thread],
+        threads: Mutex::new(vec![core_thread, render_thread]),
         next_client: AtomicU64::new(0),
     })
 }
@@ -401,6 +434,22 @@ mod tests {
         drop(third);
         Term::attach(&server).wait_for("marker");
 
+        drop(server);
+    }
+
+    #[test]
+    fn a_split_client_detaches_when_its_input_is_dropped() {
+        let (server, term) = answering();
+        let (input, messages) = term.client.split();
+        input.input(b"hello\r".to_vec());
+        input.resize(VIEW);
+        drop(input);
+        loop {
+            match messages.recv_timeout(TIMEOUT).expect("no message") {
+                ToClient::Frame(_) => {}
+                last => break assert_eq!(last, ToClient::Detached),
+            }
+        }
         drop(server);
     }
 

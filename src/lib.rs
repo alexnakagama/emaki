@@ -2,6 +2,8 @@
 //!
 //! See `docs/architecture.md` for the planned modules.
 
+pub mod client;
 pub mod layout;
+pub mod protocol;
 pub mod server;
 pub mod term;

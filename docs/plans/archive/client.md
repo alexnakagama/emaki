@@ -1,3 +1,5 @@
+Status: done 2026-12-24
+
 # Client, socket and protocol
 
 **Goal:** `emaki` attaches to the background session, starting it first if needed. `Ctrl-b d` detaches, and running `emaki` again reattaches.
