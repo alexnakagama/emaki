@@ -1,0 +1,21 @@
+[package]
+name = "emaki-mux"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal multiplexer with niri-style scrollable tiling"
+license = "MIT OR Apache-2.0"
+readme = false
+keywords = ["terminal", "multiplexer", "tiling", "tmux"]
+categories = ["command-line-utilities"]
+
+# The crates.io name `emaki` belongs to an unrelated project, so only the
+# package is called `emaki-mux`; the library and binary are both `emaki`.
+[lib]
+name = "emaki"
+path = "src/lib.rs"
+
+[[bin]]
+name = "emaki"
+path = "src/main.rs"
+
+[dependencies]
