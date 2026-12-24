@@ -1,0 +1,378 @@
+//! The user's `config.toml`, read when a server starts.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
+
+use crate::layout::Width;
+use crate::server::core::{Bindings, Command, Key, Settings};
+
+/// Lines of history kept for each pane unless the file says otherwise.
+const SCROLLBACK: usize = 10_000;
+
+/// The most lines of history that can be asked for.
+const MAX_SCROLLBACK: usize = 1_000_000;
+
+/// What the file chooses, with the defaults for what it leaves out.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub settings: Settings,
+    /// Lines of history kept for each pane.
+    pub scrollback: usize,
+    /// Program and arguments for new panes; `None` runs the user's shell.
+    pub shell: Option<(String, Vec<String>)>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            settings: Settings::default(),
+            scrollback: SCROLLBACK,
+            shell: None,
+        }
+    }
+}
+
+/// Reads the user's file; without one, everything is the default. Errors start
+/// with the file's path.
+pub fn load() -> io::Result<Config> {
+    match location(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    ) {
+        Some(path) => read(&path, std::env::var_os("PATH").as_deref()),
+        None => Ok(Config::default()),
+    }
+}
+
+/// `emaki/config.toml` in `$XDG_CONFIG_HOME`, else in `$HOME/.config`.
+fn location(config: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    // A relative path would name another file from another directory.
+    let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+    let dir = absolute(config).or_else(|| Some(absolute(home)?.join(".config")))?;
+    Some(dir.join("emaki/config.toml"))
+}
+
+/// Reads the file at `path`, looking for its shell in `search`, a `PATH`.
+fn read(path: &Path, search: Option<&OsStr>) -> io::Result<Config> {
+    let at = |kind, error: &dyn fmt::Display| {
+        io::Error::new(kind, format!("{}: {error}", path.display()))
+    };
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(error) => return Err(at(error.kind(), &error)),
+    };
+    let invalid = |error: String| at(io::ErrorKind::InvalidData, &error);
+    let config = parse(&text).map_err(invalid)?;
+    if let Some((program, _)) = &config.shell {
+        check_program(program, search).map_err(invalid)?;
+    }
+    Ok(config)
+}
+
+/// Checks that there is a file to run: a pane whose shell cannot start only
+/// shows that it has exited.
+fn check_program(program: &str, search: Option<&OsStr>) -> Result<(), String> {
+    let path = Path::new(program);
+    let found = if path.is_absolute() {
+        path.is_file()
+    } else {
+        // A name with a `/` in it is not looked for on `PATH`.
+        !program.is_empty()
+            && !program.contains('/')
+            && search
+                .is_some_and(|dirs| std::env::split_paths(dirs).any(|d| d.join(path).is_file()))
+    };
+    if found {
+        Ok(())
+    } else {
+        Err(format!(
+            "shell `{program}` is neither an absolute path to a file nor a program on PATH"
+        ))
+    }
+}
+
+/// Reads the file's text. The shell is not looked for.
+fn parse(text: &str) -> Result<Config, String> {
+    let file: File = toml::from_str(text).map_err(|error| error.to_string())?;
+    let defaults = Config::default();
+    let prefix = file.prefix.map_or(Key::Char('\x02'), |key| key.0);
+    let changes = file.keys.into_iter().map(|(key, bound)| (key.0, bound.0));
+    Ok(Config {
+        settings: Settings {
+            bindings: Bindings::new(prefix, changes)?,
+            column_width: file
+                .column_width
+                .map_or(defaults.settings.column_width, |width| width.0),
+            resize_step: file
+                .resize_step
+                .map_or(defaults.settings.resize_step, |step| step.0),
+        },
+        scrollback: file.scrollback.map_or(defaults.scrollback, |lines| lines.0),
+        shell: file.shell.map(|shell| (shell.0, shell.1)),
+    })
+}
+
+/// The file as it is written. Each value checks itself, so that its error
+/// points at its line.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct File {
+    prefix: Option<KeyName>,
+    scrollback: Option<Lines>,
+    shell: Option<Shell>,
+    column_width: Option<ColumnWidth>,
+    resize_step: Option<Step>,
+    #[serde(default)]
+    keys: BTreeMap<KeyName, Binding>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct KeyName(Key);
+
+impl<'de> Deserialize<'de> for KeyName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map(KeyName).map_err(de::Error::custom)
+    }
+}
+
+/// A command's name, or `none` to unbind the key.
+struct Binding(Option<Command>);
+
+impl<'de> Deserialize<'de> for Binding {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text == "none" {
+            return Ok(Binding(None));
+        }
+        text.parse()
+            .map(|command| Binding(Some(command)))
+            .map_err(de::Error::custom)
+    }
+}
+
+struct Lines(usize);
+
+impl<'de> Deserialize<'de> for Lines {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let lines = usize::deserialize(deserializer)?;
+        if lines > MAX_SCROLLBACK {
+            return Err(de::Error::custom(format!(
+                "scrollback is at most {MAX_SCROLLBACK} lines"
+            )));
+        }
+        Ok(Lines(lines))
+    }
+}
+
+struct Step(u8);
+
+impl<'de> Deserialize<'de> for Step {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u8::deserialize(deserializer)? {
+            0 => Err(de::Error::custom("resize-step is 1 to 255")),
+            step => Ok(Step(step)),
+        }
+    }
+}
+
+/// A program and its arguments.
+struct Shell(String, Vec<String>);
+
+impl<'de> Deserialize<'de> for Shell {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut words = Vec::<String>::deserialize(deserializer)?.into_iter();
+        let program = words
+            .next()
+            .ok_or_else(|| de::Error::custom("shell needs a program"))?;
+        Ok(Shell(program, words.collect()))
+    }
+}
+
+struct ColumnWidth(Width);
+
+impl<'de> Deserialize<'de> for ColumnWidth {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WidthVisitor).map(ColumnWidth)
+    }
+}
+
+struct WidthVisitor;
+
+impl Visitor<'_> for WidthVisitor {
+    type Value = Width;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("`one-third`, `half`, `two-thirds`, `full` or a number of cells from 1")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Width, E> {
+        match text {
+            "one-third" => Ok(Width::OneThird),
+            "half" => Ok(Width::Half),
+            "two-thirds" => Ok(Width::TwoThirds),
+            "full" => Ok(Width::Full),
+            _ => Err(E::invalid_value(de::Unexpected::Str(text), &self)),
+        }
+    }
+
+    fn visit_i64<E: de::Error>(self, number: i64) -> Result<Width, E> {
+        match u16::try_from(number) {
+            Ok(cells @ 1..) => Ok(Width::Cells(cells)),
+            _ => Err(E::invalid_value(de::Unexpected::Signed(number), &self)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(text: &str) -> String {
+        parse(text).unwrap_err()
+    }
+
+    #[test]
+    fn an_empty_file_is_the_default() {
+        let config = parse("").unwrap();
+        assert_eq!(config.settings, Settings::default());
+        assert_eq!(config.scrollback, 10_000);
+        assert_eq!(config.shell, None);
+    }
+
+    #[test]
+    fn every_field_is_read() {
+        let config = parse(
+            r#"
+            prefix = "ctrl-a"
+            scrollback = 500
+            shell = ["fish", "-l"]
+            column-width = "two-thirds"
+            resize-step = 8
+            [keys]
+            n = "open"
+            c = "none"
+            page-down = "workspace-2"
+            "#,
+        )
+        .unwrap();
+        let changes = [
+            (Key::Char('n'), Some(Command::Open)),
+            (Key::Char('c'), None),
+            (Key::PageDown, Some(Command::Workspace(1))),
+        ];
+        let expected = Settings {
+            bindings: Bindings::new(Key::Char('\x01'), changes).unwrap(),
+            column_width: Width::TwoThirds,
+            resize_step: 8,
+        };
+        assert_eq!(config.settings, expected);
+        assert_eq!(config.scrollback, 500);
+        assert_eq!(config.shell, Some(("fish".into(), vec!["-l".into()])));
+    }
+
+    #[test]
+    fn a_width_is_a_preset_or_cells() {
+        let cases = [
+            ("\"one-third\"", Width::OneThird),
+            ("\"half\"", Width::Half),
+            ("\"full\"", Width::Full),
+            ("40", Width::Cells(40)),
+        ];
+        for (value, width) in cases {
+            let config = parse(&format!("column-width = {value}")).unwrap();
+            assert_eq!(config.settings.column_width, width, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_bad_value_reports_its_line() {
+        let cases = [
+            ("\n[keys]\nesc = \"open\"", 3, "unknown key `esc`"),
+            ("\n[keys]\nn = \"opne\"", 3, "unknown command `opne`"),
+            ("\n\nscrolback = 1", 3, "unknown field `scrolback`"),
+            ("\nprefix = \"alt-a\"", 2, "unknown key `alt-a`"),
+            ("\nscrollback = 1000001", 2, "at most 1000000"),
+            ("\nresize-step = 0", 2, "1 to 255"),
+            ("\nresize-step = 256", 2, "256"),
+            ("\nshell = []", 2, "needs a program"),
+            ("\ncolumn-width = 0", 2, "number of cells"),
+            ("\ncolumn-width = \"third\"", 2, "one-third"),
+            ("\n[keys]\nn = \"open\"\nn = \"close\"", 4, "duplicate"),
+        ];
+        for (text, line, reason) in cases {
+            let error = error(text);
+            assert!(
+                error.contains(&format!("line {line},")),
+                "{text:?}: {error}"
+            );
+            assert!(error.contains(reason), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_bad_prefix_is_refused() {
+        assert!(error("prefix = \"a\"").contains("`ctrl-` key"));
+        let bound = "prefix = \"ctrl-a\"\n[keys]\nctrl-a = \"open\"";
+        assert!(error(bound).contains("cannot also be bound"));
+    }
+
+    #[test]
+    fn the_file_is_under_the_config_directory() {
+        let os = |text: &str| Some(OsString::from(text));
+        let cases = [
+            (os("/c"), os("/h"), Some("/c/emaki/config.toml")),
+            (None, os("/h"), Some("/h/.config/emaki/config.toml")),
+            (os(""), os("/h"), Some("/h/.config/emaki/config.toml")),
+            (os("c"), os("/h"), Some("/h/.config/emaki/config.toml")),
+            (os("/c"), None, Some("/c/emaki/config.toml")),
+            (None, os("h"), None),
+            (None, None, None),
+        ];
+        for (config, home, path) in cases {
+            assert_eq!(location(config, home), path.map(PathBuf::from));
+        }
+    }
+
+    #[test]
+    fn the_shell_must_be_a_file_to_run() {
+        let search = Some(OsStr::new("/nowhere:/bin"));
+        assert_eq!(check_program("sh", search), Ok(()));
+        assert_eq!(check_program("/bin/sh", None), Ok(()));
+        for program in ["", "/bin", "/nowhere/sh", "bin/sh", "no-such-shell"] {
+            let error = check_program(program, search).unwrap_err();
+            assert!(error.contains(&format!("`{program}`")), "{error}");
+        }
+        assert!(check_program("sh", None).is_err());
+    }
+
+    #[test]
+    fn errors_start_with_the_path() {
+        let path = std::env::temp_dir().join(format!("emaki-config-{}", std::process::id()));
+        let search = Some(OsStr::new("/bin"));
+        let failure = |text: &str| {
+            fs::write(&path, text).unwrap();
+            read(&path, search).unwrap_err().to_string()
+        };
+        let start = format!("{}: ", path.display());
+        for text in ["nope = 1", "shell = [\"no-such-shell\"]"] {
+            let error = failure(text);
+            assert!(error.starts_with(&start), "{error}");
+        }
+
+        fs::write(&path, "shell = [\"sh\"]").unwrap();
+        let config = read(&path, search).unwrap();
+        assert_eq!(config.shell, Some(("sh".into(), Vec::new())));
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read(&path, search).unwrap().scrollback, 10_000);
+    }
+}

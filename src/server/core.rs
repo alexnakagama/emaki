@@ -1,16 +1,35 @@
 //! The session: what client input and pane exits do to the panes. Pure: it
 //! returns [`Effect`]s for others to carry out.
 
+mod bindings;
 mod keys;
 
-use keys::{Action, Command, Keys};
+pub use bindings::{Bindings, Command, Key};
+use keys::{Action, Keys};
 
 use crate::layout::{PaneId, Width, Workspace, Workspaces};
 use crate::server::render::Scene;
 use crate::term::{Scroll, Size};
 
-/// Cells a column grows or shrinks by at a time.
-const WIDTH_STEP: i16 = 5;
+/// What the user can choose about a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub bindings: Bindings,
+    /// The width a new column opens at.
+    pub column_width: Width,
+    /// Cells a column grows or shrinks by at a time.
+    pub resize_step: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            bindings: Bindings::default(),
+            column_width: Width::Half,
+            resize_step: 5,
+        }
+    }
+}
 
 /// Something that happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +73,8 @@ pub enum Effect {
 pub struct State {
     workspaces: Workspaces,
     keys: Keys,
+    column_width: Width,
+    resize_step: u8,
     /// The id of the next pane to open.
     next: u64,
     /// The scene last sent to be drawn.
@@ -62,10 +83,12 @@ pub struct State {
 
 impl State {
     /// A session with one pane, and the effects that start it.
-    pub fn new(size: Size) -> (Self, Vec<Effect>) {
+    pub fn new(size: Size, settings: Settings) -> (Self, Vec<Effect>) {
         let mut state = Self {
             workspaces: Workspaces::new(size.cols, size.rows),
-            keys: Keys::default(),
+            keys: Keys::new(settings.bindings),
+            column_width: settings.column_width,
+            resize_step: settings.resize_step,
             next: 0,
             scene: Scene::default(),
         };
@@ -79,8 +102,9 @@ impl State {
     fn open(&mut self, effects: &mut Vec<Effect>) {
         let pane = PaneId(self.next);
         self.next += 1;
+        let width = self.column_width;
         self.workspaces
-            .change(|workspace| workspace.open(pane, Width::Half));
+            .change(|workspace| workspace.open(pane, width));
         effects.extend(
             sizes(&self.workspaces)
                 .find(|&(id, _)| id == pane)
@@ -123,12 +147,8 @@ impl State {
             Command::CycleWidth => self.resize(effects, |workspaces| {
                 workspaces.change(|workspace| workspace.cycle_width());
             }),
-            Command::Shrink => self.resize(effects, |workspaces| {
-                workspaces.change(|workspace| workspace.adjust_width(-WIDTH_STEP));
-            }),
-            Command::Grow => self.resize(effects, |workspaces| {
-                workspaces.change(|workspace| workspace.adjust_width(WIDTH_STEP));
-            }),
+            Command::Shrink => self.adjust_width(effects, -i16::from(self.resize_step)),
+            Command::Grow => self.adjust_width(effects, i16::from(self.resize_step)),
             Command::Detach => effects.push(Effect::Detach),
             Command::Scroll(scroll) => {
                 if let Some(pane) = self.workspaces.active().focused() {
@@ -136,6 +156,13 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Makes the focused column `cells` wider, or narrower if negative.
+    fn adjust_width(&mut self, effects: &mut Vec<Effect>, cells: i16) {
+        self.resize(effects, |workspaces| {
+            workspaces.change(|workspace| workspace.adjust_width(cells));
+        });
     }
 
     /// Removes `pane`, resizing those left in its column and ending the session
@@ -241,7 +268,7 @@ mod tests {
 
         #[test]
         fn starts_with_one_pane() {
-            let (state, effects) = State::new(VIEW);
+            let (state, effects) = State::new(VIEW, Settings::default());
             let spawn = Effect::Spawn {
                 pane: PaneId(0),
                 size: HALF,
@@ -251,7 +278,7 @@ mod tests {
 
         #[test]
         fn input_goes_to_the_focused_pane() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             let effects = update(&mut state, Event::Input(b"ls\r".to_vec()));
             let write = Effect::Write {
                 pane: PaneId(0),
@@ -262,7 +289,7 @@ mod tests {
 
         #[test]
         fn resizing_the_view_resizes_every_pane() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             for _ in 0..2 {
                 state.open(&mut Vec::new());
             }
@@ -282,7 +309,7 @@ mod tests {
 
         #[test]
         fn an_exited_pane_loses_its_column() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             state.open(&mut Vec::new());
             state.draw(&mut Vec::new());
             let effects = update(&mut state, Event::PaneExited(PaneId(0)));
@@ -292,7 +319,7 @@ mod tests {
 
         #[test]
         fn an_exit_out_of_view_draws_nothing() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             for _ in 0..3 {
                 state.open(&mut Vec::new());
             }
@@ -302,7 +329,7 @@ mod tests {
 
         #[test]
         fn the_last_exit_ends_the_session() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             let exited = Event::PaneExited(PaneId(0));
             assert_eq!(update(&mut state, exited.clone()), [Effect::Exit]);
             assert_eq!(update(&mut state, exited), []);
@@ -311,7 +338,7 @@ mod tests {
 
         #[test]
         fn an_empty_workspace_draws_no_panes() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             assert!(state.workspaces.switch_down());
             let mut effects = Vec::new();
             state.draw(&mut effects);
@@ -324,7 +351,7 @@ mod tests {
 
         #[test]
         fn an_unknown_pane_is_ignored() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             assert_eq!(update(&mut state, Event::PaneExited(PaneId(9))), []);
         }
     }
@@ -334,7 +361,7 @@ mod tests {
 
         /// A session that has read `input`, and the effects of reading it.
         fn after(input: &[u8]) -> (State, Vec<Effect>) {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             let effects = update(&mut state, Event::Input(input.to_vec()));
             (state, effects)
         }
@@ -391,7 +418,7 @@ mod tests {
 
         #[test]
         fn open_below_without_room_does_nothing() {
-            let (mut state, _) = State::new(Size { cols: 80, rows: 2 });
+            let (mut state, _) = State::new(Size { cols: 80, rows: 2 }, Settings::default());
             let effects = update(&mut state, Event::Input(b"\x02v".to_vec()));
             assert_eq!(effects, []);
             assert_eq!(state.next, 1);
@@ -490,6 +517,30 @@ mod tests {
         }
 
         #[test]
+        fn settings_give_the_keys_width_and_step() {
+            let settings = Settings {
+                bindings: Bindings::new(Key::Char('\x01'), []).unwrap(),
+                column_width: Width::Full,
+                resize_step: 10,
+            };
+            let (mut state, effects) = State::new(VIEW, settings);
+            let spawn = Effect::Spawn {
+                pane: PaneId(0),
+                size: VIEW,
+            };
+            assert_eq!(effects[0], spawn);
+            let cases: [(&[u8], u16); 2] = [(b"\x01-", 70), (b"\x01=", 80)];
+            for (input, cols) in cases {
+                let effects = update(&mut state, Event::Input(input.to_vec()));
+                let resize = Effect::Resize {
+                    pane: PaneId(0),
+                    size: Size { cols, rows: 24 },
+                };
+                assert_eq!(effects, [resize, drawn(&state)], "{input:?}");
+            }
+        }
+
+        #[test]
         fn detach_leaves_the_panes_running() {
             let (state, effects) = after(b"\x02d");
             assert_eq!(effects, [Effect::Detach]);
@@ -506,7 +557,7 @@ mod tests {
 
         /// A session with pane 0 above and pane 1 below, which is focused.
         fn two() -> State {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             read(&mut state, b"\x02J\x02c");
             state
         }
@@ -543,7 +594,7 @@ mod tests {
 
         #[test]
         fn typing_on_an_empty_workspace_is_dropped() {
-            let (mut state, _) = State::new(VIEW);
+            let (mut state, _) = State::new(VIEW, Settings::default());
             read(&mut state, b"\x02J");
             assert_eq!(read(&mut state, b"ls\r"), []);
         }
@@ -655,7 +706,7 @@ mod tests {
         events.extend([VIEW, Size { cols: 20, rows: 9 }, Size::default()].map(Event::Resize));
         events.extend([0, 1, 2].map(|pane| Event::PaneExited(PaneId(pane))));
 
-        let (state, effects) = State::new(VIEW);
+        let (state, effects) = State::new(VIEW, Settings::default());
         let mut model = Model::default();
         model.apply(&effects, &[]);
         model.check(&state, &[]);

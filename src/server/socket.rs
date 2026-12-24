@@ -124,6 +124,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
 
     use super::*;
+    use crate::server::core::Settings;
     use crate::server::runtime::start;
     use crate::term::testing::Host;
     use crate::term::{PaneOptions, Size};
@@ -148,7 +149,7 @@ mod tests {
                 env: Vec::new(),
                 scrollback: 100,
             };
-            let server = Arc::new(start(options, VIEW).unwrap());
+            let server = Arc::new(start(options, Settings::default(), VIEW).unwrap());
             let (done, returned) = channel();
             thread::spawn(move || done.send(serve(listener, server)));
             Self { path, returned }

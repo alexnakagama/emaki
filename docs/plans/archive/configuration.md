@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # Configuration
 **Goal:** Read `config.toml` when a server starts: prefix, prefix-mode bindings, scrollback, shell, default column width and resize step.
 **ADR:** builds on [0004](../../decisions/0004-prefix-keybindings.md) and [0009](../../decisions/0009-core-behaviour.md); new 0015 in the last task.

@@ -1,8 +1,8 @@
 # Architecture
 
 > Design, partly built. One session of workspaces, each a strip of columns of stacked panes,
-> runs and can be detached from and reattached to, and pane history can be read. Animation
-> and configuration are planned. Update this page as they land.
+> runs and can be detached from and reattached to, pane history can be read, and a file
+> configures it. Animation is planned. Update this page as it lands.
 
 ## Layout model
 
@@ -25,7 +25,7 @@ server, where the socket is and how they talk.
 
 ## Keys
 
-After the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
+By default, after the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
 column, `v` opens a pane below the focused one, `x` closes the focused pane, `h` and `l`
 move the focus between columns, `k` and `j` (or up and down) move it within a stack, `r`
 cycles the width presets, `-` and `=` shrink and grow the column, and `d` detaches. `K` and
@@ -34,7 +34,38 @@ move the focused column up or down a workspace. `[` enters scroll mode, which re
 focused pane's history, and `PageUp` enters it a page up.
 [ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave,
 [ADR 0013](decisions/0013-workspaces.md) how workspaces do, and
-[ADR 0014](decisions/0014-scrollback.md) scroll mode and its keys.
+[ADR 0014](decisions/0014-scrollback.md) scroll mode and its keys. The prefix and the keys
+after it can be [configured](#configuration); the keys of scroll mode cannot.
+
+## Configuration
+
+A server reads `$XDG_CONFIG_HOME/emaki/config.toml`, else `~/.config/emaki/config.toml`,
+when it starts ([ADR 0015](decisions/0015-configuration.md)). A running session ignores
+edits, and an error in the file stops a new one from starting. Every field is optional:
+
+```toml
+prefix = "ctrl-a"           # a ctrl- key; default "ctrl-b"
+scrollback = 20000          # lines per pane, at most 1000000; default 10000
+shell = ["bash", "-l"]      # program and arguments; default is your shell
+column-width = "two-thirds" # one-third, half (default), two-thirds, full, or cells
+resize-step = 10            # cells, 1 to 255; default 5
+
+[keys]                      # merged over the default keys
+n = "open"
+c = "none"                  # unbinds
+H = "shrink"
+L = "grow"
+"|" = "cycle-width"
+```
+
+A key is a printable character, `space`, `enter`, `tab`, `up`, `down`, `left`, `right`,
+`page-up`, `page-down`, `ctrl-a` to `ctrl-z` (`tab` and `enter` stand for `ctrl-i` and
+`ctrl-m`) or `ctrl-space`.
+
+The commands are `open`, `open-below`, `close`, `focus-left`, `focus-right`, `focus-up`,
+`focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
+`move-column-up`, `move-column-down`, `cycle-width`, `shrink`, `grow`, `detach`, `scroll`
+and `scroll-page-up`.
 
 ## Server threads
 
@@ -110,6 +141,7 @@ and sends the client its frames. The next frame waits for the client's ack
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
 | `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
 | `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |
+| `config`   | Reading and checking `config.toml` (exists)                          |
 | `protocol` | Length-prefixed, version-checked messages and the socket directory (exists) |
 
 ## Data flow
@@ -129,10 +161,11 @@ and sends the client its frames. The next frame waits for the client's ack
 1. One workspace: open, close, focus and resize columns; viewport follows focus, no animation. (done)
 2. Detach and reattach. (done)
 3. Stacked panes, then workspaces. (done)
-4. Animation and configuration.
+4. Animation and configuration. (configuration done)
 
 ## Open questions
 
 - TODO(verify): thread and PTY behaviour on macOS; only Linux was measured.
-- TODO(verify): default scrollback size. Panes keep 10,000 lines.
+- TODO(verify): whether 10,000 lines is the right default scrollback; its memory use was not
+  measured.
 - TODO(verify): whether several clients may attach to one session. For now a new one replaces the old.

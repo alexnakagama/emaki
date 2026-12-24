@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::config;
 use crate::protocol::SOCKET;
 use crate::term::Size;
 
@@ -27,6 +28,8 @@ pub fn connect(dir: &Path, size: Size) -> io::Result<UnixStream> {
 }
 
 fn start_server(dir: &Path, size: Size) -> io::Result<Child> {
+    // The server reads it again, but only here can an error reach the terminal.
+    config::load()?;
     let log = File::options()
         .append(true)
         .create(true)

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::protocol::SOCKET;
+use crate::server::core::Settings;
 use crate::server::{runtime, socket};
 use crate::term::{PaneOptions, Size};
 
@@ -15,7 +16,7 @@ const LOCK: &str = "lock";
 
 /// Runs a session in a view of `size`, listening in `dir` until it ends. Returns
 /// at once if another server is doing so. Panes find the socket in `EMAKI`.
-pub fn run(dir: &Path, mut options: PaneOptions, size: Size) -> io::Result<()> {
+pub fn run(dir: &Path, mut options: PaneOptions, settings: Settings, size: Size) -> io::Result<()> {
     let lock = File::options()
         .write(true)
         .create(true)
@@ -35,8 +36,8 @@ pub fn run(dir: &Path, mut options: PaneOptions, size: Size) -> io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     let socket_variable = ("EMAKI".into(), path.to_string_lossy().into_owned());
     options.env.push(socket_variable);
-    let served =
-        runtime::start(options, size).and_then(|server| socket::serve(listener, Arc::new(server)));
+    let served = runtime::start(options, settings, size)
+        .and_then(|server| socket::serve(listener, Arc::new(server)));
     // Removed before the lock is released, so never another server's.
     let removed = fs::remove_file(&path);
     served.and(removed)
@@ -89,7 +90,10 @@ mod tests {
         let (done, returned) = channel();
         let served = dir.clone();
         let script = r#"test -S "$EMAKI" && echo found; read line"#;
-        thread::spawn(move || done.send(run(&served, options(script), VIEW)));
+        thread::spawn(move || {
+            let settings = Settings::default();
+            done.send(run(&served, options(script), settings, VIEW))
+        });
 
         let mut stream = connect(&path);
         stream.set_read_timeout(Some(WAIT)).unwrap();
@@ -116,7 +120,7 @@ mod tests {
         }
 
         // A second server gives way and leaves the first alone.
-        run(&dir, options("exit 0"), VIEW).unwrap();
+        run(&dir, options("exit 0"), Settings::default(), VIEW).unwrap();
         assert!(path.exists());
 
         ClientMsg::Input(b"\r".to_vec()).write(&mut stream).unwrap();

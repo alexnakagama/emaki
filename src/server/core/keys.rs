@@ -2,49 +2,10 @@
 //!
 //! A key split across reads is not reassembled, so that `Esc` needs no timer.
 
+use super::bindings::{Bindings, Command, Key};
 use crate::term::Scroll;
 
-/// `Ctrl-b`.
-const PREFIX: u8 = 0x02;
 const ESC: u8 = 0x1b;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Command {
-    Open,
-    OpenBelow,
-    Close,
-    FocusLeft,
-    FocusRight,
-    FocusUp,
-    FocusDown,
-    WorkspaceUp,
-    WorkspaceDown,
-    /// The workspace at this position, counting from 0 at the top.
-    Workspace(usize),
-    MoveColumnUp,
-    MoveColumnDown,
-    CycleWidth,
-    Shrink,
-    Grow,
-    Detach,
-    /// A step through the focused pane's history.
-    Scroll(Scroll),
-}
-
-impl Command {
-    /// Whether the command's key works again without the prefix.
-    fn repeats(self) -> bool {
-        !matches!(
-            self,
-            Command::Open
-                | Command::OpenBelow
-                | Command::Close
-                | Command::Workspace(_)
-                | Command::Detach
-                | Command::Scroll(_)
-        )
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
@@ -65,31 +26,40 @@ enum Mode {
 /// The prefix state, which lasts from one read to the next.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Keys {
+    bindings: Bindings,
     mode: Mode,
 }
 
 impl Keys {
+    pub(super) fn new(bindings: Bindings) -> Keys {
+        Keys {
+            bindings,
+            mode: Mode::default(),
+        }
+    }
+
     /// What `input` asks for, in order. Adjacent bytes to send are merged.
     pub(super) fn feed(&mut self, mut input: &[u8]) -> Vec<Action> {
         let mut actions = Vec::new();
+        let prefix = self.bindings.prefix();
         while let Some(&first) = input.first() {
             let used = match self.mode {
-                Mode::Normal if first == PREFIX => {
+                Mode::Normal if first == prefix => {
                     self.mode = Mode::Prefix;
                     1
                 }
                 Mode::Normal => {
-                    let end = input.iter().position(|&byte| byte == PREFIX);
+                    let end = input.iter().position(|&byte| byte == prefix);
                     let end = end.unwrap_or(input.len());
                     send(&mut actions, &input[..end]);
                     end
                 }
-                Mode::Prefix if first == PREFIX => {
+                Mode::Prefix if first == prefix => {
                     self.mode = Mode::Normal;
-                    send(&mut actions, &[PREFIX]);
+                    send(&mut actions, &[prefix]);
                     1
                 }
-                Mode::Prefix => match binding(input) {
+                Mode::Prefix => match self.binding(input) {
                     Some((command, used)) => {
                         self.run(&mut actions, command);
                         used
@@ -99,7 +69,7 @@ impl Keys {
                         key_len(input)
                     }
                 },
-                Mode::Repeat => match binding(input) {
+                Mode::Repeat => match self.binding(input) {
                     Some((command, used)) if command.repeats() => {
                         self.run(&mut actions, command);
                         used
@@ -110,7 +80,7 @@ impl Keys {
                         0
                     }
                 },
-                Mode::Scroll if first == PREFIX => {
+                Mode::Scroll if first == prefix => {
                     actions.push(Action::Run(Command::Scroll(Scroll::Stop)));
                     self.mode = Mode::Prefix;
                     1
@@ -135,6 +105,12 @@ impl Keys {
         }
     }
 
+    /// The command bound to the key at the start of `input`, and the key's length.
+    fn binding(&self, input: &[u8]) -> Option<(Command, usize)> {
+        let (key, used) = Key::read(input)?;
+        Some((self.bindings.get(key)?, used))
+    }
+
     fn run(&mut self, actions: &mut Vec<Action>, command: Command) {
         self.mode = match command {
             Command::Scroll(Scroll::Stop) => Mode::Normal,
@@ -151,36 +127,6 @@ fn send(actions: &mut Vec<Action>, bytes: &[u8]) {
         Some(Action::Send(sent)) => sent.extend_from_slice(bytes),
         _ => actions.push(Action::Send(bytes.to_vec())),
     }
-}
-
-/// The command bound to the key at the start of `input`, and the key's length.
-fn binding(input: &[u8]) -> Option<(Command, usize)> {
-    let command = match input {
-        [ESC, b'[' | b'O', b'A', ..] => return Some((Command::FocusUp, 3)),
-        [ESC, b'[' | b'O', b'B', ..] => return Some((Command::FocusDown, 3)),
-        [ESC, b'[' | b'O', b'C', ..] => return Some((Command::FocusRight, 3)),
-        [ESC, b'[' | b'O', b'D', ..] => return Some((Command::FocusLeft, 3)),
-        [ESC, b'[', b'5', b'~', ..] => return Some((Command::Scroll(Scroll::PageUp), 4)),
-        [b'[', ..] => Command::Scroll(Scroll::Start),
-        [b'c', ..] => Command::Open,
-        [b'v', ..] => Command::OpenBelow,
-        [b'x', ..] => Command::Close,
-        [b'h', ..] => Command::FocusLeft,
-        [b'l', ..] => Command::FocusRight,
-        [b'k', ..] => Command::FocusUp,
-        [b'j', ..] => Command::FocusDown,
-        [b'K', ..] => Command::WorkspaceUp,
-        [b'J', ..] => Command::WorkspaceDown,
-        [digit @ b'1'..=b'9', ..] => Command::Workspace(usize::from(digit - b'1')),
-        [b'{', ..] => Command::MoveColumnUp,
-        [b'}', ..] => Command::MoveColumnDown,
-        [b'r', ..] => Command::CycleWidth,
-        [b'-', ..] => Command::Shrink,
-        [b'=', ..] => Command::Grow,
-        [b'd', ..] => Command::Detach,
-        _ => return None,
-    };
-    Some((command, 1))
 }
 
 /// The step bound in scroll mode to the key at the start of `input`, and the key's length.
@@ -234,6 +180,9 @@ mod tests {
     use super::*;
     use crate::term::Scroll;
     use Command::*;
+
+    /// The default prefix.
+    const PREFIX: u8 = 0x02;
 
     /// Feeds each read in turn to one parser.
     fn parse(reads: &[&[u8]]) -> Vec<Action> {
@@ -513,6 +462,44 @@ mod tests {
         keys.feed(b"\x02");
         keys.stop_scrolling();
         assert_eq!(keys.feed(b"c"), [Action::Run(Open)]);
+    }
+
+    /// A parser with `Ctrl-a` as the prefix and `changes` to the default keys.
+    fn configured(changes: &[(char, Option<Command>)]) -> Keys {
+        let changes = changes.iter().map(|&(key, to)| (Key::Char(key), to));
+        Keys::new(Bindings::new(Key::Char('\x01'), changes).unwrap())
+    }
+
+    #[test]
+    fn a_changed_prefix_replaces_the_old_one() {
+        let mut keys = configured(&[]);
+        assert_eq!(keys.feed(b"\x02c"), [sent(b"\x02c")]);
+        assert_eq!(keys.feed(b"a\x01c"), [sent(b"a"), Action::Run(Open)]);
+        assert_eq!(keys.feed(b"\x01\x01"), [sent(b"\x01")]);
+        assert_eq!(
+            keys.feed(b"\x01[\x01c"),
+            [
+                scrolled(Scroll::Start),
+                scrolled(Scroll::Stop),
+                Action::Run(Open)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rebound_key_runs_its_new_command() {
+        let mut keys = configured(&[('é', Some(FocusLeft))]);
+        assert_eq!(
+            keys.feed("\x01éé".as_bytes()),
+            [Action::Run(FocusLeft), Action::Run(FocusLeft)]
+        );
+    }
+
+    #[test]
+    fn an_unbound_key_is_swallowed_and_ends_a_repeat() {
+        let mut keys = configured(&[('c', None)]);
+        assert_eq!(keys.feed(b"\x01c"), []);
+        assert_eq!(keys.feed(b"\x01lc"), [Action::Run(FocusRight), sent(b"c")]);
     }
 
     #[test]

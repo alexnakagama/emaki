@@ -2,14 +2,12 @@ use std::io;
 use std::process::ExitCode;
 
 use emaki::client::{self, End};
+use emaki::config;
 use emaki::protocol::dir::runtime_dir;
 use emaki::server::daemon;
 use emaki::term::{PaneOptions, Size};
 
 const USAGE: &str = "usage: emaki [--version]";
-
-/// Lines of history each pane keeps.
-const SCROLLBACK: usize = 10_000;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -44,13 +42,16 @@ fn serve(size: Size) -> ExitCode {
     // Leaves the client's terminal, so closing it does not end the session. It
     // fails only for a process group leader, which was not started by a client.
     let _ = rustix::process::setsid();
-    let options = PaneOptions {
-        command: None,
-        cwd: None,
-        env: Vec::new(),
-        scrollback: SCROLLBACK,
-    };
-    match runtime_dir().and_then(|dir| daemon::run(&dir, options, size)) {
+    let served = config::load().and_then(|config| {
+        let options = PaneOptions {
+            command: config.shell,
+            cwd: None,
+            env: Vec::new(),
+            scrollback: config.scrollback,
+        };
+        daemon::run(&runtime_dir()?, options, config.settings, size)
+    });
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(error),
     }

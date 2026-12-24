@@ -22,7 +22,9 @@ path = "src/main.rs"
 alacritty_terminal = { version = "0.26", default-features = false }
 polling = "3"
 rustix = { version = "1", features = ["event", "process", "termios"] }
+serde = { version = "1", features = ["derive"] }
 signal-hook = "0.4"
+toml = "1"
 
 [dev-dependencies]
 rustix = { version = "1", features = ["pty"] }

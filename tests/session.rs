@@ -41,6 +41,17 @@ impl Runtime {
         self.0.join("emaki").join(SOCKET)
     }
 
+    fn config(&self) -> PathBuf {
+        self.0.join(".config/emaki/config.toml")
+    }
+
+    /// Writes the configuration that `emaki` reads here.
+    fn configure(&self, text: &str) {
+        let path = self.config();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
     /// Starts `emaki` in a new terminal.
     fn attach(&self) -> Host {
         let dir = self.0.to_str().unwrap();
@@ -52,6 +63,8 @@ impl Runtime {
             // For the session's shell, without the user's settings.
             ("SHELL", "/bin/sh"),
             ("HOME", dir),
+            // Empty, so that the file is looked for under `HOME`.
+            ("XDG_CONFIG_HOME", ""),
             ("ENV", ""),
         ];
         let options = PaneOptions {
@@ -169,6 +182,44 @@ fn two_clients_starting_at_once_share_one_session() {
         std::mem::swap(&mut first, &mut second);
     }
     first.wait_for_end("[detached]");
+    second.wait_for(PROMPT);
+    second.type_in("exit\r");
+    second.wait_for_end("[exited]");
+}
+
+#[test]
+fn the_configured_prefix_is_used() {
+    let runtime = Runtime::new("prefix");
+    runtime.configure("prefix = \"ctrl-a\"\n");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("\x01d");
+    host.wait_for_end("[detached]");
+}
+
+#[test]
+fn a_bad_file_stops_the_server_from_starting() {
+    let runtime = Runtime::new("bad-config");
+    runtime.configure("prefix = \"a\"\n");
+    let mut host = runtime.attach();
+    host.wait_for("cooked");
+    // The message is longer than a row.
+    let text = host.text().replace('\n', "");
+    let path = runtime.config();
+    assert!(text.contains(path.to_str().unwrap()), "{text}");
+    assert!(!runtime.socket().exists());
+}
+
+#[test]
+fn a_running_session_is_reached_past_a_broken_file() {
+    let runtime = Runtime::new("broken-config");
+    let mut first = runtime.attach();
+    first.wait_for(PROMPT);
+    first.type_in("\x02d");
+    first.wait_for_end("[detached]");
+
+    runtime.configure("nonsense");
+    let mut second = runtime.attach();
     second.wait_for(PROMPT);
     second.type_in("exit\r");
     second.wait_for_end("[exited]");
