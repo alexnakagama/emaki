@@ -1,0 +1,299 @@
+//! The render thread: the only one that locks terminals, and the one that sends
+//! the client everything it gets.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::Instant;
+
+use super::Scene;
+use super::pacer::Pacer;
+use super::painter::Painter;
+use crate::layout::PaneId;
+use crate::term::{Screen, Size};
+
+/// Tells one client from the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientId(pub(in crate::server) u64);
+
+/// What a client is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToClient {
+    /// Bytes for the client's terminal. Ack them to get the next frame.
+    Frame(Vec<u8>),
+    /// The client was let go, or replaced by another.
+    Detached,
+    /// The session ended.
+    Exited,
+}
+
+pub(in crate::server) enum RenderMsg {
+    Open(PaneId, Box<dyn Screen>),
+    Close(PaneId),
+    Resize(PaneId, Size),
+    Dirty(PaneId),
+    Scene(Scene),
+    Attach(ClientId, Sender<ToClient>),
+    Detach(ClientId),
+    Ack(ClientId),
+    Exit,
+}
+
+#[derive(Default)]
+struct Worker {
+    painter: Painter,
+    pacer: Pacer,
+    client: Option<(ClientId, Sender<ToClient>)>,
+}
+
+impl Worker {
+    /// Returns `false` once the thread should end.
+    fn handle(&mut self, message: RenderMsg) -> bool {
+        match message {
+            RenderMsg::Open(pane, screen) => {
+                self.painter.open(pane, screen);
+                self.pacer.request();
+            }
+            RenderMsg::Close(pane) => {
+                self.painter.close(pane);
+                self.pacer.request();
+            }
+            RenderMsg::Resize(pane, size) => {
+                self.painter.resize(pane, size);
+                self.pacer.request();
+            }
+            RenderMsg::Dirty(pane) => {
+                if self.painter.dirty(pane) {
+                    self.pacer.request();
+                }
+            }
+            RenderMsg::Scene(scene) => {
+                self.painter.set_scene(scene);
+                self.pacer.request();
+            }
+            RenderMsg::Attach(id, sender) => {
+                self.let_go(ToClient::Detached);
+                self.client = Some((id, sender));
+                self.painter.forget_frame();
+                self.pacer.reset();
+                self.pacer.request();
+            }
+            RenderMsg::Detach(id) => {
+                if self.is_client(id) {
+                    self.let_go(ToClient::Detached);
+                }
+            }
+            RenderMsg::Ack(id) => {
+                if self.is_client(id) {
+                    self.pacer.acked();
+                }
+            }
+            RenderMsg::Exit => {
+                self.let_go(ToClient::Exited);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_client(&self, id: ClientId) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|&(client, _)| client == id)
+    }
+
+    /// Drops the client, telling it why.
+    fn let_go(&mut self, last: ToClient) {
+        if let Some((_, sender)) = self.client.take() {
+            // It may be gone already.
+            let _ = sender.send(last);
+        }
+    }
+
+    fn draw(&mut self, now: Instant) {
+        let Some((_, sender)) = &self.client else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        self.painter.paint(&mut bytes);
+        let sent = !bytes.is_empty();
+        if sent && sender.send(ToClient::Frame(bytes)).is_err() {
+            self.client = None;
+        }
+        self.pacer.drawn(now, sent);
+    }
+}
+
+/// Handles messages and draws until told to exit, or until no one can send.
+pub(in crate::server) fn run(messages: Receiver<RenderMsg>) {
+    let mut worker = Worker::default();
+    loop {
+        // Without a client nothing is copied or drawn.
+        let wait = match worker.client {
+            Some(_) => worker.pacer.wait(Instant::now()),
+            None => None,
+        };
+        let message = match wait {
+            Some(wait) => match messages.recv_timeout(wait) {
+                Ok(message) => Some(message),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match messages.recv() {
+                Ok(message) => Some(message),
+                Err(_) => return,
+            },
+        };
+        // Take in all that is queued, so that only the newest state is drawn.
+        // A pane reports `Dirty` once per copy, so this ends.
+        for message in message.into_iter().chain(messages.try_iter()) {
+            if !worker.handle(message) {
+                return;
+            }
+        }
+        let now = Instant::now();
+        if worker.pacer.wait(now).is_some_and(|wait| wait.is_zero()) {
+            worker.draw(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::layout::{Width, Workspace};
+    use crate::term::{Cell, Snapshot};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    /// Long enough for a frame that should not come.
+    const QUIET: Duration = Duration::from_millis(100);
+    const PANE: PaneId = PaneId(0);
+
+    /// Fills the screen with the letter last sent to it.
+    struct Fake {
+        letters: Receiver<char>,
+        letter: char,
+    }
+
+    impl Screen for Fake {
+        fn snapshot(&mut self, into: &mut Snapshot) {
+            self.letter = self.letters.try_iter().last().unwrap_or(self.letter);
+            let cell = Cell {
+                ch: self.letter,
+                ..Cell::default()
+            };
+            into.size = Size { cols: 9, rows: 1 };
+            into.cells.clear();
+            into.cells.resize(9, cell);
+        }
+
+        fn resize(&mut self, _: Size) {}
+    }
+
+    struct Rig {
+        render: Sender<RenderMsg>,
+        letters: Sender<char>,
+        thread: JoinHandle<()>,
+    }
+
+    impl Rig {
+        /// A running thread with one pane in view.
+        fn new() -> Self {
+            let (render, messages) = channel();
+            let (letters, fake) = channel();
+            let thread = thread::spawn(move || run(messages));
+            let mut ws = Workspace::new(20, 1);
+            ws.open(PANE, Width::Half);
+            let screen = Fake {
+                letters: fake,
+                letter: 'a',
+            };
+            let rig = Self {
+                render,
+                letters,
+                thread,
+            };
+            rig.send(RenderMsg::Open(PANE, Box::new(screen)));
+            rig.send(RenderMsg::Scene(Scene::from(&ws)));
+            rig
+        }
+
+        fn send(&self, message: RenderMsg) {
+            self.render.send(message).unwrap();
+        }
+
+        fn attach(&self, id: u64) -> Receiver<ToClient> {
+            let (sender, client) = channel();
+            self.send(RenderMsg::Attach(ClientId(id), sender));
+            client
+        }
+
+        /// Changes what the pane shows.
+        fn show(&self, letter: char) {
+            self.letters.send(letter).unwrap();
+            self.send(RenderMsg::Dirty(PANE));
+        }
+    }
+
+    fn frame(client: &Receiver<ToClient>) -> String {
+        match client.recv_timeout(TIMEOUT).expect("no frame") {
+            ToClient::Frame(bytes) => String::from_utf8(bytes).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_second_frame_before_an_ack_then_only_the_newest() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        assert!(frame(&client).contains("aaaaaaaaa"));
+
+        rig.show('b');
+        rig.show('c');
+        // Another client's ack does not count.
+        rig.send(RenderMsg::Ack(ClientId(0)));
+        assert_eq!(client.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        let next = frame(&client);
+        assert!(next.contains("ccccccccc") && !next.contains('b'));
+    }
+
+    #[test]
+    fn a_new_client_replaces_the_old_and_gets_a_full_frame() {
+        let rig = Rig::new();
+        let old = rig.attach(1);
+        let first = frame(&old);
+        let new = rig.attach(2);
+        assert_eq!(old.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
+        assert_eq!(frame(&new), first);
+
+        // A late detach from the old client changes nothing.
+        rig.send(RenderMsg::Detach(ClientId(1)));
+        rig.send(RenderMsg::Ack(ClientId(2)));
+        rig.show('b');
+        assert!(frame(&new).contains("bbbbbbbbb"));
+        rig.send(RenderMsg::Detach(ClientId(2)));
+        assert_eq!(new.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
+    }
+
+    #[test]
+    fn exit_tells_the_client_and_ends_the_thread() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Exit);
+        assert_eq!(client.recv_timeout(TIMEOUT), Ok(ToClient::Exited));
+        rig.thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_that_is_gone_is_dropped() {
+        let rig = Rig::new();
+        drop(rig.attach(1));
+        let client = rig.attach(2);
+        assert!(frame(&client).contains("aaaaaaaaa"));
+    }
+}

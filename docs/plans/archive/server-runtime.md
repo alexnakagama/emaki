@@ -1,3 +1,5 @@
+Status: done 2026-12-24
+
 # Server runtime
 
 **Goal:** run the pure core and render code on real threads, with real shells, behind an in-memory client handle. No socket, protocol or raw mode, so `cargo run` still shows nothing.

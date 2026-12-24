@@ -1,12 +1,17 @@
-//! Turns a layout and pane snapshots into frames. Pure: no threads, pacing or
-//! sockets.
+//! Turns a layout and pane snapshots into frames. No sockets; composing,
+//! diffing and pacing are pure.
 
 mod compose;
 mod diff;
+mod pacer;
+mod painter;
 mod style;
+mod worker;
 
 pub use compose::compose;
 pub use diff::diff;
+pub use worker::{ClientId, ToClient};
+pub(super) use worker::{RenderMsg, run};
 
 use crate::layout::{Placement, Workspace};
 use crate::term::{Cell, Cursor, Size};

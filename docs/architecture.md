@@ -1,7 +1,7 @@
 # Architecture
 
-> Planned design. Only `layout`, `term`, `server::core` and the pure part of
-> `server::render` exist so far; create each other module when it has real code, and update this page as it lands.
+> Planned design. Only `layout`, `term` and `server` without its socket exist so far;
+> create each other module when it has real code, and update this page as it lands.
 
 ## Layout model
 
@@ -62,17 +62,23 @@ colour, palette changes and replies to colour or pixel-size queries.
 - Events are client input, a new view size and a pane's exit.
 - Effects spawn, write to, resize and close panes, draw a `Scene`, detach and exit.
 
-The thread that receives the events and carries out the effects is not written yet.
+`server::runtime` runs the core thread, which receives the events and carries out the
+effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
+`Server::attach` an in-memory `Client` that stands in for the socket. There is one client
+at a time.
 
 ## Rendering
 
-`server::render` is pure ([ADR 0008](decisions/0008-render-frames.md)):
+Composing and diffing in `server::render` are pure
+([ADR 0008](decisions/0008-render-frames.md)):
 
 - `Scene::from(&Workspace)` takes the view size, the placements in view and the separators.
 - `compose` draws a scene and the panes' snapshots into a `Frame`.
 - `diff` turns the previous and next frame into the bytes for the host terminal.
 
-The render thread, its pacing and the delivery to clients are not written yet.
+The render thread owns the panes' screens, copies the ones that are in view and changed,
+and sends the client its frames. The next frame waits for the client's ack
+([ADR 0010](decisions/0010-server-runtime.md)).
 
 ## Modules
 
@@ -80,7 +86,7 @@ The render thread, its pacing and the delivery to clients are not written yet.
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: columns, focus, widths, viewport (exists)  |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
-| `server`   | `core` (state, input dispatch) and `render` (compositing and diffing); threads and sockets to come |
+| `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing) and `runtime` (threads); sockets to come |
 | `client`   | Raw mode, input forwarding, writing frames                           |
 | `protocol` | Length-prefixed messages between client and server, version-checked  |
 
