@@ -1,7 +1,7 @@
 # Architecture
 
-> Planned design. None of these modules exist yet; create each one when it has real
-> code, and update this page as it lands.
+> Planned design. Only `layout` exists so far; create each other module when it has
+> real code, and update this page as it lands.
 
 ## Layout model
 
@@ -46,7 +46,7 @@ Rules:
 
 | Module     | Responsibility                                                       |
 |------------|----------------------------------------------------------------------|
-| `layout`   | Pure data and operations: columns, focus, widths, viewport           |
+| `layout`   | Pure data and operations: columns, focus, widths, viewport (exists)  |
 | `term`     | Trait for a pane's terminal and PTY, backed by `alacritty_terminal`  |
 | `server`   | `core` (state, input dispatch) and `render` (compositing, diffing)   |
 | `client`   | Raw mode, input forwarding, writing frames                           |

@@ -3,7 +3,8 @@
 A terminal multiplexer in Rust with niri-style scrollable tiling. It is meant as a
 daily tmux replacement for the author and for other people, used mostly locally.
 
-Status: scaffold only. `docs/architecture.md` describes the plan, not existing code.
+Status: early development. Only `layout` is implemented; the rest of
+`docs/architecture.md` describes the plan, not existing code.
 
 ## Stack
 

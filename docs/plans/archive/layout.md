@@ -1,3 +1,5 @@
+Status: done 2026-12-24
+
 # Pure layout module
 
 **Goal:** one workspace of single-pane columns: open, close, focus, resize, and a viewport that follows focus.
