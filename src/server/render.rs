@@ -5,6 +5,7 @@ mod compose;
 mod diff;
 mod pacer;
 mod painter;
+mod slide;
 mod style;
 mod worker;
 
@@ -20,12 +21,14 @@ use crate::term::{Cell, Cursor, Size};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Scene {
     pub view: Size,
-    /// The panes overlapping the view, column by column from the left and top
-    /// to bottom.
+    /// The id of the workspace shown.
+    pub workspace: u64,
+    /// The panes of the whole strip, column by column from the left and top to
+    /// bottom, including those outside the view.
     pub panes: Vec<Placement>,
-    /// View columns holding a separator.
-    pub separators: Vec<u16>,
-    /// The lines between stacked panes that overlap the view.
+    /// Columns holding a separator, relative to the view; may be outside it.
+    pub separators: Vec<i32>,
+    /// The lines between stacked panes on the view's rows.
     pub dividers: Vec<Divider>,
 }
 
@@ -34,9 +37,37 @@ impl From<&Workspace> for Scene {
         let (cols, rows) = workspace.view();
         Self {
             view: Size { cols, rows },
-            panes: workspace.visible().collect(),
+            workspace: workspace.id(),
+            panes: workspace.panes().collect(),
             separators: workspace.separators().collect(),
             dividers: workspace.dividers().collect(),
+        }
+    }
+}
+
+impl Scene {
+    /// The scene moved `by` cells to the right, keeping only what is in view.
+    pub fn shifted(&self, by: i32) -> Scene {
+        let Size { cols, rows } = self.view;
+        let panes = self.panes.iter().map(|&pane| Placement {
+            x: pane.x.saturating_add(by),
+            ..pane
+        });
+        let separators = self.separators.iter().map(|x| x.saturating_add(by));
+        let dividers = self.dividers.iter().map(|&divider| Divider {
+            x: divider.x.saturating_add(by),
+            ..divider
+        });
+        Scene {
+            view: self.view,
+            workspace: self.workspace,
+            panes: panes.filter(|pane| pane.overlaps(cols, rows)).collect(),
+            separators: separators
+                .filter(|x| (0..i32::from(cols)).contains(x))
+                .collect(),
+            dividers: dividers
+                .filter(|d| d.x < i32::from(cols) && d.x.saturating_add(d.cols.into()) > 0)
+                .collect(),
         }
     }
 }
@@ -77,9 +108,15 @@ mod tests {
         }
         let scene = Scene::from(&ws);
         assert_eq!(scene.view, Size { cols: 80, rows: 24 });
-        let panes: Vec<_> = scene.panes.iter().map(|p| p.pane).collect();
-        assert_eq!(panes, [PaneId(2), PaneId(3)]);
-        assert_eq!(scene.separators, [0, 40]);
+        assert_eq!(scene.panes.len(), 3);
+        let shown = |scene: &Scene| scene.panes.iter().map(|p| p.pane.0).collect::<Vec<_>>();
+        let still = scene.shifted(0);
+        assert_eq!(shown(&still), [2, 3]);
+        assert_eq!(still.separators, [0, 40]);
+        let moved = scene.shifted(40);
+        assert_eq!(shown(&moved), [1, 2]);
+        assert_eq!(moved.separators, [40]);
+        assert_eq!(shown(&scene.shifted(i32::MAX)), [] as [u64; 0]);
     }
 
     #[test]

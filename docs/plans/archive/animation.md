@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # Animation
 **Goal:** Slide the strip sideways when its view moves (focus, open, close, resize), skipping steps on slow clients. `animation = 150` in `config.toml`, in ms; 0 turns it off.
 **ADR:** builds on [0005](../../decisions/0005-runtime-architecture.md), [0008](../../decisions/0008-render-frames.md) and [0010](../../decisions/0010-server-runtime.md); new 0016 in the last task.

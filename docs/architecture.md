@@ -1,8 +1,8 @@
 # Architecture
 
 > Design, partly built. One session of workspaces, each a strip of columns of stacked panes,
-> runs and can be detached from and reattached to, pane history can be read, and a file
-> configures it. Animation is planned. Update this page as it lands.
+> runs and can be detached from and reattached to, pane history can be read, a file
+> configures it, and the strip slides when its view moves. Update this page as things land.
 
 ## Layout model
 
@@ -49,6 +49,7 @@ scrollback = 20000          # lines per pane, at most 1000000; default 10000
 shell = ["bash", "-l"]      # program and arguments; default is your shell
 column-width = "two-thirds" # one-third, half (default), two-thirds, full, or cells
 resize-step = 10            # cells, 1 to 255; default 5
+animation = 0               # slide time in ms, at most 1000; default 150, 0 is off
 
 [keys]                      # merged over the default keys
 n = "open"
@@ -123,8 +124,9 @@ process. There is one client at a time. `server::daemon` is the server process.
 Composing and diffing in `server::render` are pure
 ([ADR 0008](decisions/0008-render-frames.md)):
 
-- `Scene::from(&Workspace)` takes the view size, the placements in view, the separators and the
-  dividers.
+- `Scene::from(&Workspace)` takes the view size, the workspace's id, and the placements,
+  separators and dividers of the whole strip. `Scene::shifted` moves it sideways and keeps
+  what is in view.
 - `compose` draws a scene and the panes' snapshots into a `Frame`, with the position of a
   scrolled pane.
 - `diff` turns the previous and next frame into the bytes for the host terminal.
@@ -132,6 +134,10 @@ Composing and diffing in `server::render` are pure
 The render thread owns the panes' screens, copies the ones that are in view and changed,
 and sends the client its frames. The next frame waits for the client's ack
 ([ADR 0010](decisions/0010-server-runtime.md)).
+
+When the view moves along the strip, the render thread slides it there
+([ADR 0016](decisions/0016-animation.md)). The core is already in the final state, and the
+position depends only on the time, so a slow client skips steps.
 
 ## Modules
 
@@ -153,7 +159,8 @@ and sends the client its frames. The next frame waits for the client's ack
 
 - Columns clipped at the viewport edge can cut a wide character in half; `compose` draws a space.
 - Scrolling repaints most of the screen; use synchronized output to avoid tearing.
-- Animation must be optional and able to drop frames.
+- A slide repaints most of the screen in every frame, up to megabytes of colourful text.
+  It can be turned off, and drops frames for a slow client.
 - Images (kitty graphics protocol) are deferred.
 
 ## Milestones
@@ -161,7 +168,7 @@ and sends the client its frames. The next frame waits for the client's ack
 1. One workspace: open, close, focus and resize columns; viewport follows focus, no animation. (done)
 2. Detach and reattach. (done)
 3. Stacked panes, then workspaces. (done)
-4. Animation and configuration. (configuration done)
+4. Animation and configuration. (done)
 
 ## Open questions
 

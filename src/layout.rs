@@ -36,6 +36,17 @@ pub struct Placement {
     pub focused: bool,
 }
 
+impl Placement {
+    /// Whether any cell of the pane lies in a view of `cols` by `rows`.
+    pub fn overlaps(&self, cols: u16, rows: u16) -> bool {
+        let (x, y) = (i64::from(self.x), i64::from(self.y));
+        x < i64::from(cols)
+            && x + i64::from(self.cols) > 0
+            && y < i64::from(rows)
+            && y + i64::from(self.rows) > 0
+    }
+}
+
 /// The line between two panes of a stack, one row high.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Divider {
@@ -48,6 +59,7 @@ pub struct Divider {
 /// One strip of columns and the view onto it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
+    id: u64,
     columns: Vec<Column>,
     /// Index of the focused column; 0 while empty.
     focus: usize,
@@ -61,12 +73,19 @@ impl Workspace {
     /// An empty workspace. Sizes of 0 are raised to 1.
     pub fn new(cols: u16, rows: u16) -> Self {
         Self {
+            id: 0,
             columns: Vec::new(),
             focus: 0,
             view_cols: cols.max(1),
             view_rows: rows.max(1),
             scroll: 0,
         }
+    }
+
+    /// Tells this workspace apart from the others of a `Workspaces`; 0 outside
+    /// one.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Opens a column right of the focused one and focuses it. Returns `false`
@@ -243,15 +262,12 @@ impl Workspace {
         (self.view_cols, self.view_rows)
     }
 
-    /// The view columns holding a separator, from left to right.
-    pub fn separators(&self) -> impl Iterator<Item = u16> {
-        let view = i64::from(self.view_cols);
+    /// The columns holding a separator, relative to the view, from left to
+    /// right, including those outside it.
+    pub fn separators(&self) -> impl Iterator<Item = i32> {
         self.spans()
             .skip(1)
-            .map(|(_, x, _)| x - SEPARATOR)
-            .filter(move |x| (0..view).contains(x))
-            // Within `0..view`, so it fits in `u16`.
-            .map(|x| x as u16)
+            .map(|(_, x, _)| saturate(x - SEPARATOR))
     }
 
     /// Every pane, column by column from the left and top to bottom, including
@@ -276,37 +292,31 @@ impl Workspace {
 
     /// The panes that overlap the view, in the same order.
     pub fn visible(&self) -> impl Iterator<Item = Placement> {
-        let (view_cols, view_rows) = (i64::from(self.view_cols), i64::from(self.view_rows));
-        self.panes().filter(move |placement| {
-            let (x, y) = (i64::from(placement.x), i64::from(placement.y));
-            x < view_cols
-                && x + i64::from(placement.cols) > 0
-                && y < view_rows
-                && y + i64::from(placement.rows) > 0
-        })
+        let (cols, rows) = self.view();
+        self.panes()
+            .filter(move |placement| placement.overlaps(cols, rows))
     }
 
-    /// The dividers that overlap the view, in the order of the panes above them.
+    /// The dividers on the view's rows, in the order of the panes above them,
+    /// including those beyond its sides.
     pub fn dividers(&self) -> impl Iterator<Item = Divider> {
-        let (view_cols, view_rows) = (i64::from(self.view_cols), i64::from(self.view_rows));
-        self.spans()
-            .filter(move |&(_, x, cols)| x < view_cols && x + i64::from(cols) > 0)
-            .flat_map(move |(at, x, cols)| {
-                let column = &self.columns[at];
-                let stack = self.stack(column);
-                (0..column.panes.len() - 1)
-                    .map(move |row| {
-                        let (y, rows) = stack(row);
-                        y + i64::from(rows)
-                    })
-                    .filter(move |y| (0..view_rows).contains(y))
-                    .map(move |y| Divider {
-                        x: saturate(x),
-                        // Within `0..view_rows`, so it fits in `u16`.
-                        y: y as u16,
-                        cols,
-                    })
-            })
+        let view_rows = i64::from(self.view_rows);
+        self.spans().flat_map(move |(at, x, cols)| {
+            let column = &self.columns[at];
+            let stack = self.stack(column);
+            (0..column.panes.len() - 1)
+                .map(move |row| {
+                    let (y, rows) = stack(row);
+                    y + i64::from(rows)
+                })
+                .filter(move |y| (0..view_rows).contains(y))
+                .map(move |y| Divider {
+                    x: saturate(x),
+                    // Within `0..view_rows`, so it fits in `u16`.
+                    y: y as u16,
+                    cols,
+                })
+        })
     }
 
     /// Gives `(y, rows)` of each pane of `column`, by its index. Heights are as
@@ -491,14 +501,14 @@ mod tests {
         assert_eq!(shown(&ws), [C]);
     }
 
-    fn separators_of(ws: &Workspace) -> Vec<u16> {
+    fn separators_of(ws: &Workspace) -> Vec<i32> {
         ws.separators().collect()
     }
 
     #[test]
     fn separators_sit_left_of_every_column_but_the_first() {
-        assert_eq!(separators_of(&workspace(&[])), [] as [u16; 0]);
-        assert_eq!(separators_of(&workspace(&[A])), [] as [u16; 0]);
+        assert_eq!(separators_of(&workspace(&[])), [] as [i32; 0]);
+        assert_eq!(separators_of(&workspace(&[A])), [] as [i32; 0]);
         let mut ws = workspace(&[A, B]);
         assert_eq!(ws.view(), (80, 24));
         assert_eq!(separators_of(&ws), [39]);
@@ -507,15 +517,16 @@ mod tests {
     }
 
     #[test]
-    fn separators_outside_the_view_are_left_out() {
+    fn separators_outside_the_view_are_reported() {
         let mut ws = workspace(&[A, B, C]);
         // Scrolled by 39: the one left of B is at 0, the one left of C at 40.
         assert_eq!(separators_of(&ws), [0, 40]);
+        ws.set_width(Width::Full);
+        assert_eq!(separators_of(&ws), [-41, -1]);
         ws.focus(A);
-        // The one left of C is at 79, the last column of the view.
         assert_eq!(separators_of(&ws), [39, 79]);
         ws.set_width(Width::Full);
-        assert_eq!(separators_of(&ws), [] as [u16; 0]);
+        assert_eq!(separators_of(&ws), [80, 120]);
     }
 
     fn widths(ws: &Workspace) -> Vec<u16> {
@@ -677,19 +688,15 @@ mod tests {
     }
 
     #[test]
-    fn stack_dividers_outside_the_view_are_left_out() {
+    fn stack_dividers_beyond_the_sides_are_reported() {
         let mut ws = stacked(24);
         ws.open(PaneId(4), Width::Full);
-        assert_eq!(ws.dividers().count(), 0);
-        ws.focus(C);
-        assert_eq!(
-            ws.dividers().next(),
-            Some(Divider {
-                x: 0,
-                y: 8,
-                cols: 39
-            })
-        );
+        let divider = |y| Divider {
+            x: -40,
+            y,
+            cols: 39,
+        };
+        assert_eq!(ws.dividers().collect::<Vec<_>>(), [divider(8), divider(16)]);
     }
 
     #[derive(Debug, Clone, Copy)]

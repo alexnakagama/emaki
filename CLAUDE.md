@@ -5,8 +5,8 @@ daily tmux replacement for the author and for other people, used mostly locally.
 
 Status: early development. One session of workspaces, each a strip of side-by-side columns of
 stacked panes, runs behind a socket and survives detaching. Pane history can be read in
-scroll mode, and `config.toml` sets keys and defaults. Animation does not exist yet;
-`docs/architecture.md` also describes the plan.
+scroll mode, `config.toml` sets keys and defaults, and the strip slides when its view moves.
+`docs/architecture.md` describes the design.
 
 ## Stack
 

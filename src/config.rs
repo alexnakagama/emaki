@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
@@ -18,6 +19,9 @@ const SCROLLBACK: usize = 10_000;
 
 /// The most lines of history that can be asked for.
 const MAX_SCROLLBACK: usize = 1_000_000;
+
+/// The longest slide that can be asked for, in milliseconds.
+const MAX_ANIMATION: u64 = 1000;
 
 /// What the file chooses, with the defaults for what it leaves out.
 #[derive(Debug, Clone)]
@@ -114,6 +118,9 @@ fn parse(text: &str) -> Result<Config, String> {
             resize_step: file
                 .resize_step
                 .map_or(defaults.settings.resize_step, |step| step.0),
+            animation: file
+                .animation
+                .map_or(defaults.settings.animation, |time| time.0),
         },
         scrollback: file.scrollback.map_or(defaults.scrollback, |lines| lines.0),
         shell: file.shell.map(|shell| (shell.0, shell.1)),
@@ -130,6 +137,7 @@ struct File {
     shell: Option<Shell>,
     column_width: Option<ColumnWidth>,
     resize_step: Option<Step>,
+    animation: Option<Animation>,
     #[serde(default)]
     keys: BTreeMap<KeyName, Binding>,
 }
@@ -180,6 +188,20 @@ impl<'de> Deserialize<'de> for Step {
         match u8::deserialize(deserializer)? {
             0 => Err(de::Error::custom("resize-step is 1 to 255")),
             step => Ok(Step(step)),
+        }
+    }
+}
+
+/// How long a slide takes, written in milliseconds.
+struct Animation(Duration);
+
+impl<'de> Deserialize<'de> for Animation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u64::deserialize(deserializer)? {
+            ms @ ..=MAX_ANIMATION => Ok(Animation(Duration::from_millis(ms))),
+            _ => Err(de::Error::custom(format!(
+                "animation is 0 to {MAX_ANIMATION} milliseconds"
+            ))),
         }
     }
 }
@@ -257,6 +279,7 @@ mod tests {
             shell = ["fish", "-l"]
             column-width = "two-thirds"
             resize-step = 8
+            animation = 0
             [keys]
             n = "open"
             c = "none"
@@ -273,6 +296,7 @@ mod tests {
             bindings: Bindings::new(Key::Char('\x01'), changes).unwrap(),
             column_width: Width::TwoThirds,
             resize_step: 8,
+            animation: Duration::ZERO,
         };
         assert_eq!(config.settings, expected);
         assert_eq!(config.scrollback, 500);
@@ -303,6 +327,7 @@ mod tests {
             ("\nscrollback = 1000001", 2, "at most 1000000"),
             ("\nresize-step = 0", 2, "1 to 255"),
             ("\nresize-step = 256", 2, "256"),
+            ("\nanimation = 1001", 2, "0 to 1000 milliseconds"),
             ("\nshell = []", 2, "needs a program"),
             ("\ncolumn-width = 0", 2, "number of cells"),
             ("\ncolumn-width = \"third\"", 2, "one-third"),

@@ -9,6 +9,8 @@ pub struct Workspaces {
     /// From top to bottom; never empty.
     list: Vec<Workspace>,
     active: usize,
+    /// Id of the next workspace to be made.
+    next_id: u64,
 }
 
 impl Workspaces {
@@ -17,6 +19,7 @@ impl Workspaces {
         Self {
             list: vec![Workspace::new(cols, rows)],
             active: 0,
+            next_id: 1,
         }
     }
 
@@ -117,7 +120,10 @@ impl Workspaces {
     fn tidy(&mut self) {
         if self.list.last().is_some_and(|last| !is_vacant(last)) {
             let (cols, rows) = self.active().view();
-            self.list.push(Workspace::new(cols, rows));
+            let mut last = Workspace::new(cols, rows);
+            last.id = self.next_id;
+            self.next_id += 1;
+            self.list.push(last);
         }
         // From the bottom, so that the indices still to visit stay valid.
         for at in (0..self.list.len() - 1).rev() {
@@ -260,6 +266,27 @@ mod tests {
         assert!(workspaces.switch_down());
         assert!(!workspaces.move_column_down());
         assert!(!workspaces.move_column_up());
+    }
+
+    #[test]
+    fn a_workspace_keeps_its_id_when_one_above_is_removed() {
+        let mut workspaces = two();
+        let id = workspaces.active().id();
+        assert_eq!(id, 1);
+        assert!(workspaces.close(A));
+        assert_eq!(workspaces.active, 0);
+        assert_eq!(workspaces.active().id(), id);
+        assert_eq!(workspaces.list[1].id(), 2);
+    }
+
+    #[test]
+    fn a_lone_column_moved_down_changes_the_active_id() {
+        let mut workspaces = Workspaces::new(80, 24);
+        open(&mut workspaces, A);
+        assert_eq!(workspaces.active().id(), 0);
+        assert!(workspaces.move_column_down());
+        assert_eq!(workspaces.active().id(), 1);
+        assert_eq!(workspaces.list[1].id(), 2);
     }
 
     #[derive(Debug, Clone, Copy)]

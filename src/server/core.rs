@@ -4,6 +4,8 @@
 mod bindings;
 mod keys;
 
+use std::time::Duration;
+
 pub use bindings::{Bindings, Command, Key};
 use keys::{Action, Keys};
 
@@ -19,6 +21,8 @@ pub struct Settings {
     pub column_width: Width,
     /// Cells a column grows or shrinks by at a time.
     pub resize_step: u8,
+    /// How long the strip takes to slide; zero means it jumps.
+    pub animation: Duration,
 }
 
 impl Default for Settings {
@@ -27,6 +31,7 @@ impl Default for Settings {
             bindings: Bindings::default(),
             column_width: Width::Half,
             resize_step: 5,
+            animation: Duration::from_millis(150),
         }
     }
 }
@@ -318,13 +323,14 @@ mod tests {
         }
 
         #[test]
-        fn an_exit_out_of_view_draws_nothing() {
+        fn an_exit_out_of_view_draws_the_new_strip() {
             let (mut state, _) = State::new(VIEW, Settings::default());
             for _ in 0..3 {
                 state.open(&mut Vec::new());
             }
             state.draw(&mut Vec::new());
-            assert_eq!(update(&mut state, Event::PaneExited(PaneId(0))), []);
+            let effects = update(&mut state, Event::PaneExited(PaneId(0)));
+            assert_eq!(effects, [drawn(&state)]);
         }
 
         #[test]
@@ -344,6 +350,7 @@ mod tests {
             state.draw(&mut effects);
             let scene = Scene {
                 view: VIEW,
+                workspace: 1,
                 ..Scene::default()
             };
             assert_eq!(effects, [Effect::Draw(scene)]);
@@ -522,6 +529,7 @@ mod tests {
                 bindings: Bindings::new(Key::Char('\x01'), []).unwrap(),
                 column_width: Width::Full,
                 resize_step: 10,
+                animation: Duration::ZERO,
             };
             let (mut state, effects) = State::new(VIEW, settings);
             let spawn = Effect::Spawn {

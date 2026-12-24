@@ -131,7 +131,9 @@ fn half(cell: &Cell) -> Cell {
 fn draw_separators(scene: &Scene, into: &mut Frame) {
     let focused = scene.panes.iter().find(|placement| placement.focused);
     let width = usize::from(into.size.cols);
-    for &col in scene.separators.iter().filter(|&&col| col < into.size.cols) {
+    let view = into.size.cols;
+    let in_view = |&col: &i32| u16::try_from(col).ok().filter(|&col| col < view);
+    for col in scene.separators.iter().filter_map(in_view) {
         let beside_focus = focused.filter(|pane| {
             let (col, x) = (i64::from(col), i64::from(pane.x));
             col == x - 1 || col == x + i64::from(pane.cols)
@@ -233,8 +235,7 @@ mod tests {
         let scene = Scene {
             view: Size { cols, rows },
             panes: vec![placement],
-            separators: Vec::new(),
-            dividers: Vec::new(),
+            ..Scene::default()
         };
         let mut frame = Frame::default();
         compose(&scene, |_| Some(snapshot), &mut frame);
@@ -354,8 +355,7 @@ mod tests {
         let scene = Scene {
             view: frame.size,
             panes: vec![placement(0, 3, 1)],
-            separators: Vec::new(),
-            dividers: Vec::new(),
+            ..Scene::default()
         };
         compose(&scene, |_| None, &mut frame);
         assert_eq!(frame, Frame::blank(scene.view));
@@ -375,8 +375,9 @@ mod tests {
         let scene = Scene {
             view: Size { cols: 8, rows: 2 },
             panes: vec![placement(2, 2, 2)],
-            separators: vec![1, 4, 7],
-            dividers: Vec::new(),
+            // The outer two are beyond the view.
+            separators: vec![-1, 1, 4, 7, 8],
+            ..Scene::default()
         };
         let mut frame = Frame::default();
         compose(&scene, |_| None, &mut frame);
@@ -424,6 +425,7 @@ mod tests {
             panes: vec![focused],
             separators: vec![2],
             dividers: vec![divider(0, 1), divider(0, 3), divider(0, 5), divider(3, 1)],
+            ..Scene::default()
         };
         let mut frame = Frame::default();
         compose(&scene, |_| None, &mut frame);
@@ -502,8 +504,6 @@ mod tests {
     fn dividers_are_clipped() {
         let scene = Scene {
             view: Size { cols: 4, rows: 3 },
-            panes: Vec::new(),
-            separators: Vec::new(),
             dividers: vec![
                 Divider {
                     x: -2,
@@ -521,6 +521,7 @@ mod tests {
                     cols: 4,
                 },
             ],
+            ..Scene::default()
         };
         let mut frame = Frame::default();
         compose(&scene, |_| None, &mut frame);

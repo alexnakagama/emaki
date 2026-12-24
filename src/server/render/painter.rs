@@ -1,10 +1,12 @@
 //! Keeps what the next frame is drawn from, and draws it: the scene, the panes
 //! and what the client was last sent. Panes are copied only when in view and
-//! changed.
+//! changed. It slides the strip when the view moves.
 
 use std::collections::HashMap;
 use std::mem;
+use std::time::{Duration, Instant};
 
+use super::slide::{Slide, distance};
 use super::{Frame, Scene, compose, diff};
 use crate::layout::PaneId;
 use crate::term::{Screen, Scroll, Size, Snapshot};
@@ -19,6 +21,13 @@ struct Pane {
 #[derive(Default)]
 pub struct Painter {
     scene: Scene,
+    /// What of `scene`, moved by `offset`, is in view.
+    view: Scene,
+    /// How long a slide takes; zero means none.
+    animation: Duration,
+    slide: Option<Slide>,
+    /// Where the strip is now, relative to where `scene` puts it.
+    offset: i32,
     panes: HashMap<PaneId, Pane>,
     /// The frame the client's terminal shows.
     shown: Option<Frame>,
@@ -27,6 +36,13 @@ pub struct Painter {
 }
 
 impl Painter {
+    pub fn new(animation: Duration) -> Self {
+        Self {
+            animation,
+            ..Self::default()
+        }
+    }
+
     pub fn open(&mut self, pane: PaneId, screen: Box<dyn Screen>) {
         let state = Pane {
             screen,
@@ -60,21 +76,42 @@ impl Painter {
             return false;
         };
         state.stale = true;
-        self.scene.panes.iter().any(|placed| placed.pane == pane)
+        self.view.panes.iter().any(|placed| placed.pane == pane)
     }
 
-    pub fn set_scene(&mut self, scene: Scene) {
+    /// Takes the new scene, sliding to it from what is on screen now.
+    pub fn set_scene(&mut self, scene: Scene, now: Instant) {
+        let from = distance(&self.scene, &scene).map(|by| by.saturating_add(self.offset));
+        self.slide = from.and_then(|from| Slide::new(from, now, self.animation));
+        self.offset = from.filter(|_| self.slide.is_some()).unwrap_or(0);
+        self.view = scene.shifted(self.offset);
         self.scene = scene;
     }
 
-    /// Makes the next frame a full one.
-    pub fn forget_frame(&mut self) {
-        self.shown = None;
+    /// Whether the next frame may differ with nothing else changing.
+    pub fn sliding(&self) -> bool {
+        self.slide.is_some()
     }
 
-    /// Appends what brings the client's terminal up to date.
-    pub fn paint(&mut self, out: &mut Vec<u8>) {
-        for placed in &self.scene.panes {
+    /// Makes the next frame a full one, with no slide left over.
+    pub fn forget_frame(&mut self) {
+        self.shown = None;
+        self.slide = None;
+        self.offset = 0;
+        self.view = self.scene.shifted(0);
+    }
+
+    /// Appends what brings the client's terminal up to date at `now`.
+    pub fn paint(&mut self, now: Instant, out: &mut Vec<u8>) {
+        if let Some(slide) = self.slide {
+            let offset = slide.offset(now);
+            self.offset = offset.unwrap_or(0);
+            self.view = self.scene.shifted(self.offset);
+            if offset.is_none() {
+                self.slide = None;
+            }
+        }
+        for placed in &self.view.panes {
             if let Some(pane) = self.panes.get_mut(&placed.pane)
                 && pane.stale
             {
@@ -83,7 +120,7 @@ impl Painter {
             }
         }
         compose(
-            &self.scene,
+            &self.view,
             |pane| self.panes.get(&pane).map(|pane| &pane.snapshot),
             &mut self.spare,
         );
@@ -105,6 +142,7 @@ mod tests {
     use crate::term::{Cell, Cursor};
 
     const VIEW: Size = Size { cols: 20, rows: 2 };
+    const MS: Duration = Duration::from_millis(1);
 
     /// Fills the screen with a letter and counts the copies. The letter is `x`
     /// in the first copy and `y` afterwards.
@@ -155,7 +193,7 @@ mod tests {
                 };
                 painter.open(pane, Box::new(screen));
             }
-            painter.set_scene(Scene::from(&ws));
+            painter.set_scene(Scene::from(&ws), Instant::now());
             Self {
                 painter,
                 ws,
@@ -165,7 +203,7 @@ mod tests {
 
         fn paint(&mut self) -> Vec<u8> {
             let mut out = Vec::new();
-            self.painter.paint(&mut out);
+            self.painter.paint(Instant::now(), &mut out);
             out
         }
 
@@ -189,7 +227,7 @@ mod tests {
 
         rig.ws.focus_left();
         rig.ws.focus_left();
-        rig.painter.set_scene(Scene::from(&rig.ws));
+        rig.painter.set_scene(Scene::from(&rig.ws), Instant::now());
         rig.paint();
         assert_eq!(rig.copies(), [1, 1, 2]);
     }
@@ -228,7 +266,7 @@ mod tests {
         assert!(host.snapshot().cursor.is_some());
 
         let empty = Workspace::new(VIEW.cols, VIEW.rows);
-        rig.painter.set_scene(Scene::from(&empty));
+        rig.painter.set_scene(Scene::from(&empty), Instant::now());
         host.feed(&rig.paint());
         let blank = host.snapshot();
         assert!(blank.cells.iter().all(|cell| *cell == Cell::default()));
@@ -238,7 +276,7 @@ mod tests {
         assert!(rig.paint().is_empty());
         assert_eq!(rig.copies(), [0, 1, 1]);
 
-        rig.painter.set_scene(Scene::from(&rig.ws));
+        rig.painter.set_scene(Scene::from(&rig.ws), Instant::now());
         host.feed(&rig.paint());
         assert_eq!(rig.copies(), [0, 1, 2]);
         let back = host.snapshot();
@@ -256,5 +294,72 @@ mod tests {
         assert!(!rig.painter.dirty(PaneId(2)));
         rig.paint();
         assert_eq!(rig.copies(), [0, 1, 0]);
+    }
+
+    /// Four half-width panes focused on the last, sliding for 100 ms, and then
+    /// focused two to the left at the returned time.
+    fn sliding() -> (Rig, Instant) {
+        let mut rig = Rig::new();
+        let pane = PaneId(3);
+        rig.ws.open(pane, Width::Half);
+        let screen = Fake {
+            size: Size { cols: 9, rows: 2 },
+            copies: Arc::default(),
+        };
+        rig.painter.open(pane, Box::new(screen));
+        rig.painter.set_scene(Scene::from(&rig.ws), Instant::now());
+        rig.paint();
+        rig.painter.animation = 100 * MS;
+        rig.ws.focus_left();
+        rig.ws.focus_left();
+        let now = Instant::now();
+        rig.painter.set_scene(Scene::from(&rig.ws), now);
+        (rig, now)
+    }
+
+    /// The panes drawn last and where.
+    fn drawn(painter: &Painter) -> Vec<(u64, i32)> {
+        let panes = painter.view.panes.iter();
+        panes.map(|p| (p.pane.0, p.x)).collect()
+    }
+
+    #[test]
+    fn slides_through_panes_leaving_the_view() {
+        let (mut rig, start) = sliding();
+        let mut out = Vec::new();
+        rig.painter.paint(start + 10 * MS, &mut out);
+        assert!(!out.is_empty() && rig.painter.sliding());
+        // Pane 3 is on its way out, pane 1 on its way in.
+        assert_eq!(drawn(&rig.painter), [(1, -7), (2, 3), (3, 13)]);
+        assert_eq!(rig.copies(), [0, 1, 1]);
+
+        rig.painter.paint(start + 100 * MS, &mut out);
+        assert!(!rig.painter.sliding());
+        assert_eq!(drawn(&rig.painter), [(1, 0), (2, 10)]);
+        assert_eq!(rig.copies(), [0, 1, 1]);
+    }
+
+    #[test]
+    fn a_scene_midway_slides_on_from_there() {
+        let (mut rig, start) = sliding();
+        let now = start + 10 * MS;
+        let mut out = Vec::new();
+        rig.painter.paint(now, &mut out);
+        let before = drawn(&rig.painter);
+
+        rig.ws.focus_right();
+        rig.ws.focus_right();
+        rig.painter.set_scene(Scene::from(&rig.ws), now);
+        rig.painter.paint(now, &mut out);
+        assert_eq!(drawn(&rig.painter), before);
+        assert!(rig.painter.sliding());
+    }
+
+    #[test]
+    fn a_forgotten_frame_ends_the_slide() {
+        let (mut rig, _) = sliding();
+        rig.painter.forget_frame();
+        assert!(!rig.painter.sliding());
+        assert_eq!(drawn(&rig.painter), [(1, 0), (2, 10)]);
     }
 }
