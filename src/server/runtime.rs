@@ -229,6 +229,9 @@ impl Core {
                 }
                 Effect::Resize { pane, size } => self.render(RenderMsg::Resize(pane, size))?,
                 Effect::Close(pane) => self.close(pane)?,
+                Effect::Scroll { pane, scroll } => {
+                    self.render(RenderMsg::Scroll(pane, scroll))?;
+                }
                 Effect::Draw(scene) => self.render(RenderMsg::Scene(scene))?,
                 Effect::Detach => self.detach()?,
                 Effect::Exit => return Err(Stop),
@@ -435,6 +438,27 @@ mod tests {
 
         term.client.input(b"\x02K".to_vec());
         term.wait_until(|text| text.contains("got:above") && !text.contains("got:below"));
+    }
+
+    #[test]
+    fn scroll_mode_reads_the_history_and_returns_to_live_output() {
+        let script = "i=1
+            while [ $i -le 60 ]; do echo line$i.; i=$((i+1)); done
+            while read line; do echo got:$line; done";
+        let server = start(options("/bin/sh", &["-c", script]), VIEW).unwrap();
+        let mut term = Term::attach(&server);
+        term.wait_for("line60.");
+        assert!(!term.text().contains("line1."), "{}", term.text());
+
+        term.client.input(b"\x02[g".to_vec());
+        term.wait_until(|text| text.contains("line1.") && text.contains("[37/37]"));
+        // Were it sent, the program would read it before the next line.
+        term.client.input(b"x".to_vec());
+        term.client.input(b"q".to_vec());
+        term.wait_until(|text| text.contains("line60.") && !text.contains("[37/37]"));
+        term.client.input(b"after\r".to_vec());
+        term.wait_for("got:after");
+        assert!(!term.text().contains("got:xafter"), "{}", term.text());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::Scene;
 use super::pacer::Pacer;
 use super::painter::Painter;
 use crate::layout::PaneId;
-use crate::term::{Screen, Size};
+use crate::term::{Screen, Scroll, Size};
 
 /// Tells one client from the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,7 @@ pub(in crate::server) enum RenderMsg {
     Open(PaneId, Box<dyn Screen>),
     Close(PaneId),
     Resize(PaneId, Size),
+    Scroll(PaneId, Scroll),
     Dirty(PaneId),
     Scene(Scene),
     Attach(ClientId, Sender<ToClient>),
@@ -58,6 +59,10 @@ impl Worker {
             }
             RenderMsg::Resize(pane, size) => {
                 self.painter.resize(pane, size);
+                self.pacer.request();
+            }
+            RenderMsg::Scroll(pane, scroll) => {
+                self.painter.scroll(pane, scroll);
                 self.pacer.request();
             }
             RenderMsg::Dirty(pane) => {
@@ -190,6 +195,10 @@ mod tests {
         }
 
         fn resize(&mut self, _: Size) {}
+
+        fn scroll(&mut self, _: Scroll) {
+            self.letter = 's';
+        }
     }
 
     struct Rig {
@@ -277,6 +286,16 @@ mod tests {
         assert!(frame(&new).contains("bbbbbbbbb"));
         rig.send(RenderMsg::Detach(ClientId(2)));
         assert_eq!(new.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
+    }
+
+    #[test]
+    fn a_scroll_step_draws_a_frame() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.send(RenderMsg::Scroll(PANE, Scroll::LineUp));
+        assert!(frame(&client).contains("sssssssss"));
     }
 
     #[test]

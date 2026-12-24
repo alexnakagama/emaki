@@ -1,8 +1,8 @@
 # Architecture
 
 > Design, partly built. One session of workspaces, each a strip of columns of stacked panes,
-> runs and can be detached from and reattached to. Scrollback viewing, animation and
-> configuration are planned. Update this page as they land.
+> runs and can be detached from and reattached to, and pane history can be read. Animation
+> and configuration are planned. Update this page as they land.
 
 ## Layout model
 
@@ -30,9 +30,11 @@ column, `v` opens a pane below the focused one, `x` closes the focused pane, `h`
 move the focus between columns, `k` and `j` (or up and down) move it within a stack, `r`
 cycles the width presets, `-` and `=` shrink and grow the column, and `d` detaches. `K` and
 `J` switch to the workspace above or below, `1` to `9` switch by position, and `{` and `}`
-move the focused column up or down a workspace.
-[ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave, and
-[ADR 0013](decisions/0013-workspaces.md) how workspaces do.
+move the focused column up or down a workspace. `[` enters scroll mode, which reads the
+focused pane's history, and `PageUp` enters it a page up.
+[ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave,
+[ADR 0013](decisions/0013-workspaces.md) how workspaces do, and
+[ADR 0014](decisions/0014-scrollback.md) scroll mode and its keys.
 
 ## Server threads
 
@@ -64,11 +66,11 @@ Rules:
 ([ADR 0007](decisions/0007-term-handles.md)):
 
 - `PaneInput`, for the core: queues input without locking. Dropping it closes the pane.
-- `PaneScreen`, for render: copies the visible screen into a `Snapshot` and resizes it,
-  through the `Screen` trait.
+- `PaneScreen`, for render: copies the visible screen into a `Snapshot`, resizes it and
+  scrolls it through the history, through the `Screen` trait.
 
 Pane events (`Dirty`, `Title`, `Bell`, `Exited`) go to a callback that must not block.
-Not supported yet: scrolling, selection, mouse modes, clipboard, hyperlinks, underline
+Not supported yet: selection, mouse modes, clipboard, hyperlinks, underline
 colour, palette changes and replies to colour or pixel-size queries.
 
 ## Core
@@ -76,7 +78,7 @@ colour, palette changes and replies to colour or pixel-size queries.
 `server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
 
 - Events are client input, a new view size and a pane's exit.
-- Effects spawn, write to, resize and close panes, draw a `Scene`, detach and exit.
+- Effects spawn, write to, resize, scroll and close panes, draw a `Scene`, detach and exit.
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
 
@@ -92,7 +94,8 @@ Composing and diffing in `server::render` are pure
 
 - `Scene::from(&Workspace)` takes the view size, the placements in view, the separators and the
   dividers.
-- `compose` draws a scene and the panes' snapshots into a `Frame`.
+- `compose` draws a scene and the panes' snapshots into a `Frame`, with the position of a
+  scrolled pane.
 - `diff` turns the previous and next frame into the bytes for the host terminal.
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
@@ -131,5 +134,5 @@ and sends the client its frames. The next frame waits for the client's ack
 ## Open questions
 
 - TODO(verify): thread and PTY behaviour on macOS; only Linux was measured.
-- TODO(verify): default scrollback size. Panes keep 10,000 lines, but cannot be scrolled yet.
+- TODO(verify): default scrollback size. Panes keep 10,000 lines.
 - TODO(verify): whether several clients may attach to one session. For now a new one replaces the old.

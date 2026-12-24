@@ -2,6 +2,8 @@
 //!
 //! A key split across reads is not reassembled, so that `Esc` needs no timer.
 
+use crate::term::Scroll;
+
 /// `Ctrl-b`.
 const PREFIX: u8 = 0x02;
 const ESC: u8 = 0x1b;
@@ -25,6 +27,8 @@ pub(super) enum Command {
     Shrink,
     Grow,
     Detach,
+    /// A step through the focused pane's history.
+    Scroll(Scroll),
 }
 
 impl Command {
@@ -37,6 +41,7 @@ impl Command {
                 | Command::Close
                 | Command::Workspace(_)
                 | Command::Detach
+                | Command::Scroll(_)
         )
     }
 }
@@ -53,6 +58,8 @@ enum Mode {
     Normal,
     Prefix,
     Repeat,
+    /// Keys move through the history; none reaches the pane.
+    Scroll,
 }
 
 /// The prefix state, which lasts from one read to the next.
@@ -103,17 +110,37 @@ impl Keys {
                         0
                     }
                 },
+                Mode::Scroll if first == PREFIX => {
+                    actions.push(Action::Run(Command::Scroll(Scroll::Stop)));
+                    self.mode = Mode::Prefix;
+                    1
+                }
+                Mode::Scroll => match scroll_binding(input) {
+                    Some((scroll, used)) => {
+                        self.run(&mut actions, Command::Scroll(scroll));
+                        used
+                    }
+                    None => key_len(input),
+                },
             };
             input = &input[used..];
         }
         actions
     }
 
+    /// Leaves scroll mode, for when the pane being read is no longer focused.
+    pub(super) fn stop_scrolling(&mut self) {
+        if matches!(self.mode, Mode::Scroll) {
+            self.mode = Mode::Normal;
+        }
+    }
+
     fn run(&mut self, actions: &mut Vec<Action>, command: Command) {
-        self.mode = if command.repeats() {
-            Mode::Repeat
-        } else {
-            Mode::Normal
+        self.mode = match command {
+            Command::Scroll(Scroll::Stop) => Mode::Normal,
+            Command::Scroll(_) => Mode::Scroll,
+            _ if command.repeats() => Mode::Repeat,
+            _ => Mode::Normal,
         };
         actions.push(Action::Run(command));
     }
@@ -133,6 +160,8 @@ fn binding(input: &[u8]) -> Option<(Command, usize)> {
         [ESC, b'[' | b'O', b'B', ..] => return Some((Command::FocusDown, 3)),
         [ESC, b'[' | b'O', b'C', ..] => return Some((Command::FocusRight, 3)),
         [ESC, b'[' | b'O', b'D', ..] => return Some((Command::FocusLeft, 3)),
+        [ESC, b'[', b'5', b'~', ..] => return Some((Command::Scroll(Scroll::PageUp), 4)),
+        [b'[', ..] => Command::Scroll(Scroll::Start),
         [b'c', ..] => Command::Open,
         [b'v', ..] => Command::OpenBelow,
         [b'x', ..] => Command::Close,
@@ -152,6 +181,28 @@ fn binding(input: &[u8]) -> Option<(Command, usize)> {
         _ => return None,
     };
     Some((command, 1))
+}
+
+/// The step bound in scroll mode to the key at the start of `input`, and the key's length.
+fn scroll_binding(input: &[u8]) -> Option<(Scroll, usize)> {
+    let scroll = match input {
+        [ESC, b'[' | b'O', b'A', ..] => return Some((Scroll::LineUp, 3)),
+        [ESC, b'[' | b'O', b'B', ..] => return Some((Scroll::LineDown, 3)),
+        [ESC, b'[', b'5', b'~', ..] => return Some((Scroll::PageUp, 4)),
+        [ESC, b'[', b'6', b'~', ..] => return Some((Scroll::PageDown, 4)),
+        // With more after it, `Esc` starts another key.
+        [ESC] => Scroll::Stop,
+        [b'q', ..] => Scroll::Stop,
+        [b'k', ..] => Scroll::LineUp,
+        [b'j', ..] => Scroll::LineDown,
+        // `Ctrl-u` and `Ctrl-d`.
+        [0x15, ..] => Scroll::HalfUp,
+        [0x04, ..] => Scroll::HalfDown,
+        [b'g', ..] => Scroll::Top,
+        [b'G', ..] => Scroll::Bottom,
+        _ => return None,
+    };
+    Some((scroll, 1))
 }
 
 /// Bytes taken by the key at the start of a non-empty `input`.
@@ -181,6 +232,7 @@ fn key_len(input: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::term::Scroll;
     use Command::*;
 
     /// Feeds each read in turn to one parser.
@@ -201,7 +253,7 @@ mod tests {
 
     #[test]
     fn every_binding_runs_its_command() {
-        let bindings: [(&[u8], Command); 25] = [
+        let bindings: [(&[u8], Command); 27] = [
             (b"c", Open),
             (b"v", OpenBelow),
             (b"k", FocusUp),
@@ -227,6 +279,8 @@ mod tests {
             (b"9", Workspace(8)),
             (b"{", MoveColumnUp),
             (b"}", MoveColumnDown),
+            (b"[", Command::Scroll(Scroll::Start)),
+            (b"\x1b[5~", Command::Scroll(Scroll::PageUp)),
         ];
         for (key, command) in bindings {
             let input = [b"\x02", key].concat();
@@ -355,6 +409,110 @@ mod tests {
                 [Action::Run(command), sent(&[key])]
             );
         }
+    }
+
+    fn scrolled(step: Scroll) -> Action {
+        Action::Run(Command::Scroll(step))
+    }
+
+    #[test]
+    fn every_scroll_mode_key_takes_its_step_and_stays() {
+        let bindings: [(&[u8], Scroll); 14] = [
+            (b"k", Scroll::LineUp),
+            (b"j", Scroll::LineDown),
+            (b"\x1b[A", Scroll::LineUp),
+            (b"\x1b[B", Scroll::LineDown),
+            (b"\x1bOA", Scroll::LineUp),
+            (b"\x1bOB", Scroll::LineDown),
+            (b"\x15", Scroll::HalfUp),
+            (b"\x04", Scroll::HalfDown),
+            (b"\x1b[5~", Scroll::PageUp),
+            (b"\x1b[6~", Scroll::PageDown),
+            (b"g", Scroll::Top),
+            (b"G", Scroll::Bottom),
+            // Reaching the bottom does not leave the mode.
+            (b"G", Scroll::Bottom),
+            (b"j", Scroll::LineDown),
+        ];
+        let mut keys = Keys::default();
+        assert_eq!(keys.feed(b"\x02["), [scrolled(Scroll::Start)]);
+        for (key, step) in bindings {
+            assert_eq!(keys.feed(key), [scrolled(step)], "{key:?}");
+        }
+    }
+
+    #[test]
+    fn q_and_a_lone_esc_leave_scroll_mode() {
+        for key in [b"q".as_slice(), b"\x1b"] {
+            assert_eq!(
+                parse(&[b"\x02[", key, b"k"]),
+                [scrolled(Scroll::Start), scrolled(Scroll::Stop), sent(b"k")],
+                "{key:?}"
+            );
+        }
+        assert_eq!(
+            parse(&[b"\x02[qls"]),
+            [scrolled(Scroll::Start), scrolled(Scroll::Stop), sent(b"ls")]
+        );
+    }
+
+    #[test]
+    fn other_keys_are_swallowed_whole_in_scroll_mode() {
+        let keys: [&[u8]; 8] = [
+            b"z",
+            b"x",
+            b"\r",
+            "漢".as_bytes(),
+            b"\x1bq",
+            b"\x1b[15~",
+            b"\x1b[1;5C",
+            b"\x1b\x1b[C",
+        ];
+        for key in keys {
+            assert_eq!(
+                parse(&[b"\x02[", key, b"k"]),
+                [scrolled(Scroll::Start), scrolled(Scroll::LineUp)],
+                "{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_leaves_scroll_mode_before_its_command_is_read() {
+        assert_eq!(
+            parse(&[b"\x02[\x02", b"lz"]),
+            [
+                scrolled(Scroll::Start),
+                scrolled(Scroll::Stop),
+                Action::Run(FocusRight),
+                sent(b"z"),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_up_after_the_prefix_enters_scroll_mode() {
+        assert_eq!(
+            parse(&[b"\x02\x1b[5~k"]),
+            [scrolled(Scroll::PageUp), scrolled(Scroll::LineUp)]
+        );
+    }
+
+    #[test]
+    fn scroll_keys_do_not_continue_a_repeat() {
+        assert_eq!(parse(&[b"\x02l["]), [Action::Run(FocusRight), sent(b"[")]);
+    }
+
+    #[test]
+    fn stop_scrolling_leaves_only_scroll_mode() {
+        let mut keys = Keys::default();
+        keys.feed(b"\x02[");
+        keys.stop_scrolling();
+        assert_eq!(keys.feed(b"k"), [sent(b"k")]);
+
+        keys.feed(b"\x02");
+        keys.stop_scrolling();
+        assert_eq!(keys.feed(b"c"), [Action::Run(Open)]);
     }
 
     #[test]

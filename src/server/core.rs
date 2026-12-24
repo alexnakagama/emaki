@@ -7,7 +7,7 @@ use keys::{Action, Command, Keys};
 
 use crate::layout::{PaneId, Width, Workspace, Workspaces};
 use crate::server::render::Scene;
-use crate::term::Size;
+use crate::term::{Scroll, Size};
 
 /// Cells a column grows or shrinks by at a time.
 const WIDTH_STEP: i16 = 5;
@@ -39,6 +39,11 @@ pub enum Effect {
         size: Size,
     },
     Close(PaneId),
+    /// Moves through the pane's history.
+    Scroll {
+        pane: PaneId,
+        scroll: Scroll,
+    },
     Draw(Scene),
     Detach,
     /// The last pane is gone.
@@ -125,6 +130,11 @@ impl State {
                 workspaces.change(|workspace| workspace.adjust_width(WIDTH_STEP));
             }),
             Command::Detach => effects.push(Effect::Detach),
+            Command::Scroll(scroll) => {
+                if let Some(pane) = self.workspaces.active().focused() {
+                    effects.push(Effect::Scroll { pane, scroll });
+                }
+            }
         }
     }
 
@@ -200,7 +210,14 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
         Event::Resize(size) => state.resize(&mut effects, |workspaces| {
             workspaces.set_view(size.cols, size.rows);
         }),
-        Event::PaneExited(pane) => state.close(&mut effects, pane),
+        Event::PaneExited(pane) => {
+            let focused = state.workspaces.active().focused();
+            state.close(&mut effects, pane);
+            // Or the pane focused next would ignore typing.
+            if state.workspaces.active().focused() != focused {
+                state.keys.stop_scrolling();
+            }
+        }
     }
     state.draw(&mut effects);
     effects
@@ -435,6 +452,43 @@ mod tests {
             }
         }
 
+        fn scrolled(pane: u64, scroll: Scroll) -> Effect {
+            Effect::Scroll {
+                pane: PaneId(pane),
+                scroll,
+            }
+        }
+
+        #[test]
+        fn scroll_keys_move_the_focused_pane_without_drawing() {
+            let (_, effects) = after(b"\x02[kx");
+            let expected = [scrolled(0, Scroll::Start), scrolled(0, Scroll::LineUp)];
+            assert_eq!(effects, expected);
+        }
+
+        #[test]
+        fn a_focus_change_stops_the_old_pane_before_drawing() {
+            let (mut state, _) = after(b"\x02c\x02[");
+            let effects = update(&mut state, Event::Input(b"\x02h".to_vec()));
+            assert_eq!(effects, [scrolled(1, Scroll::Stop), drawn(&state)]);
+        }
+
+        #[test]
+        fn a_scrolled_pane_that_exits_leaves_scroll_mode() {
+            let (mut state, _) = after(b"\x02c\x02[");
+            update(&mut state, Event::PaneExited(PaneId(1)));
+            let effects = update(&mut state, Event::Input(b"k".to_vec()));
+            assert_eq!(effects, [write(0, b"k")]);
+        }
+
+        #[test]
+        fn another_pane_exiting_stays_in_scroll_mode() {
+            let (mut state, _) = after(b"\x02c\x02[");
+            update(&mut state, Event::PaneExited(PaneId(0)));
+            let effects = update(&mut state, Event::Input(b"k".to_vec()));
+            assert_eq!(effects, [scrolled(1, Scroll::LineUp)]);
+        }
+
         #[test]
         fn detach_leaves_the_panes_running() {
             let (state, effects) = after(b"\x02d");
@@ -532,6 +586,9 @@ mod tests {
                     Effect::Close(pane) => {
                         assert!(self.panes.remove(&pane.0).is_some(), "{history:?}");
                     }
+                    Effect::Scroll { pane, .. } => {
+                        assert!(self.panes.contains_key(&pane.0), "{history:?}");
+                    }
                     Effect::Draw(scene) => {
                         assert_eq!(at, effects.len() - 1, "{history:?}");
                         assert_ne!(*scene, self.scene, "{history:?}");
@@ -589,6 +646,7 @@ mod tests {
         // costs more time than they are worth.
         let inputs = [
             "a", "\x02", "c", "x", "\x02c", "\x02x", "\x02h", "\x02v", "\x02J", "\x02K", "\x02}",
+            "\x02[",
         ];
         let mut events: Vec<_> = inputs
             .map(|input| Event::Input(input.into()))

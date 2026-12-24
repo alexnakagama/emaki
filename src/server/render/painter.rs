@@ -7,7 +7,7 @@ use std::mem;
 
 use super::{Frame, Scene, compose, diff};
 use crate::layout::PaneId;
-use crate::term::{Screen, Size, Snapshot};
+use crate::term::{Screen, Scroll, Size, Snapshot};
 
 struct Pane {
     screen: Box<dyn Screen>,
@@ -43,6 +43,13 @@ impl Painter {
     pub fn resize(&mut self, pane: PaneId, size: Size) {
         if let Some(pane) = self.panes.get_mut(&pane) {
             pane.screen.resize(size);
+            pane.stale = true;
+        }
+    }
+
+    pub fn scroll(&mut self, pane: PaneId, scroll: Scroll) {
+        if let Some(pane) = self.panes.get_mut(&pane) {
+            pane.screen.scroll(scroll);
             pane.stale = true;
         }
     }
@@ -123,6 +130,8 @@ mod tests {
         fn resize(&mut self, size: Size) {
             self.size = size;
         }
+
+        fn scroll(&mut self, _: Scroll) {}
     }
 
     /// Three half-width panes, the first of them out of view.
@@ -195,6 +204,15 @@ mod tests {
     }
 
     #[test]
+    fn a_scrolled_pane_is_copied_again() {
+        let mut rig = Rig::new();
+        rig.paint();
+        rig.painter.scroll(PaneId(1), Scroll::LineUp);
+        rig.paint();
+        assert_eq!(rig.copies(), [0, 2, 1]);
+    }
+
+    #[test]
     fn a_forgotten_frame_is_sent_whole() {
         let mut rig = Rig::new();
         let first = rig.paint();
@@ -233,6 +251,7 @@ mod tests {
         let mut rig = Rig::new();
         rig.painter.close(PaneId(2));
         rig.painter.resize(PaneId(2), VIEW);
+        rig.painter.scroll(PaneId(2), Scroll::Top);
         rig.painter.close(PaneId(9));
         assert!(!rig.painter.dirty(PaneId(2)));
         rig.paint();

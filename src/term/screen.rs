@@ -5,20 +5,22 @@ use std::sync::atomic::Ordering;
 
 use alacritty_terminal::event::WindowSize;
 use alacritty_terminal::event_loop::Msg;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll as GridScroll};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::CursorShape;
 
 use super::listener::Listener;
-use super::{Cursor, Modes, Screen, Size, Snapshot, cell};
+use super::{Cursor, Modes, Screen, Scroll, ScrollPosition, Size, Snapshot, cell};
 
 /// The handle that reads and resizes a pane's terminal. It locks the terminal,
 /// so it belongs on the render thread.
 pub struct PaneScreen {
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
+    /// Whether the view may be away from the live screen.
+    scrolling: bool,
 }
 
 impl PaneScreen {
@@ -32,6 +34,7 @@ impl PaneScreen {
         Self {
             term: Arc::new(FairMutex::new(term)),
             listener,
+            scrolling: false,
         }
     }
 
@@ -67,7 +70,12 @@ impl Screen for PaneScreen {
     fn snapshot(&mut self, into: &mut Snapshot) {
         // Cleared before locking, so output parsed after the copy wakes us again.
         self.listener.dirty().store(false, Ordering::Release);
-        let term = self.term.lock();
+        let mut term = self.term.lock();
+        // Done here, not on `Stop`: only the active grid can be scrolled, and the
+        // alternate screen may have been up when scrolling stopped.
+        if !self.scrolling && term.grid().display_offset() != 0 {
+            term.scroll_display(GridScroll::Bottom);
+        }
         let content = term.renderable_content();
 
         // Both came from `u16`s, and the cursor lies inside them.
@@ -89,6 +97,10 @@ impl Screen for PaneScreen {
             bracketed_paste: content.mode.contains(TermMode::BRACKETED_PASTE),
             focus_events: content.mode.contains(TermMode::FOCUS_IN_OUT),
         };
+        into.scroll = self.scrolling.then(|| ScrollPosition {
+            offset: content.display_offset,
+            history: term.history_size(),
+        });
     }
 
     fn resize(&mut self, size: Size) {
@@ -98,6 +110,25 @@ impl Screen for PaneScreen {
         if let Some(sender) = self.listener.sender().get() {
             let _ = sender.send(Msg::Resize(window_size(size)));
         }
+    }
+
+    fn scroll(&mut self, scroll: Scroll) {
+        self.scrolling = scroll != Scroll::Stop;
+        let mut term = self.term.lock();
+        // At most `u16::MAX` rows.
+        let half = (term.screen_lines() / 2).max(1) as i32;
+        let step = match scroll {
+            Scroll::Start | Scroll::Stop => return,
+            Scroll::LineUp => GridScroll::Delta(1),
+            Scroll::LineDown => GridScroll::Delta(-1),
+            Scroll::HalfUp => GridScroll::Delta(half),
+            Scroll::HalfDown => GridScroll::Delta(-half),
+            Scroll::PageUp => GridScroll::PageUp,
+            Scroll::PageDown => GridScroll::PageDown,
+            Scroll::Top => GridScroll::Top,
+            Scroll::Bottom => GridScroll::Bottom,
+        };
+        term.scroll_display(step);
     }
 }
 
@@ -216,6 +247,103 @@ mod tests {
         assert_eq!(snapshot(&mut screen).size, Size { cols: 2, rows: 1 });
         screen.resize(Size { cols: 0, rows: 0 });
         assert_eq!(snapshot(&mut screen).size, Size { cols: 2, rows: 1 });
+    }
+
+    /// A 10x4 screen showing lines 7 to 9 and a blank one, with 7 in history.
+    fn filled() -> PaneScreen {
+        let (screen, _rx) = screen(10, 4);
+        for line in 0..10 {
+            feed(&screen, &format!("{line}\r\n"));
+        }
+        screen
+    }
+
+    fn at(offset: usize) -> Option<ScrollPosition> {
+        Some(ScrollPosition { offset, history: 7 })
+    }
+
+    #[test]
+    fn scroll_steps_are_clamped() {
+        let mut screen = filled();
+        assert_eq!(snapshot(&mut screen).scroll, None);
+        for (step, offset) in [
+            (Scroll::Start, 0),
+            (Scroll::LineDown, 0),
+            (Scroll::LineUp, 1),
+            (Scroll::HalfUp, 3),
+            (Scroll::PageUp, 7),
+            (Scroll::LineUp, 7),
+            (Scroll::LineDown, 6),
+            (Scroll::HalfDown, 4),
+            (Scroll::PageDown, 0),
+            (Scroll::Top, 7),
+            (Scroll::Bottom, 0),
+        ] {
+            screen.scroll(step);
+            assert_eq!(snapshot(&mut screen).scroll, at(offset), "{step:?}");
+        }
+        screen.scroll(Scroll::Top);
+        assert_eq!(text(&snapshot(&mut screen)), ["0", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn half_a_page_is_at_least_a_line() {
+        let (mut screen, _rx) = screen(10, 1);
+        feed(&screen, "a\r\nb\r\nc");
+        screen.scroll(Scroll::HalfUp);
+        assert_eq!(text(&snapshot(&mut screen)), ["b"]);
+    }
+
+    #[test]
+    fn view_holds_while_output_arrives() {
+        let mut screen = filled();
+        screen.scroll(Scroll::PageUp);
+        let before = text(&snapshot(&mut screen));
+        feed(&screen, "new\r\n");
+        let got = snapshot(&mut screen);
+        assert_eq!(text(&got), before);
+        let position = ScrollPosition {
+            offset: 5,
+            history: 8,
+        };
+        assert_eq!(got.scroll, Some(position));
+    }
+
+    #[test]
+    fn stop_returns_to_live_output() {
+        let mut screen = filled();
+        let live = snapshot(&mut screen);
+        screen.scroll(Scroll::Top);
+        snapshot(&mut screen);
+        screen.scroll(Scroll::Stop);
+        assert_eq!(snapshot(&mut screen), live);
+    }
+
+    #[test]
+    fn stop_on_the_alternate_screen_reaches_the_main_one() {
+        let mut screen = filled();
+        screen.scroll(Scroll::Top);
+        feed(&screen, "\x1b[?1049h");
+        snapshot(&mut screen);
+        screen.scroll(Scroll::Stop);
+        snapshot(&mut screen);
+        feed(&screen, "\x1b[?1049l");
+        assert_eq!(text(&snapshot(&mut screen)), ["7", "8", "9", ""]);
+    }
+
+    #[test]
+    fn resize_while_scrolled() {
+        let mut screen = filled();
+        screen.scroll(Scroll::Top);
+        screen.resize(Size { cols: 10, rows: 6 });
+        let got = snapshot(&mut screen);
+        assert_eq!(got.cells.len(), 60);
+        let position = got.scroll.unwrap();
+        assert!(position.offset <= position.history, "{position:?}");
+        screen.scroll(Scroll::Stop);
+        assert_eq!(snapshot(&mut screen).scroll, None);
+        // The live screen again: two lines came back from history.
+        assert_eq!(text(&snapshot(&mut screen)), ["5", "6", "7", "8", "9", ""]);
     }
 
     #[test]

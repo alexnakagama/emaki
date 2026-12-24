@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # Scrollback viewing
 **Goal:** Read the focused pane's history from the keyboard in a tmux-like scroll mode, then return to live output.
 **ADR:** builds on [0005](../../decisions/0005-runtime-architecture.md) (render thread owns scrolling) and [0009](../../decisions/0009-core-behaviour.md) (keys); new 0014 in the last task.

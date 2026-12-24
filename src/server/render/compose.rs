@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::{Frame, Scene};
 use crate::layout::{Divider, PaneId, Placement};
-use crate::term::{Cell, CellWidth, Color, Cursor, Snapshot};
+use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Snapshot};
 
 const SEPARATOR: char = '│';
 const DIVIDER: char = '─';
@@ -60,6 +60,12 @@ fn draw_pane(placement: &Placement, snapshot: &Snapshot, into: &mut Frame) {
         }
     }
 
+    if let Some(position) = snapshot.scroll
+        && rows.contains(&0)
+    {
+        draw_position(placement, position, cols.clone(), into);
+    }
+
     if placement.focused {
         into.cursor = snapshot
             .cursor
@@ -70,6 +76,36 @@ fn draw_pane(placement: &Placement, snapshot: &Snapshot, into: &mut Frame) {
                 col: (x + i64::from(cursor.col)) as u16,
                 row: (y + i64::from(cursor.row)) as u16,
             });
+    }
+}
+
+/// Writes `[offset/history]` over the right end of the pane's first row, which
+/// is in view, as are its columns `cols`. Nothing is written if it does not fit.
+fn draw_position(
+    placement: &Placement,
+    position: ScrollPosition,
+    cols: Range<usize>,
+    into: &mut Frame,
+) {
+    let label = format!("[{}/{}]", position.offset, position.history);
+    // ASCII, so a byte is a column.
+    if label.len() > cols.len() {
+        return;
+    }
+    let width = usize::from(into.size.cols);
+    let (x, y) = (i64::from(placement.x), i64::from(placement.y));
+    let row = y as usize * width;
+    // `col` is in `cols`, so it is in the view.
+    let at = |col: usize| row + (x + col as i64) as usize;
+    let start = cols.end - label.len();
+    if start > cols.start {
+        let before = &mut into.cells[at(start - 1)];
+        if before.width == CellWidth::Wide {
+            *before = half(before);
+        }
+    }
+    for (col, ch) in (start..).zip(label.chars()) {
+        into.cells[at(col)] = line(ch, true);
     }
 }
 
@@ -128,7 +164,7 @@ fn draw_dividers(scene: &Scene, into: &mut Frame) {
     }
 }
 
-/// A cell of a separator or divider.
+/// A cell of a separator, divider or position label.
 fn line(ch: char, beside_focus: bool) -> Cell {
     Cell {
         ch,
@@ -408,6 +444,58 @@ mod tests {
             .map(|at| (at % 5, at / 5))
             .collect();
         assert_eq!(green, [(0, 1), (1, 1), (2, 2), (0, 3), (1, 3)]);
+    }
+
+    /// `snapshot` of `rows`, scrolled 2 of 10 lines up.
+    fn scrolled(rows: &[&str]) -> Snapshot {
+        Snapshot {
+            scroll: Some(ScrollPosition {
+                offset: 2,
+                history: 10,
+            }),
+            ..snapshot(rows)
+        }
+    }
+
+    #[test]
+    fn the_position_is_on_the_right_of_the_first_row() {
+        let shot = scrolled(&["abcdefgh", "ijklmnop"]);
+        let got = draw(8, 2, placement(0, 8, 2), &shot);
+        assert_eq!(text(&got), ["ab[2/10]", "ijklmnop"]);
+        assert_eq!(
+            (got.cells[2].fg, got.cells[2].bg),
+            (FOCUSED, Color::Default)
+        );
+        // Within the visible columns, clipped on either side.
+        let right = draw(8, 2, placement(1, 8, 2), &shot);
+        assert_eq!(text(&right), [" a[2/10]", " ijklmno"]);
+        let left = draw(8, 2, placement(-1, 8, 2), &shot);
+        assert_eq!(text(&left), ["b[2/10] ", "jklmnop "]);
+    }
+
+    #[test]
+    fn the_position_is_left_out_when_it_cannot_be_shown() {
+        let shot = scrolled(&["abcdefgh", "ijklmnop"]);
+        let exact = draw(6, 1, placement(0, 6, 1), &shot);
+        assert_eq!(text(&exact), ["[2/10]"]);
+        let narrow = draw(5, 1, placement(0, 5, 1), &shot);
+        assert_eq!(text(&narrow), ["abcde"]);
+        let above = Placement {
+            y: -1,
+            ..placement(0, 8, 2)
+        };
+        assert_eq!(text(&draw(8, 1, above, &shot)), ["ijklmnop"]);
+    }
+
+    #[test]
+    fn a_wide_character_cut_by_the_position_leaves_a_styled_space() {
+        let shot = scrolled(&["a漢cdefg"]);
+        let got = draw(8, 1, placement(0, 8, 1), &shot);
+        assert_eq!(text(&got), ["a [2/10]"]);
+        assert_eq!(
+            (got.cells[1].bg, got.cells[1].width),
+            (RED, CellWidth::Narrow)
+        );
     }
 
     #[test]

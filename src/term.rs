@@ -57,6 +57,34 @@ pub struct Snapshot {
     /// `None` while the cursor is hidden.
     pub cursor: Option<Cursor>,
     pub modes: Modes,
+    /// `Some` only while scrolling.
+    pub scroll: Option<ScrollPosition>,
+}
+
+/// A step through a pane's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scroll {
+    /// Starts scrolling without moving.
+    Start,
+    LineUp,
+    LineDown,
+    HalfUp,
+    HalfDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    /// Returns to live output.
+    Stop,
+}
+
+/// Where the view is in the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollPosition {
+    /// Lines between the view and the live screen.
+    pub offset: usize,
+    /// Lines of history.
+    pub history: usize,
 }
 
 /// Cursor position in cells from the top left.
@@ -146,4 +174,6 @@ pub trait Screen: Send {
     /// Copies the visible screen into `into`, reusing its buffers.
     fn snapshot(&mut self, into: &mut Snapshot);
     fn resize(&mut self, size: Size);
+    /// Moves the view through the history.
+    fn scroll(&mut self, scroll: Scroll);
 }
