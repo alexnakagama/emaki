@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # Server core
 
 **Goal:** a pure `server::core` that turns client input and pane exits into effects: prefix keys, pane lifecycle, focus, widths. No threads, sockets or PTYs.

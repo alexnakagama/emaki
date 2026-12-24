@@ -1,7 +1,7 @@
 # Architecture
 
-> Planned design. Only `layout`, `term` and the pure part of `server::render` exist so
-> far; create each other module when it has real code, and update this page as it lands.
+> Planned design. Only `layout`, `term`, `server::core` and the pure part of
+> `server::render` exist so far; create each other module when it has real code, and update this page as it lands.
 
 ## Layout model
 
@@ -55,6 +55,15 @@ Pane events (`Dirty`, `Title`, `Bell`, `Exited`) go to a callback that must not 
 Not supported yet: scrolling, selection, mouse modes, clipboard, hyperlinks, underline
 colour, palette changes and replies to colour or pixel-size queries.
 
+## Core
+
+`server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
+
+- Events are client input, a new view size and a pane's exit.
+- Effects spawn, write to, resize and close panes, draw a `Scene`, detach and exit.
+
+The thread that receives the events and carries out the effects is not written yet.
+
 ## Rendering
 
 `server::render` is pure ([ADR 0008](decisions/0008-render-frames.md)):
@@ -71,7 +80,7 @@ The render thread, its pacing and the delivery to clients are not written yet.
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: columns, focus, widths, viewport (exists)  |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
-| `server`   | `core` (state, input dispatch) and `render` (compositing and diffing exist) |
+| `server`   | `core` (state, input dispatch) and `render` (compositing and diffing); threads and sockets to come |
 | `client`   | Raw mode, input forwarding, writing frames                           |
 | `protocol` | Length-prefixed messages between client and server, version-checked  |
 
