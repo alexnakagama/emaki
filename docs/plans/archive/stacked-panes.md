@@ -1,3 +1,5 @@
+Status: done 2026-12-24
+
 # Stacked panes
 
 **Goal:** a column holds several panes. `Ctrl-b v` opens one below the focused pane, and `j`/`k` or down/up move focus within the stack.

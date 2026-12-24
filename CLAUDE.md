@@ -3,9 +3,9 @@
 A terminal multiplexer in Rust with niri-style scrollable tiling. It is meant as a
 daily tmux replacement for the author and for other people, used mostly locally.
 
-Status: early development. One session of side-by-side columns runs behind a socket and
-survives detaching. Workspaces, stacked panes, scrollback viewing and configuration do not
-exist yet; `docs/architecture.md` also describes the plan.
+Status: early development. One session of side-by-side columns, each a stack of panes, runs
+behind a socket and survives detaching. Workspaces, scrollback viewing and configuration do
+not exist yet; `docs/architecture.md` also describes the plan.
 
 ## Stack
 

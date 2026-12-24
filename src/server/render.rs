@@ -13,17 +13,20 @@ pub use diff::diff;
 pub use worker::{ClientId, ToClient};
 pub(super) use worker::{RenderMsg, run};
 
-use crate::layout::{Placement, Workspace};
+use crate::layout::{Divider, Placement, Workspace};
 use crate::term::{Cell, Cursor, Size};
 
 /// What a frame shows, detached from the workspace so it can change threads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Scene {
     pub view: Size,
-    /// The panes overlapping the view, from left to right.
+    /// The panes overlapping the view, column by column from the left and top
+    /// to bottom.
     pub panes: Vec<Placement>,
     /// View columns holding a separator.
     pub separators: Vec<u16>,
+    /// The lines between stacked panes that overlap the view.
+    pub dividers: Vec<Divider>,
 }
 
 impl From<&Workspace> for Scene {
@@ -33,6 +36,7 @@ impl From<&Workspace> for Scene {
             view: Size { cols, rows },
             panes: workspace.visible().collect(),
             separators: workspace.separators().collect(),
+            dividers: workspace.dividers().collect(),
         }
     }
 }
@@ -109,6 +113,17 @@ mod tests {
         fn open(&mut self, width: Width) {
             let id = PaneId(self.panes.len() as _);
             self.ws.open(id, width);
+            self.start(id);
+        }
+
+        fn open_below(&mut self) {
+            let id = PaneId(self.panes.len() as _);
+            assert!(self.ws.open_below(id));
+            self.start(id);
+        }
+
+        /// Runs a program in the new pane `id`, at the size it was given.
+        fn start(&mut self, id: PaneId) {
             let placement = self.ws.visible().find(|p| p.pane == id).unwrap();
             self.panes.push(Host::new(Size {
                 cols: placement.cols,
@@ -155,6 +170,14 @@ mod tests {
         rig.open(Width::Half);
         rig.show();
         rig.panes[1].feed("\x1b[H ab漢\x1b[?25h".as_bytes());
+        rig.show();
+        // Stacks two panes, then moves the focus and so the green edges.
+        rig.open_below();
+        rig.panes[3].feed("low 漢\r\nx".as_bytes());
+        rig.show();
+        assert!(rig.ws.focus_up());
+        rig.show();
+        assert!(rig.ws.focus_down());
         rig.show();
     }
 

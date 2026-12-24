@@ -82,9 +82,22 @@ impl State {
         );
     }
 
+    /// Opens a pane below the focused one, if its column has room.
+    fn open_below(&mut self, effects: &mut Vec<Effect>) {
+        let pane = PaneId(self.next);
+        self.resize(effects, |workspace| {
+            workspace.open_below(pane);
+        });
+        if let Some((pane, size)) = sizes(&self.workspace).find(|&(id, _)| id == pane) {
+            self.next += 1;
+            effects.push(Effect::Spawn { pane, size });
+        }
+    }
+
     fn run(&mut self, effects: &mut Vec<Effect>, command: Command) {
         match command {
             Command::Open => self.open(effects),
+            Command::OpenBelow => self.open_below(effects),
             Command::Close => {
                 if let Some(pane) = self.workspace.focused() {
                     effects.push(Effect::Close(pane));
@@ -93,6 +106,8 @@ impl State {
             }
             Command::FocusLeft => _ = self.workspace.focus_left(),
             Command::FocusRight => _ = self.workspace.focus_right(),
+            Command::FocusUp => _ = self.workspace.focus_up(),
+            Command::FocusDown => _ = self.workspace.focus_down(),
             Command::CycleWidth => self.resize(effects, |workspace| {
                 workspace.cycle_width();
             }),
@@ -106,9 +121,12 @@ impl State {
         }
     }
 
-    /// Removes the column of `pane`, ending the session if it was the last.
+    /// Removes `pane`, resizing those left in its column and ending the session
+    /// if it was the last.
     fn close(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
-        if self.workspace.close(pane) && self.workspace.focused().is_none() {
+        let mut closed = false;
+        self.resize(effects, |workspace| closed = workspace.close(pane));
+        if closed && self.workspace.focused().is_none() {
             effects.push(Effect::Exit);
         }
     }
@@ -139,7 +157,7 @@ impl State {
 
 /// The size of every pane, in view or not.
 fn sizes(workspace: &Workspace) -> impl Iterator<Item = (PaneId, Size)> {
-    workspace.columns().map(|placement| {
+    workspace.panes().map(|placement| {
         let size = Size {
             cols: placement.cols,
             rows: placement.rows,
@@ -314,6 +332,55 @@ mod tests {
             assert_eq!(update(&mut state, Event::PaneExited(PaneId(1))), []);
         }
 
+        /// The effect that gives `pane` a height, at the default width.
+        fn resized(pane: u64, rows: u16) -> Effect {
+            Effect::Resize {
+                pane: PaneId(pane),
+                size: Size { rows, ..HALF },
+            }
+        }
+
+        #[test]
+        fn open_below_resizes_only_the_stack() {
+            let (mut state, _) = after(b"\x02c");
+            let effects = update(&mut state, Event::Input(b"\x02v".to_vec()));
+            let spawn = Effect::Spawn {
+                pane: PaneId(2),
+                size: Size { rows: 11, ..HALF },
+            };
+            assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
+            assert_eq!(state.workspace.focused(), Some(PaneId(2)));
+        }
+
+        #[test]
+        fn open_below_without_room_does_nothing() {
+            let (mut state, _) = State::new(Size { cols: 80, rows: 2 });
+            let effects = update(&mut state, Event::Input(b"\x02v".to_vec()));
+            assert_eq!(effects, []);
+            assert_eq!(state.next, 1);
+        }
+
+        #[test]
+        fn closing_or_exiting_in_a_stack_resizes_the_survivor() {
+            let (mut state, _) = after(b"\x02v");
+            let effects = update(&mut state, Event::Input(b"\x02x".to_vec()));
+            let close = Effect::Close(PaneId(1));
+            assert_eq!(effects, [close, resized(0, 24), drawn(&state)]);
+
+            let (mut state, _) = after(b"\x02v");
+            let effects = update(&mut state, Event::PaneExited(PaneId(0)));
+            assert_eq!(effects, [resized(1, 24), drawn(&state)]);
+        }
+
+        #[test]
+        fn input_follows_the_focus_within_a_stack() {
+            let (mut state, _) = after(b"\x02v");
+            let input = b"a\x02k b\x02j c".to_vec();
+            let effects = update(&mut state, Event::Input(input));
+            let expected = [write(1, b"a"), write(0, b" b"), write(1, b" c")];
+            assert_eq!(effects, expected);
+        }
+
         #[test]
         fn closing_the_last_pane_exits_and_ignores_the_rest() {
             let (_, effects) = after(b"\x02x\x02cls");
@@ -432,7 +499,7 @@ mod tests {
     #[test]
     fn effects_match_the_workspace_over_every_short_sequence() {
         let inputs = [
-            "a", "\x02", "c", "x", "l", "\x02c", "\x02x", "\x02h", "\x02r", "\x02=",
+            "a", "\x02", "c", "x", "l", "\x02c", "\x02x", "\x02h", "\x02r", "\x02v", "\x02k",
         ];
         let mut events: Vec<_> = inputs
             .map(|input| Event::Input(input.into()))

@@ -1,8 +1,8 @@
 # Architecture
 
-> Design, partly built. One session with one workspace of side-by-side columns runs, and
-> can be detached from and reattached to. Workspaces, stacked panes, animation and
-> configuration are planned. Update this page as they land.
+> Design, partly built. One session with one workspace of columns, each a stack of panes,
+> runs and can be detached from and reattached to. Workspaces, animation and configuration
+> are planned. Update this page as they land.
 
 ## Layout model
 
@@ -25,8 +25,10 @@ server, where the socket is and how they talk.
 ## Keys
 
 After the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
-column, `x` closes it, `h` and `l` move the focus, `r` cycles the width presets, `-` and
-`=` shrink and grow the column, and `d` detaches.
+column, `v` opens a pane below the focused one, `x` closes the focused pane, `h` and `l`
+move the focus between columns, `k` and `j` (or up and down) move it within a stack, `r`
+cycles the width presets, `-` and `=` shrink and grow the column, and `d` detaches.
+[ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave.
 
 ## Server threads
 
@@ -82,7 +84,8 @@ process. There is one client at a time. `server::daemon` is the server process.
 Composing and diffing in `server::render` are pure
 ([ADR 0008](decisions/0008-render-frames.md)):
 
-- `Scene::from(&Workspace)` takes the view size, the placements in view and the separators.
+- `Scene::from(&Workspace)` takes the view size, the placements in view, the separators and the
+  dividers.
 - `compose` draws a scene and the panes' snapshots into a `Frame`.
 - `diff` turns the previous and next frame into the bytes for the host terminal.
 
@@ -94,7 +97,7 @@ and sends the client its frames. The next frame waits for the client's ack
 
 | Module     | Responsibility                                                       |
 |------------|----------------------------------------------------------------------|
-| `layout`   | Pure data and operations: columns, focus, widths, viewport (exists)  |
+| `layout`   | Pure data and operations: columns, stacks, focus, widths, viewport (exists) |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
 | `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
 | `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |

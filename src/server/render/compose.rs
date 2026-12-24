@@ -1,12 +1,13 @@
-//! Draws a scene's panes and separators into a frame.
+//! Draws a scene's panes, separators and dividers into a frame.
 
 use std::ops::Range;
 
 use super::{Frame, Scene};
-use crate::layout::{PaneId, Placement};
+use crate::layout::{Divider, PaneId, Placement};
 use crate::term::{Cell, CellWidth, Color, Cursor, Snapshot};
 
 const SEPARATOR: char = '│';
+const DIVIDER: char = '─';
 const FOCUSED: Color = Color::Indexed(2);
 const UNFOCUSED: Color = Color::Indexed(8);
 
@@ -29,16 +30,17 @@ pub fn compose<'a>(
         }
     }
     draw_separators(scene, into);
+    draw_dividers(scene, into);
 }
 
 fn draw_pane(placement: &Placement, snapshot: &Snapshot, into: &mut Frame) {
-    let x = i64::from(placement.x);
+    let (x, y) = (i64::from(placement.x), i64::from(placement.y));
     let width = usize::from(into.size.cols);
     // The pane columns and rows that the placement, snapshot and view share.
     let cols = clip(x, placement.cols.min(snapshot.size.cols), into.size.cols);
-    let rows = placement.rows.min(snapshot.size.rows).min(into.size.rows);
+    let rows = clip(y, placement.rows.min(snapshot.size.rows), into.size.rows);
 
-    for row in 0..usize::from(rows) {
+    for row in rows.clone() {
         for col in cols.clone() {
             let from = row * usize::from(snapshot.size.cols) + col;
             let Some(cell) = snapshot.cells.get(from) else {
@@ -52,8 +54,8 @@ fn draw_pane(placement: &Placement, snapshot: &Snapshot, into: &mut Frame) {
                 CellWidth::Wide => col + 1 == cols.end || !is(from + 1, CellWidth::Spacer),
                 CellWidth::Spacer => col == cols.start || !is(from - 1, CellWidth::Wide),
             };
-            // `col` is in `cols`, so `x + col` is in the view.
-            let to = row * width + (x + col as i64) as usize;
+            // `row` is in `rows` and `col` in `cols`, so both are in the view.
+            let to = (y + row as i64) as usize * width + (x + col as i64) as usize;
             into.cells[to] = if halved { half(cell) } else { cell.clone() };
         }
     }
@@ -61,10 +63,12 @@ fn draw_pane(placement: &Placement, snapshot: &Snapshot, into: &mut Frame) {
     if placement.focused {
         into.cursor = snapshot
             .cursor
-            .filter(|cursor| cols.contains(&usize::from(cursor.col)) && cursor.row < rows)
+            .filter(|cursor| {
+                cols.contains(&usize::from(cursor.col)) && rows.contains(&usize::from(cursor.row))
+            })
             .map(|cursor| Cursor {
                 col: (x + i64::from(cursor.col)) as u16,
-                row: cursor.row,
+                row: (y + i64::from(cursor.row)) as u16,
             });
     }
 }
@@ -92,18 +96,44 @@ fn draw_separators(scene: &Scene, into: &mut Frame) {
     let focused = scene.panes.iter().find(|placement| placement.focused);
     let width = usize::from(into.size.cols);
     for &col in scene.separators.iter().filter(|&&col| col < into.size.cols) {
-        let beside_focus = focused.is_some_and(|pane| {
+        let beside_focus = focused.filter(|pane| {
             let (col, x) = (i64::from(col), i64::from(pane.x));
             col == x - 1 || col == x + i64::from(pane.cols)
         });
-        let cell = Cell {
-            ch: SEPARATOR,
-            fg: if beside_focus { FOCUSED } else { UNFOCUSED },
-            ..Cell::default()
-        };
-        for row in 0..usize::from(into.size.rows) {
-            into.cells[row * width + usize::from(col)] = cell.clone();
+        for row in 0..into.size.rows {
+            // Green only along the focused pane's own rows.
+            let beside_focus = beside_focus.is_some_and(|pane| {
+                let (row, y) = (i64::from(row), i64::from(pane.y));
+                (y..y + i64::from(pane.rows)).contains(&row)
+            });
+            into.cells[usize::from(row) * width + usize::from(col)] = line(SEPARATOR, beside_focus);
         }
+    }
+}
+
+fn draw_dividers(scene: &Scene, into: &mut Frame) {
+    let focused = scene.panes.iter().find(|placement| placement.focused);
+    let width = usize::from(into.size.cols);
+    for &Divider { x, y, cols } in scene.dividers.iter().filter(|d| d.y < into.size.rows) {
+        let beside_focus = focused.is_some_and(|pane| {
+            let (row, top) = (i64::from(y), i64::from(pane.y));
+            pane.x == x && (row == top - 1 || row == top + i64::from(pane.rows))
+        });
+        let x = i64::from(x);
+        for col in clip(x, cols, into.size.cols) {
+            // `col` is in the clipped range, so `x + col` is in the view.
+            let to = usize::from(y) * width + (x + col as i64) as usize;
+            into.cells[to] = line(DIVIDER, beside_focus);
+        }
+    }
+}
+
+/// A cell of a separator or divider.
+fn line(ch: char, beside_focus: bool) -> Cell {
+    Cell {
+        ch,
+        fg: if beside_focus { FOCUSED } else { UNFOCUSED },
+        ..Cell::default()
     }
 }
 
@@ -156,6 +186,7 @@ mod tests {
         Placement {
             pane: PANE,
             x,
+            y: 0,
             cols,
             rows,
             focused: true,
@@ -167,6 +198,7 @@ mod tests {
             view: Size { cols, rows },
             panes: vec![placement],
             separators: Vec::new(),
+            dividers: Vec::new(),
         };
         let mut frame = Frame::default();
         compose(&scene, |_| Some(snapshot), &mut frame);
@@ -287,6 +319,7 @@ mod tests {
             view: frame.size,
             panes: vec![placement(0, 3, 1)],
             separators: Vec::new(),
+            dividers: Vec::new(),
         };
         compose(&scene, |_| None, &mut frame);
         assert_eq!(frame, Frame::blank(scene.view));
@@ -307,11 +340,102 @@ mod tests {
             view: Size { cols: 8, rows: 2 },
             panes: vec![placement(2, 2, 2)],
             separators: vec![1, 4, 7],
+            dividers: Vec::new(),
         };
         let mut frame = Frame::default();
         compose(&scene, |_| None, &mut frame);
         assert_eq!(text(&frame), [" │  │  │", " │  │  │"]);
         let colors = [1, 4, 7].map(|col| frame.cells[col].fg);
         assert_eq!(colors, [FOCUSED, FOCUSED, UNFOCUSED]);
+    }
+
+    #[test]
+    fn a_lower_pane_is_offset_and_clipped() {
+        let mut shot = snapshot(&["ab", "cd", "ef"]);
+        shot.cursor = Some(Cursor { col: 1, row: 1 });
+        let at = |y| Placement {
+            y,
+            ..placement(0, 2, 3)
+        };
+        let below = draw(2, 3, at(1), &shot);
+        assert_eq!(text(&below), ["  ", "ab", "cd"]);
+        assert_eq!(below.cursor, Some(Cursor { col: 1, row: 2 }));
+        let above = draw(2, 3, at(-1), &shot);
+        assert_eq!(text(&above), ["cd", "ef", "  "]);
+        assert_eq!(above.cursor, Some(Cursor { col: 1, row: 0 }));
+        let gone = draw(2, 3, at(-2), &shot);
+        assert_eq!(text(&gone), ["ef", "  ", "  "]);
+        assert_eq!(gone.cursor, None);
+        for y in [-3, 3, i32::MIN, i32::MAX] {
+            assert_eq!(
+                draw(2, 3, at(y), &shot),
+                Frame::blank(Size { cols: 2, rows: 3 })
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_focused_panes_edges_are_green() {
+        // Three panes of one row in the left column, the middle one focused,
+        // and a second column of the same stack beside it.
+        let focused = Placement {
+            y: 2,
+            ..placement(0, 2, 1)
+        };
+        let divider = |x, y| Divider { x, y, cols: 2 };
+        let scene = Scene {
+            view: Size { cols: 5, rows: 7 },
+            panes: vec![focused],
+            separators: vec![2],
+            dividers: vec![divider(0, 1), divider(0, 3), divider(0, 5), divider(3, 1)],
+        };
+        let mut frame = Frame::default();
+        compose(&scene, |_| None, &mut frame);
+        assert_eq!(
+            text(&frame),
+            [
+                "  │  ",
+                "──│──",
+                "  │  ",
+                "──│  ",
+                "  │  ",
+                "──│  ",
+                "  │  "
+            ]
+        );
+        let green: Vec<_> = (0..frame.cells.len())
+            .filter(|&at| frame.cells[at].fg == FOCUSED)
+            .map(|at| (at % 5, at / 5))
+            .collect();
+        assert_eq!(green, [(0, 1), (1, 1), (2, 2), (0, 3), (1, 3)]);
+    }
+
+    #[test]
+    fn dividers_are_clipped() {
+        let scene = Scene {
+            view: Size { cols: 4, rows: 3 },
+            panes: Vec::new(),
+            separators: Vec::new(),
+            dividers: vec![
+                Divider {
+                    x: -2,
+                    y: 0,
+                    cols: 4,
+                },
+                Divider {
+                    x: 3,
+                    y: 1,
+                    cols: 4,
+                },
+                Divider {
+                    x: 0,
+                    y: 3,
+                    cols: 4,
+                },
+            ],
+        };
+        let mut frame = Frame::default();
+        compose(&scene, |_| None, &mut frame);
+        assert_eq!(text(&frame), ["──  ", "   ─", "    "]);
     }
 }

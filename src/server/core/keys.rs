@@ -9,9 +9,12 @@ const ESC: u8 = 0x1b;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
     Open,
+    OpenBelow,
     Close,
     FocusLeft,
     FocusRight,
+    FocusUp,
+    FocusDown,
     CycleWidth,
     Shrink,
     Grow,
@@ -21,7 +24,10 @@ pub(super) enum Command {
 impl Command {
     /// Whether the command's key works again without the prefix.
     fn repeats(self) -> bool {
-        !matches!(self, Command::Open | Command::Close | Command::Detach)
+        !matches!(
+            self,
+            Command::Open | Command::OpenBelow | Command::Close | Command::Detach
+        )
     }
 }
 
@@ -113,12 +119,17 @@ fn send(actions: &mut Vec<Action>, bytes: &[u8]) {
 /// The command bound to the key at the start of `input`, and the key's length.
 fn binding(input: &[u8]) -> Option<(Command, usize)> {
     let command = match input {
+        [ESC, b'[' | b'O', b'A', ..] => return Some((Command::FocusUp, 3)),
+        [ESC, b'[' | b'O', b'B', ..] => return Some((Command::FocusDown, 3)),
         [ESC, b'[' | b'O', b'C', ..] => return Some((Command::FocusRight, 3)),
         [ESC, b'[' | b'O', b'D', ..] => return Some((Command::FocusLeft, 3)),
         [b'c', ..] => Command::Open,
+        [b'v', ..] => Command::OpenBelow,
         [b'x', ..] => Command::Close,
         [b'h', ..] => Command::FocusLeft,
         [b'l', ..] => Command::FocusRight,
+        [b'k', ..] => Command::FocusUp,
+        [b'j', ..] => Command::FocusDown,
         [b'r', ..] => Command::CycleWidth,
         [b'-', ..] => Command::Shrink,
         [b'=', ..] => Command::Grow,
@@ -175,8 +186,15 @@ mod tests {
 
     #[test]
     fn every_binding_runs_its_command() {
-        let bindings: [(&[u8], Command); 12] = [
+        let bindings: [(&[u8], Command); 19] = [
             (b"c", Open),
+            (b"v", OpenBelow),
+            (b"k", FocusUp),
+            (b"j", FocusDown),
+            (b"\x1b[A", FocusUp),
+            (b"\x1b[B", FocusDown),
+            (b"\x1bOA", FocusUp),
+            (b"\x1bOB", FocusDown),
             (b"x", Close),
             (b"h", FocusLeft),
             (b"l", FocusRight),
@@ -210,7 +228,7 @@ mod tests {
 
     #[test]
     fn unbound_keys_are_swallowed_whole() {
-        let keys: [&[u8]; 11] = [
+        let keys: [&[u8]; 10] = [
             b"z",
             "é".as_bytes(),
             "漢".as_bytes(),
@@ -218,7 +236,6 @@ mod tests {
             b"\x1ba",
             b"\x1b[15~",
             b"\x1b[1;5C",
-            b"\x1b[A",
             b"\x1bOP",
             b"\x1b[[A",
             b"\x1b\x1b[C",
@@ -248,6 +265,19 @@ mod tests {
     }
 
     #[test]
+    fn vertical_focus_keys_repeat() {
+        assert_eq!(
+            parse(&[b"\x02kj\x1b[A", b"\x1bOB"]),
+            [
+                Action::Run(FocusUp),
+                Action::Run(FocusDown),
+                Action::Run(FocusUp),
+                Action::Run(FocusDown),
+            ]
+        );
+    }
+
+    #[test]
     fn any_other_key_ends_the_repeat_and_reaches_the_pane() {
         for key in [b"c".as_slice(), b"x", b"d", b"z", b"\x1b", b"\x1b[15~"] {
             let input = [b"\x02l", key, b"l"].concat();
@@ -270,7 +300,13 @@ mod tests {
 
     #[test]
     fn open_close_and_detach_do_not_repeat() {
-        for (key, command) in [(b'c', Open), (b'x', Close), (b'd', Detach)] {
+        let cases = [
+            (b'c', Open),
+            (b'v', OpenBelow),
+            (b'x', Close),
+            (b'd', Detach),
+        ];
+        for (key, command) in cases {
             assert_eq!(
                 parse(&[&[PREFIX, key, key]]),
                 [Action::Run(command), sent(&[key])]

@@ -11,24 +11,38 @@ const SEPARATOR: i64 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PaneId(pub u64);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Column {
-    pane: PaneId,
+    /// From top to bottom; never empty.
+    panes: Vec<PaneId>,
+    /// Index of the column's focused pane.
+    focus: usize,
     width: Width,
 }
 
-/// Where a column sits relative to the viewport, unclipped.
+/// Where a pane sits relative to the viewport, unclipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
     pub pane: PaneId,
     /// Left edge in cells from the left of the view; may be negative.
     pub x: i32,
+    /// Top edge in cells from the top of the view; may be negative.
+    pub y: i32,
     pub cols: u16,
     pub rows: u16,
     pub focused: bool,
 }
 
-/// One strip of single-pane columns and the view onto it.
+/// The line between two panes of a stack, one row high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Divider {
+    /// Left edge in cells from the left of the view; may be negative.
+    pub x: i32,
+    pub y: u16,
+    pub cols: u16,
+}
+
+/// One strip of columns and the view onto it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     columns: Vec<Column>,
@@ -63,19 +77,53 @@ impl Workspace {
         } else {
             self.focus + 1
         };
-        self.columns.insert(at, Column { pane, width });
+        let column = Column {
+            panes: vec![pane],
+            focus: 0,
+            width,
+        };
+        self.columns.insert(at, column);
         self.focus = at;
         self.follow_focus();
         true
     }
 
-    /// Closes the column holding `pane`. Closing the focused column focuses its
-    /// left neighbour, or else the new first column. Returns `false` if `pane`
-    /// is unknown.
-    pub fn close(&mut self, pane: PaneId) -> bool {
-        let Some(at) = self.index_of(pane) else {
+    /// Opens a pane below the focused one, in its column, and focuses it.
+    /// Returns `false` if the workspace is empty, `pane` is already open, or
+    /// some pane of the stack would be left without a row.
+    pub fn open_below(&mut self, pane: PaneId) -> bool {
+        if self.index_of(pane).is_some() {
+            return false;
+        }
+        let rows = usize::from(self.view_rows);
+        let Some(column) = self.columns.get_mut(self.focus) else {
             return false;
         };
+        // One row for each pane and each divider, counting the new ones.
+        if 2 * column.panes.len() + 1 > rows {
+            return false;
+        }
+        column.focus += 1;
+        column.panes.insert(column.focus, pane);
+        true
+    }
+
+    /// Closes `pane`, and its column with it if it was the only one there.
+    /// Closing a column's focused pane focuses the one above, or else the new
+    /// first one; closing the focused column focuses its left neighbour, or
+    /// else the new first column. Returns `false` if `pane` is unknown.
+    pub fn close(&mut self, pane: PaneId) -> bool {
+        let Some((at, row)) = self.position_of(pane) else {
+            return false;
+        };
+        let column = &mut self.columns[at];
+        if column.panes.len() > 1 {
+            column.panes.remove(row);
+            if row <= column.focus {
+                column.focus = column.focus.saturating_sub(1);
+            }
+            return true;
+        }
         // Where the focused column is on screen, to keep it there if it survives.
         let screen_x = (at != self.focus).then(|| self.start_of(self.focus) - self.scroll);
         self.columns.remove(at);
@@ -91,10 +139,11 @@ impl Workspace {
 
     /// Focuses `pane`. Returns `false` if it is unknown or already focused.
     pub fn focus(&mut self, pane: PaneId) -> bool {
-        match self.index_of(pane) {
-            Some(at) => self.focus_index(at),
-            None => false,
-        }
+        let Some((at, row)) = self.position_of(pane) else {
+            return false;
+        };
+        let moved = self.focus_row(at, row);
+        self.focus_index(at) || moved
     }
 
     /// Focuses the column to the left, stopping at the first.
@@ -110,9 +159,27 @@ impl Workspace {
         self.focus_index(self.focus + 1)
     }
 
+    /// Focuses the pane above in the column, stopping at the first.
+    pub fn focus_up(&mut self) -> bool {
+        match self.columns.get(self.focus) {
+            Some(column) if column.focus > 0 => self.focus_row(self.focus, column.focus - 1),
+            _ => false,
+        }
+    }
+
+    /// Focuses the pane below in the column, stopping at the last.
+    pub fn focus_down(&mut self) -> bool {
+        match self.columns.get(self.focus) {
+            Some(column) => self.focus_row(self.focus, column.focus + 1),
+            None => false,
+        }
+    }
+
     /// The focused pane, or `None` if the workspace is empty.
     pub fn focused(&self) -> Option<PaneId> {
-        self.columns.get(self.focus).map(|column| column.pane)
+        self.columns
+            .get(self.focus)
+            .map(|column| column.panes[column.focus])
     }
 
     /// Sets the focused column's width. Returns `false` if the workspace is
@@ -166,37 +233,97 @@ impl Workspace {
     /// The view columns holding a separator, from left to right.
     pub fn separators(&self) -> impl Iterator<Item = u16> {
         let view = i64::from(self.view_cols);
-        self.columns()
+        self.spans()
             .skip(1)
-            .map(|placement| i64::from(placement.x) - SEPARATOR)
+            .map(|(_, x, _)| x - SEPARATOR)
             .filter(move |x| (0..view).contains(x))
             // Within `0..view`, so it fits in `u16`.
             .map(|x| x as u16)
     }
 
-    /// Every column from left to right, including those outside the view.
-    pub fn columns(&self) -> impl Iterator<Item = Placement> {
+    /// Every pane, column by column from the left and top to bottom, including
+    /// those outside the view.
+    pub fn panes(&self) -> impl Iterator<Item = Placement> {
+        self.spans().flat_map(move |(at, x, cols)| {
+            let column = &self.columns[at];
+            let stack = self.stack(column);
+            column.panes.iter().enumerate().map(move |(row, &pane)| {
+                let (y, rows) = stack(row);
+                Placement {
+                    pane,
+                    x: saturate(x),
+                    y: saturate(y),
+                    cols,
+                    rows,
+                    focused: at == self.focus && row == column.focus,
+                }
+            })
+        })
+    }
+
+    /// The panes that overlap the view, in the same order.
+    pub fn visible(&self) -> impl Iterator<Item = Placement> {
+        let (view_cols, view_rows) = (i64::from(self.view_cols), i64::from(self.view_rows));
+        self.panes().filter(move |placement| {
+            let (x, y) = (i64::from(placement.x), i64::from(placement.y));
+            x < view_cols
+                && x + i64::from(placement.cols) > 0
+                && y < view_rows
+                && y + i64::from(placement.rows) > 0
+        })
+    }
+
+    /// The dividers that overlap the view, in the order of the panes above them.
+    pub fn dividers(&self) -> impl Iterator<Item = Divider> {
+        let (view_cols, view_rows) = (i64::from(self.view_cols), i64::from(self.view_rows));
+        self.spans()
+            .filter(move |&(_, x, cols)| x < view_cols && x + i64::from(cols) > 0)
+            .flat_map(move |(at, x, cols)| {
+                let column = &self.columns[at];
+                let stack = self.stack(column);
+                (0..column.panes.len() - 1)
+                    .map(move |row| {
+                        let (y, rows) = stack(row);
+                        y + i64::from(rows)
+                    })
+                    .filter(move |y| (0..view_rows).contains(y))
+                    .map(move |y| Divider {
+                        x: saturate(x),
+                        // Within `0..view_rows`, so it fits in `u16`.
+                        y: y as u16,
+                        cols,
+                    })
+            })
+    }
+
+    /// Gives `(y, rows)` of each pane of `column`, by its index. Heights are as
+    /// equal as they can be, spare rows going to the top. If not every pane can
+    /// have a row, each gets one and the stack shifts to show the focused pane.
+    fn stack(&self, column: &Column) -> impl Fn(usize) -> (i64, u16) + use<> {
+        let view = i64::from(self.view_rows);
+        let count = column.panes.len() as i64;
+        // What the dividers leave for the panes.
+        let free = (view - (count - 1)).max(count);
+        let (rows, spare) = (free / count, free % count);
+        // Above 0 only when the stack is taller than the view.
+        let shift = (2 * column.focus as i64 - (view - 1)).max(0);
+        let shift = if free + count - 1 > view { shift } else { 0 };
+        move |index| {
+            let index = index as i64;
+            let y = index * (rows + 1) + index.min(spare) - shift;
+            // At most `view_rows`, so it fits in `u16`.
+            (y, (rows + i64::from(index < spare)) as u16)
+        }
+    }
+
+    /// `(index, x, cols)` of every column, `x` being relative to the view.
+    fn spans(&self) -> impl Iterator<Item = (usize, i64, u16)> {
         let mut start = 0;
         self.columns.iter().enumerate().map(move |(at, column)| {
             let cols = column.width.resolve(self.view_cols);
             let x = start - self.scroll;
             start += i64::from(cols) + SEPARATOR;
-            Placement {
-                pane: column.pane,
-                x: x.clamp(i32::MIN.into(), i32::MAX.into()) as i32,
-                cols,
-                rows: self.view_rows,
-                focused: at == self.focus,
-            }
-        })
-    }
-
-    /// The columns that overlap the view, from left to right.
-    pub fn visible(&self) -> impl Iterator<Item = Placement> {
-        let view = i64::from(self.view_cols);
-        self.columns().filter(move |placement| {
-            let x = i64::from(placement.x);
-            x < view && x + i64::from(placement.cols) > 0
+            (at, x, cols)
         })
     }
 
@@ -233,9 +360,32 @@ impl Workspace {
         true
     }
 
-    fn index_of(&self, pane: PaneId) -> Option<usize> {
-        self.columns.iter().position(|column| column.pane == pane)
+    /// Makes pane `row` the focused one of column `at`. The width stays, so the
+    /// view does not move.
+    fn focus_row(&mut self, at: usize, row: usize) -> bool {
+        let column = &mut self.columns[at];
+        if row >= column.panes.len() || row == column.focus {
+            return false;
+        }
+        column.focus = row;
+        true
     }
+
+    fn index_of(&self, pane: PaneId) -> Option<usize> {
+        self.position_of(pane).map(|(at, _)| at)
+    }
+
+    /// The column and row of `pane`.
+    fn position_of(&self, pane: PaneId) -> Option<(usize, usize)> {
+        self.columns.iter().enumerate().find_map(|(at, column)| {
+            let row = column.panes.iter().position(|&id| id == pane)?;
+            Some((at, row))
+        })
+    }
+}
+
+fn saturate(cells: i64) -> i32 {
+    cells.clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
 #[cfg(test)]
@@ -255,12 +405,12 @@ mod tests {
     }
 
     fn order(ws: &Workspace) -> Vec<PaneId> {
-        ws.columns.iter().map(|column| column.pane).collect()
+        ws.columns.iter().flat_map(|c| c.panes.clone()).collect()
     }
 
     /// `(x, cols)` of every column.
     fn spans(ws: &Workspace) -> Vec<(i32, u16)> {
-        ws.columns().map(|p| (p.x, p.cols)).collect()
+        ws.panes().map(|p| (p.x, p.cols)).collect()
     }
 
     fn shown(ws: &Workspace) -> Vec<PaneId> {
@@ -270,7 +420,7 @@ mod tests {
     #[test]
     fn view_is_empty_without_columns() {
         let ws = workspace(&[]);
-        assert_eq!(ws.columns().count(), 0);
+        assert_eq!(ws.panes().count(), 0);
         assert_eq!(ws.visible().count(), 0);
     }
 
@@ -279,7 +429,7 @@ mod tests {
         let ws = workspace(&[A, B]);
         assert_eq!(spans(&ws), [(0, 39), (40, 39)]);
         assert!(
-            ws.columns()
+            ws.panes()
                 .all(|p| p.rows == 24 && p.focused == (p.pane == B))
         );
     }
@@ -311,7 +461,7 @@ mod tests {
         }
         ws.focus(C);
         ws.focus(PaneId(4));
-        let x = |ws: &Workspace| ws.columns().find(|p| p.focused).map(|p| p.x);
+        let x = |ws: &Workspace| ws.panes().find(|p| p.focused).map(|p| p.x);
         let before = x(&ws);
         assert!(ws.close(B));
         assert_eq!(x(&ws), before);
@@ -322,7 +472,7 @@ mod tests {
         let mut ws = workspace(&[A, B, C]);
         ws.set_view(100, 30);
         assert_eq!(spans(&ws), [(-49, 49), (1, 49), (51, 49)]);
-        assert!(ws.columns().all(|p| p.rows == 30));
+        assert!(ws.panes().all(|p| p.rows == 30));
         ws.set_view(0, 0);
         assert_eq!(spans(&ws), [(-4, 1), (-2, 1), (0, 1)]);
         assert_eq!(shown(&ws), [C]);
@@ -356,7 +506,7 @@ mod tests {
     }
 
     fn widths(ws: &Workspace) -> Vec<u16> {
-        ws.columns().map(|p| p.cols).collect()
+        ws.panes().map(|p| p.cols).collect()
     }
 
     #[test]
@@ -416,6 +566,119 @@ mod tests {
         assert_eq!(ws.columns[0].width, Width::Full);
     }
 
+    /// `A`, `B` and `C` from top to bottom in one column, `C` focused.
+    fn stacked(rows: u16) -> Workspace {
+        let mut ws = Workspace::new(80, rows);
+        assert!(ws.open(A, Width::Half));
+        assert!(ws.open_below(B));
+        assert!(ws.open_below(C));
+        ws
+    }
+
+    /// `(y, rows)` of every pane.
+    fn heights(ws: &Workspace) -> Vec<(i32, u16)> {
+        ws.panes().map(|p| (p.y, p.rows)).collect()
+    }
+
+    fn divider_rows(ws: &Workspace) -> Vec<u16> {
+        ws.dividers().map(|d| d.y).collect()
+    }
+
+    #[test]
+    fn stack_shares_the_height_with_spare_rows_at_the_top() {
+        let mut ws = stacked(24);
+        assert_eq!(heights(&ws), [(0, 8), (9, 7), (17, 7)]);
+        assert_eq!(divider_rows(&ws), [8, 16]);
+        ws.set_view(80, 25);
+        assert_eq!(heights(&ws), [(0, 8), (9, 8), (18, 7)]);
+    }
+
+    #[test]
+    fn stack_opens_below_the_focused_pane() {
+        let mut ws = workspace(&[A]);
+        assert!(ws.open_below(B));
+        assert!(ws.focus_up());
+        assert!(ws.open_below(C));
+        assert_eq!(order(&ws), [A, C, B]);
+        assert_eq!(ws.focused(), Some(C));
+    }
+
+    #[test]
+    fn stack_refuses_a_pane_it_has_no_room_for() {
+        assert!(!workspace(&[]).open_below(A));
+        let mut ws = stacked(5);
+        assert_eq!(heights(&ws), [(0, 1), (2, 1), (4, 1)]);
+        assert!(!ws.open_below(PaneId(4)));
+        assert!(!ws.open_below(A));
+        assert_eq!(order(&ws), [A, B, C]);
+    }
+
+    #[test]
+    fn stack_shifts_to_show_the_focused_pane_when_the_view_is_too_short() {
+        let mut ws = stacked(24);
+        ws.set_view(80, 2);
+        assert_eq!(heights(&ws), [(-3, 1), (-1, 1), (1, 1)]);
+        assert_eq!(shown(&ws), [C]);
+        assert_eq!(divider_rows(&ws), [0]);
+        assert!(ws.focus_up());
+        assert_eq!(heights(&ws), [(-1, 1), (1, 1), (3, 1)]);
+        assert_eq!(shown(&ws), [B]);
+    }
+
+    #[test]
+    fn stack_focus_stops_at_the_ends_and_is_remembered() {
+        let mut ws = stacked(24);
+        assert!(!ws.focus_down());
+        assert!(ws.focus_up());
+        assert!(ws.open(PaneId(4), Width::Half));
+        assert!(!ws.focus_up());
+        assert!(ws.focus_left());
+        assert_eq!(ws.focused(), Some(B));
+        assert!(ws.focus_up());
+        assert!(!ws.focus_up());
+        assert!(ws.focus(C));
+        assert_eq!(ws.focused(), Some(C));
+        assert!(!ws.focus(C));
+    }
+
+    #[test]
+    fn stack_close_focuses_the_pane_above() {
+        let mut ws = stacked(24);
+        ws.focus(B);
+        assert!(ws.close(B));
+        assert_eq!(ws.focused(), Some(A));
+        assert!(ws.close(A));
+        assert_eq!(ws.focused(), Some(C));
+        assert!(ws.close(C));
+        assert_eq!(ws.focused(), None);
+    }
+
+    #[test]
+    fn stack_close_of_another_pane_keeps_focus() {
+        for closed in [A, C] {
+            let mut ws = stacked(24);
+            ws.focus(B);
+            assert!(ws.close(closed));
+            assert_eq!(ws.focused(), Some(B));
+        }
+    }
+
+    #[test]
+    fn stack_dividers_outside_the_view_are_left_out() {
+        let mut ws = stacked(24);
+        ws.open(PaneId(4), Width::Full);
+        assert_eq!(ws.dividers().count(), 0);
+        ws.focus(C);
+        assert_eq!(
+            ws.dividers().next(),
+            Some(Divider {
+                x: 0,
+                y: 8,
+                cols: 39
+            })
+        );
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Open(Width),
@@ -426,10 +689,13 @@ mod tests {
         SetWidth(Width),
         CycleWidth,
         AdjustWidth(i16),
-        SetView(u16),
+        SetView(u16, u16),
+        OpenBelow,
+        FocusUp,
+        FocusDown,
     }
 
-    const OPS: [Op; 18] = [
+    const OPS: [Op; 21] = [
         Op::Open(Width::OneThird),
         Op::Open(Width::Half),
         Op::Open(Width::Full),
@@ -445,9 +711,12 @@ mod tests {
         Op::CycleWidth,
         Op::AdjustWidth(7),
         Op::AdjustWidth(-7),
-        Op::SetView(1),
-        Op::SetView(20),
-        Op::SetView(81),
+        Op::SetView(1, 1),
+        Op::SetView(20, 4),
+        Op::SetView(81, 24),
+        Op::OpenBelow,
+        Op::FocusUp,
+        Op::FocusDown,
     ];
 
     /// Applies `op`, numbering opened panes from `next`.
@@ -464,15 +733,55 @@ mod tests {
             Op::SetWidth(width) => _ = ws.set_width(width),
             Op::CycleWidth => _ = ws.cycle_width(),
             Op::AdjustWidth(delta) => _ = ws.adjust_width(delta),
-            Op::SetView(cols) => ws.set_view(cols, 24),
+            Op::SetView(cols, rows) => ws.set_view(cols, rows),
+            Op::OpenBelow => {
+                if ws.open_below(PaneId(*next)) {
+                    *next += 1;
+                }
+            }
+            Op::FocusUp => _ = ws.focus_up(),
+            Op::FocusDown => _ = ws.focus_down(),
+        }
+    }
+
+    /// The focused pane is in view, and every stack fills the height, or has
+    /// one row per pane if it cannot.
+    fn check_stacks(ws: &Workspace, history: &[Op]) {
+        let view = i64::from(ws.view_rows);
+        let panes: Vec<_> = ws.panes().collect();
+        for p in panes.iter().filter(|p| p.focused) {
+            let y = i64::from(p.y);
+            assert!(y >= 0 && y + i64::from(p.rows) <= view, "{history:?}");
+        }
+        let mut rest = panes.as_slice();
+        for column in &ws.columns {
+            assert!(column.focus < column.panes.len(), "{history:?}");
+            let (stack, others) = rest.split_at(column.panes.len());
+            rest = others;
+            for pair in stack.windows(2) {
+                let below = pair[0].y + i32::from(pair[0].rows) + 1;
+                assert_eq!(pair[1].y, below, "{history:?}");
+                assert!(
+                    (0..=1).contains(&(pair[0].rows - pair[1].rows)),
+                    "{history:?}"
+                );
+            }
+            let (first, last) = (stack[0], stack[stack.len() - 1]);
+            if 2 * stack.len() as i64 - 1 <= view {
+                let end = i64::from(last.y) + i64::from(last.rows);
+                assert_eq!((first.y, end), (0, view), "{history:?}");
+            } else {
+                assert!(stack.iter().all(|p| p.rows == 1), "{history:?}");
+            }
         }
     }
 
     fn check(before: &Workspace, after: &Workspace, history: &[Op]) {
         let view = i64::from(after.view_cols);
         assert_eq!(after.focused().is_none(), after.columns.is_empty());
+        check_stacks(after, history);
 
-        let focused: Vec<_> = after.columns().filter(|p| p.focused).collect();
+        let focused: Vec<_> = after.panes().filter(|p| p.focused).collect();
         assert_eq!(
             focused.len(),
             usize::from(!after.columns.is_empty()),
@@ -484,16 +793,42 @@ mod tests {
             assert!(x >= 0 && x + i64::from(p.cols) <= view, "{history:?}");
         }
 
-        let strip: i64 = after.columns().map(|p| i64::from(p.cols) + 1).sum::<i64>() - 1;
-        let end = (strip - view).max(0);
+        let strip: i64 = after.spans().map(|(_, _, cols)| i64::from(cols) + 1).sum();
+        let end = (strip - 1 - view).max(0);
         assert!((0..=end).contains(&after.scroll), "{history:?}");
 
-        if let Some(Op::Open(_) | Op::Close(_) | Op::Focus(_) | Op::FocusLeft | Op::FocusRight) =
-            history.last()
-        {
-            for old in &before.columns {
-                if let Some(new) = after.columns.iter().find(|c| c.pane == old.pane) {
-                    assert_eq!(new.width, old.width, "{history:?}");
+        // Only the width operations and a view change may resize other columns.
+        let opens_or_focuses = matches!(
+            history.last(),
+            Some(
+                Op::Open(_)
+                    | Op::OpenBelow
+                    | Op::Close(_)
+                    | Op::Focus(_)
+                    | Op::FocusLeft
+                    | Op::FocusRight
+                    | Op::FocusUp
+                    | Op::FocusDown
+            )
+        );
+        if !opens_or_focuses {
+            return;
+        }
+        for old in &before.columns {
+            let survivor = after
+                .columns
+                .iter()
+                .find(|new| new.panes.iter().any(|pane| old.panes.contains(pane)));
+            let Some(new) = survivor else {
+                continue;
+            };
+            assert_eq!(new.width, old.width, "{history:?}");
+            if new.panes == old.panes {
+                let size = |ws: &Workspace, id: PaneId| {
+                    ws.panes().find(|p| p.pane == id).map(|p| (p.cols, p.rows))
+                };
+                for &pane in &old.panes {
+                    assert_eq!(size(after, pane), size(before, pane), "{history:?}");
                 }
             }
         }

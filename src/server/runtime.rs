@@ -400,6 +400,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stack_takes_input_and_survives_closing_a_pane() {
+        let (_server, mut term) = answering();
+        term.client.input(b"\x02v".to_vec());
+        term.wait_until(|text| text.matches("ready").count() == 2);
+
+        term.client.input(b"\x02k".to_vec());
+        // Not a bound key, which would repeat the focus command instead.
+        term.client.input(b"upper\r".to_vec());
+        term.wait_for("got:upper");
+        let screen = term.text();
+        let divider = screen.find('─').expect("no divider");
+        assert!(screen.find("got:upper").unwrap() < divider, "{screen}");
+
+        term.client.input(b"\x02x".to_vec());
+        term.wait_until(|text| !text.contains('─') && !text.contains("got:upper"));
+        term.client.input(b"after\r".to_vec());
+        term.wait_for("got:after");
+    }
+
+    #[test]
     fn typing_works_beside_a_flooding_pane() {
         let (_server, mut term) = answering();
         term.client.input(b"flood\r".to_vec());
