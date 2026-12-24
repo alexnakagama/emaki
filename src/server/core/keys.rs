@@ -15,6 +15,12 @@ pub(super) enum Command {
     FocusRight,
     FocusUp,
     FocusDown,
+    WorkspaceUp,
+    WorkspaceDown,
+    /// The workspace at this position, counting from 0 at the top.
+    Workspace(usize),
+    MoveColumnUp,
+    MoveColumnDown,
     CycleWidth,
     Shrink,
     Grow,
@@ -26,7 +32,11 @@ impl Command {
     fn repeats(self) -> bool {
         !matches!(
             self,
-            Command::Open | Command::OpenBelow | Command::Close | Command::Detach
+            Command::Open
+                | Command::OpenBelow
+                | Command::Close
+                | Command::Workspace(_)
+                | Command::Detach
         )
     }
 }
@@ -130,6 +140,11 @@ fn binding(input: &[u8]) -> Option<(Command, usize)> {
         [b'l', ..] => Command::FocusRight,
         [b'k', ..] => Command::FocusUp,
         [b'j', ..] => Command::FocusDown,
+        [b'K', ..] => Command::WorkspaceUp,
+        [b'J', ..] => Command::WorkspaceDown,
+        [digit @ b'1'..=b'9', ..] => Command::Workspace(usize::from(digit - b'1')),
+        [b'{', ..] => Command::MoveColumnUp,
+        [b'}', ..] => Command::MoveColumnDown,
         [b'r', ..] => Command::CycleWidth,
         [b'-', ..] => Command::Shrink,
         [b'=', ..] => Command::Grow,
@@ -186,7 +201,7 @@ mod tests {
 
     #[test]
     fn every_binding_runs_its_command() {
-        let bindings: [(&[u8], Command); 19] = [
+        let bindings: [(&[u8], Command); 25] = [
             (b"c", Open),
             (b"v", OpenBelow),
             (b"k", FocusUp),
@@ -206,6 +221,12 @@ mod tests {
             (b"-", Shrink),
             (b"=", Grow),
             (b"d", Detach),
+            (b"K", WorkspaceUp),
+            (b"J", WorkspaceDown),
+            (b"1", Workspace(0)),
+            (b"9", Workspace(8)),
+            (b"{", MoveColumnUp),
+            (b"}", MoveColumnDown),
         ];
         for (key, command) in bindings {
             let input = [b"\x02", key].concat();
@@ -274,6 +295,28 @@ mod tests {
                 Action::Run(FocusUp),
                 Action::Run(FocusDown),
             ]
+        );
+    }
+
+    #[test]
+    fn workspace_and_move_keys_repeat() {
+        assert_eq!(
+            parse(&[b"\x02JK{}"]),
+            [
+                Action::Run(WorkspaceDown),
+                Action::Run(WorkspaceUp),
+                Action::Run(MoveColumnUp),
+                Action::Run(MoveColumnDown),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_digit_neither_repeats_nor_continues_a_repeat() {
+        assert_eq!(parse(&[b"\x0212"]), [Action::Run(Workspace(0)), sent(b"2")]);
+        assert_eq!(
+            parse(&[b"\x02J2"]),
+            [Action::Run(WorkspaceDown), sent(b"2")]
         );
     }
 

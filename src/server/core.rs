@@ -5,7 +5,7 @@ mod keys;
 
 use keys::{Action, Command, Keys};
 
-use crate::layout::{PaneId, Width, Workspace};
+use crate::layout::{PaneId, Width, Workspace, Workspaces};
 use crate::server::render::Scene;
 use crate::term::Size;
 
@@ -47,7 +47,7 @@ pub enum Effect {
 
 #[derive(Debug, Clone)]
 pub struct State {
-    workspace: Workspace,
+    workspaces: Workspaces,
     keys: Keys,
     /// The id of the next pane to open.
     next: u64,
@@ -59,7 +59,7 @@ impl State {
     /// A session with one pane, and the effects that start it.
     pub fn new(size: Size) -> (Self, Vec<Effect>) {
         let mut state = Self {
-            workspace: Workspace::new(size.cols, size.rows),
+            workspaces: Workspaces::new(size.cols, size.rows),
             keys: Keys::default(),
             next: 0,
             scene: Scene::default(),
@@ -74,9 +74,10 @@ impl State {
     fn open(&mut self, effects: &mut Vec<Effect>) {
         let pane = PaneId(self.next);
         self.next += 1;
-        self.workspace.open(pane, Width::Half);
+        self.workspaces
+            .change(|workspace| workspace.open(pane, Width::Half));
         effects.extend(
-            sizes(&self.workspace)
+            sizes(&self.workspaces)
                 .find(|&(id, _)| id == pane)
                 .map(|(pane, size)| Effect::Spawn { pane, size }),
         );
@@ -85,10 +86,10 @@ impl State {
     /// Opens a pane below the focused one, if its column has room.
     fn open_below(&mut self, effects: &mut Vec<Effect>) {
         let pane = PaneId(self.next);
-        self.resize(effects, |workspace| {
-            workspace.open_below(pane);
+        self.resize(effects, |workspaces| {
+            workspaces.change(|workspace| workspace.open_below(pane));
         });
-        if let Some((pane, size)) = sizes(&self.workspace).find(|&(id, _)| id == pane) {
+        if let Some((pane, size)) = sizes(&self.workspaces).find(|&(id, _)| id == pane) {
             self.next += 1;
             effects.push(Effect::Spawn { pane, size });
         }
@@ -99,23 +100,29 @@ impl State {
             Command::Open => self.open(effects),
             Command::OpenBelow => self.open_below(effects),
             Command::Close => {
-                if let Some(pane) = self.workspace.focused() {
+                if let Some(pane) = self.workspaces.active().focused() {
                     effects.push(Effect::Close(pane));
                     self.close(effects, pane);
                 }
             }
-            Command::FocusLeft => _ = self.workspace.focus_left(),
-            Command::FocusRight => _ = self.workspace.focus_right(),
-            Command::FocusUp => _ = self.workspace.focus_up(),
-            Command::FocusDown => _ = self.workspace.focus_down(),
-            Command::CycleWidth => self.resize(effects, |workspace| {
-                workspace.cycle_width();
+            Command::FocusLeft => _ = self.workspaces.change(Workspace::focus_left),
+            Command::FocusRight => _ = self.workspaces.change(Workspace::focus_right),
+            Command::FocusUp => _ = self.workspaces.change(Workspace::focus_up),
+            Command::FocusDown => _ = self.workspaces.change(Workspace::focus_down),
+            // Switching and moving change no pane's size.
+            Command::WorkspaceUp => _ = self.workspaces.switch_up(),
+            Command::WorkspaceDown => _ = self.workspaces.switch_down(),
+            Command::Workspace(at) => _ = self.workspaces.switch_to(at),
+            Command::MoveColumnUp => _ = self.workspaces.move_column_up(),
+            Command::MoveColumnDown => _ = self.workspaces.move_column_down(),
+            Command::CycleWidth => self.resize(effects, |workspaces| {
+                workspaces.change(|workspace| workspace.cycle_width());
             }),
-            Command::Shrink => self.resize(effects, |workspace| {
-                workspace.adjust_width(-WIDTH_STEP);
+            Command::Shrink => self.resize(effects, |workspaces| {
+                workspaces.change(|workspace| workspace.adjust_width(-WIDTH_STEP));
             }),
-            Command::Grow => self.resize(effects, |workspace| {
-                workspace.adjust_width(WIDTH_STEP);
+            Command::Grow => self.resize(effects, |workspaces| {
+                workspaces.change(|workspace| workspace.adjust_width(WIDTH_STEP));
             }),
             Command::Detach => effects.push(Effect::Detach),
         }
@@ -125,18 +132,18 @@ impl State {
     /// if it was the last.
     fn close(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
         let mut closed = false;
-        self.resize(effects, |workspace| closed = workspace.close(pane));
-        if closed && self.workspace.focused().is_none() {
+        self.resize(effects, |workspaces| closed = workspaces.close(pane));
+        if closed && self.workspaces.is_empty() {
             effects.push(Effect::Exit);
         }
     }
 
     /// Applies `change` and resizes the panes it gave another size.
-    fn resize(&mut self, effects: &mut Vec<Effect>, change: impl FnOnce(&mut Workspace)) {
-        let before: Vec<_> = sizes(&self.workspace).collect();
-        change(&mut self.workspace);
+    fn resize(&mut self, effects: &mut Vec<Effect>, change: impl FnOnce(&mut Workspaces)) {
+        let before: Vec<_> = sizes(&self.workspaces).collect();
+        change(&mut self.workspaces);
         effects.extend(
-            sizes(&self.workspace)
+            sizes(&self.workspaces)
                 .filter(|&(pane, size)| before.iter().any(|&(id, old)| id == pane && old != size))
                 .map(|(pane, size)| Effect::Resize { pane, size }),
         );
@@ -144,10 +151,10 @@ impl State {
 
     /// Ends `effects` with the new scene, if there is one to show.
     fn draw(&mut self, effects: &mut Vec<Effect>) {
-        if self.workspace.focused().is_none() {
+        if self.workspaces.is_empty() {
             return;
         }
-        let scene = Scene::from(&self.workspace);
+        let scene = Scene::from(self.workspaces.active());
         if scene != self.scene {
             self.scene = scene.clone();
             effects.push(Effect::Draw(scene));
@@ -155,9 +162,9 @@ impl State {
     }
 }
 
-/// The size of every pane, in view or not.
-fn sizes(workspace: &Workspace) -> impl Iterator<Item = (PaneId, Size)> {
-    workspace.panes().map(|placement| {
+/// The size of every pane, in view or not, in every workspace.
+fn sizes(workspaces: &Workspaces) -> impl Iterator<Item = (PaneId, Size)> {
+    workspaces.panes().map(|placement| {
         let size = Size {
             cols: placement.cols,
             rows: placement.rows,
@@ -170,7 +177,7 @@ fn sizes(workspace: &Workspace) -> impl Iterator<Item = (PaneId, Size)> {
 pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
     let mut effects = Vec::new();
     // The session has ended.
-    if state.workspace.focused().is_none() {
+    if state.workspaces.is_empty() {
         return effects;
     }
     match event {
@@ -178,20 +185,20 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
             for action in state.keys.feed(&bytes) {
                 match action {
                     Action::Send(bytes) => {
-                        if let Some(pane) = state.workspace.focused() {
+                        if let Some(pane) = state.workspaces.active().focused() {
                             effects.push(Effect::Write { pane, bytes });
                         }
                     }
                     Action::Run(command) => state.run(&mut effects, command),
                 }
                 // Nothing is left to act on after `Exit`.
-                if state.workspace.focused().is_none() {
+                if state.workspaces.is_empty() {
                     break;
                 }
             }
         }
-        Event::Resize(size) => state.resize(&mut effects, |workspace| {
-            workspace.set_view(size.cols, size.rows);
+        Event::Resize(size) => state.resize(&mut effects, |workspaces| {
+            workspaces.set_view(size.cols, size.rows);
         }),
         Event::PaneExited(pane) => state.close(&mut effects, pane),
     }
@@ -212,7 +219,7 @@ mod tests {
         use super::*;
 
         fn drawn(state: &State) -> Effect {
-            Effect::Draw(Scene::from(&state.workspace))
+            Effect::Draw(Scene::from(state.workspaces.active()))
         }
 
         #[test]
@@ -263,7 +270,7 @@ mod tests {
             state.draw(&mut Vec::new());
             let effects = update(&mut state, Event::PaneExited(PaneId(0)));
             assert_eq!(effects, [drawn(&state)]);
-            assert_eq!(state.workspace.focused(), Some(PaneId(1)));
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
         }
 
         #[test]
@@ -283,6 +290,19 @@ mod tests {
             assert_eq!(update(&mut state, exited.clone()), [Effect::Exit]);
             assert_eq!(update(&mut state, exited), []);
             assert_eq!(update(&mut state, Event::Input(b"a".to_vec())), []);
+        }
+
+        #[test]
+        fn an_empty_workspace_draws_no_panes() {
+            let (mut state, _) = State::new(VIEW);
+            assert!(state.workspaces.switch_down());
+            let mut effects = Vec::new();
+            state.draw(&mut effects);
+            let scene = Scene {
+                view: VIEW,
+                ..Scene::default()
+            };
+            assert_eq!(effects, [Effect::Draw(scene)]);
         }
 
         #[test]
@@ -310,7 +330,7 @@ mod tests {
         }
 
         fn drawn(state: &State) -> Effect {
-            Effect::Draw(Scene::from(&state.workspace))
+            Effect::Draw(Scene::from(state.workspaces.active()))
         }
 
         #[test]
@@ -321,7 +341,7 @@ mod tests {
                 size: HALF,
             };
             assert_eq!(effects, [spawn, drawn(&state)]);
-            assert_eq!(state.workspace.focused(), Some(PaneId(1)));
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
         }
 
         #[test]
@@ -349,7 +369,7 @@ mod tests {
                 size: Size { rows: 11, ..HALF },
             };
             assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
-            assert_eq!(state.workspace.focused(), Some(PaneId(2)));
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(2)));
         }
 
         #[test]
@@ -419,7 +439,70 @@ mod tests {
         fn detach_leaves_the_panes_running() {
             let (state, effects) = after(b"\x02d");
             assert_eq!(effects, [Effect::Detach]);
-            assert_eq!(state.workspace.focused(), Some(PaneId(0)));
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(0)));
+        }
+    }
+
+    mod workspaces {
+        use super::*;
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        /// A session with pane 0 above and pane 1 below, which is focused.
+        fn two() -> State {
+            let (mut state, _) = State::new(VIEW);
+            read(&mut state, b"\x02J\x02c");
+            state
+        }
+
+        fn drawn(state: &State) -> Effect {
+            Effect::Draw(Scene::from(state.workspaces.active()))
+        }
+
+        #[test]
+        fn switching_and_moving_only_draw() {
+            let mut state = two();
+            for input in [b"\x02K", b"\x02J", b"\x02{", b"\x02}", b"\x021"] {
+                let effects = read(&mut state, input);
+                assert_eq!(effects, [drawn(&state)], "{input:?}");
+            }
+        }
+
+        #[test]
+        fn a_pane_exiting_in_a_hidden_workspace_draws_nothing() {
+            let mut state = two();
+            assert_eq!(update(&mut state, Event::PaneExited(PaneId(0))), []);
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
+        }
+
+        #[test]
+        fn closing_the_last_pane_here_but_not_elsewhere_keeps_the_session() {
+            let mut state = two();
+            let effects = read(&mut state, b"\x02x");
+            assert_eq!(effects, [Effect::Close(PaneId(1)), drawn(&state)]);
+            assert_eq!(state.workspaces.active().focused(), None);
+            read(&mut state, b"\x02K");
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(0)));
+        }
+
+        #[test]
+        fn typing_on_an_empty_workspace_is_dropped() {
+            let (mut state, _) = State::new(VIEW);
+            read(&mut state, b"\x02J");
+            assert_eq!(read(&mut state, b"ls\r"), []);
+        }
+
+        #[test]
+        fn a_digit_after_a_switch_reaches_the_pane() {
+            let mut state = two();
+            let effects = read(&mut state, b"\x02K2");
+            let write = Effect::Write {
+                pane: PaneId(0),
+                bytes: b"2".to_vec(),
+            };
+            assert_eq!(effects, [write, drawn(&state)]);
         }
     }
 
@@ -461,13 +544,17 @@ mod tests {
         }
 
         fn check(&self, state: &State, history: &[&Event]) {
-            let panes: BTreeMap<_, _> = sizes(&state.workspace)
+            let panes: BTreeMap<_, _> = sizes(&state.workspaces)
                 .map(|(pane, size)| (pane.0, size))
                 .collect();
             assert_eq!(self.panes, panes, "{history:?}");
             assert_eq!(self.exited, panes.is_empty(), "{history:?}");
             if !self.exited {
-                assert_eq!(self.scene, Scene::from(&state.workspace), "{history:?}");
+                assert_eq!(
+                    self.scene,
+                    Scene::from(state.workspaces.active()),
+                    "{history:?}"
+                );
             }
         }
     }
@@ -498,8 +585,10 @@ mod tests {
 
     #[test]
     fn effects_match_the_workspace_over_every_short_sequence() {
+        // Width and vertical focus have tests of their own; adding inputs here
+        // costs more time than they are worth.
         let inputs = [
-            "a", "\x02", "c", "x", "l", "\x02c", "\x02x", "\x02h", "\x02r", "\x02v", "\x02k",
+            "a", "\x02", "c", "x", "\x02c", "\x02x", "\x02h", "\x02v", "\x02J", "\x02K", "\x02}",
         ];
         let mut events: Vec<_> = inputs
             .map(|input| Event::Input(input.into()))

@@ -1,3 +1,5 @@
+Status: done 2026-12-24
+
 # Workspaces
 
 **Goal:** a session holds a vertical list of workspaces, each the existing strip of columns. Keys switch between them and carry the focused column along.

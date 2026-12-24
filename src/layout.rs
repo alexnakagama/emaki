@@ -1,8 +1,11 @@
-//! Pure layout model: a horizontal strip of columns seen through a viewport.
+//! Pure layout model: workspaces, each a horizontal strip of columns seen
+//! through a viewport.
 
 mod width;
+mod workspaces;
 
 pub use width::Width;
+pub use workspaces::Workspaces;
 
 /// Cells between neighbouring columns.
 const SEPARATOR: i64 = 1;
@@ -72,19 +75,11 @@ impl Workspace {
         if self.index_of(pane).is_some() {
             return false;
         }
-        let at = if self.columns.is_empty() {
-            0
-        } else {
-            self.focus + 1
-        };
-        let column = Column {
+        self.insert(Column {
             panes: vec![pane],
             focus: 0,
             width,
-        };
-        self.columns.insert(at, column);
-        self.focus = at;
-        self.follow_focus();
+        });
         true
     }
 
@@ -124,9 +119,15 @@ impl Workspace {
             }
             return true;
         }
+        self.take(at);
+        true
+    }
+
+    /// Removes column `at`, which must exist, moving focus as `close` describes.
+    fn take(&mut self, at: usize) -> Column {
         // Where the focused column is on screen, to keep it there if it survives.
         let screen_x = (at != self.focus).then(|| self.start_of(self.focus) - self.scroll);
-        self.columns.remove(at);
+        let column = self.columns.remove(at);
         if at <= self.focus {
             self.focus = self.focus.saturating_sub(1);
         }
@@ -134,7 +135,19 @@ impl Workspace {
             self.scroll = self.start_of(self.focus) - screen_x;
         }
         self.follow_focus();
-        true
+        column
+    }
+
+    /// Puts `column` right of the focused one and focuses it.
+    fn insert(&mut self, column: Column) {
+        let at = if self.columns.is_empty() {
+            0
+        } else {
+            self.focus + 1
+        };
+        self.columns.insert(at, column);
+        self.focus = at;
+        self.follow_focus();
     }
 
     /// Focuses `pane`. Returns `false` if it is unknown or already focused.

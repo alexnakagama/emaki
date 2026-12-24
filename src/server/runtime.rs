@@ -420,6 +420,24 @@ mod tests {
     }
 
     #[test]
+    fn leaving_an_empty_workspace_shows_the_first_shell_again() {
+        let (_server, mut term) = answering();
+        term.client.input(b"above\r".to_vec());
+        term.wait_for("got:above");
+
+        term.client.input(b"\x02J".to_vec());
+        term.wait_until(|text| text.trim().is_empty());
+        term.client.input(b"\x02c".to_vec());
+        term.wait_for("ready");
+        term.client.input(b"below\r".to_vec());
+        term.wait_for("got:below");
+        assert!(!term.text().contains("got:above"), "{}", term.text());
+
+        term.client.input(b"\x02K".to_vec());
+        term.wait_until(|text| text.contains("got:above") && !text.contains("got:below"));
+    }
+
+    #[test]
     fn typing_works_beside_a_flooding_pane() {
         let (_server, mut term) = answering();
         term.client.input(b"flood\r".to_vec());

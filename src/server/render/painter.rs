@@ -94,11 +94,13 @@ mod tests {
     use super::*;
     use crate::layout::Width;
     use crate::layout::Workspace;
-    use crate::term::Cell;
+    use crate::term::testing::Host;
+    use crate::term::{Cell, Cursor};
 
     const VIEW: Size = Size { cols: 20, rows: 2 };
 
-    /// Fills the screen with a letter and counts the copies.
+    /// Fills the screen with a letter and counts the copies. The letter is `x`
+    /// in the first copy and `y` afterwards.
     struct Fake {
         size: Size,
         copies: Arc<AtomicUsize>,
@@ -106,15 +108,16 @@ mod tests {
 
     impl Screen for Fake {
         fn snapshot(&mut self, into: &mut Snapshot) {
-            self.copies.fetch_add(1, Ordering::Relaxed);
+            let before = self.copies.fetch_add(1, Ordering::Relaxed);
             let cell = Cell {
-                ch: 'x',
+                ch: if before == 0 { 'x' } else { 'y' },
                 ..Cell::default()
             };
             let len = usize::from(self.size.cols) * usize::from(self.size.rows);
             into.size = self.size;
             into.cells.clear();
             into.cells.resize(len, cell);
+            into.cursor = Some(Cursor { col: 0, row: 0 });
         }
 
         fn resize(&mut self, size: Size) {
@@ -197,6 +200,32 @@ mod tests {
         let first = rig.paint();
         rig.painter.forget_frame();
         assert_eq!(rig.paint(), first);
+    }
+
+    #[test]
+    fn an_empty_workspace_is_blank_until_a_full_one_returns() {
+        let mut rig = Rig::new();
+        let mut host = Host::new(VIEW);
+        host.feed(&rig.paint());
+        assert!(host.snapshot().cursor.is_some());
+
+        let empty = Workspace::new(VIEW.cols, VIEW.rows);
+        rig.painter.set_scene(Scene::from(&empty));
+        host.feed(&rig.paint());
+        let blank = host.snapshot();
+        assert!(blank.cells.iter().all(|cell| *cell == Cell::default()));
+        assert_eq!(blank.cursor, None);
+
+        assert!(!rig.painter.dirty(PaneId(2)));
+        assert!(rig.paint().is_empty());
+        assert_eq!(rig.copies(), [0, 1, 1]);
+
+        rig.painter.set_scene(Scene::from(&rig.ws));
+        host.feed(&rig.paint());
+        assert_eq!(rig.copies(), [0, 1, 2]);
+        let back = host.snapshot();
+        assert!(back.cells.iter().any(|cell| cell.ch == 'y'));
+        assert!(back.cursor.is_some());
     }
 
     #[test]

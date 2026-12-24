@@ -1,12 +1,13 @@
 # Architecture
 
-> Design, partly built. One session with one workspace of columns, each a stack of panes,
-> runs and can be detached from and reattached to. Workspaces, animation and configuration
-> are planned. Update this page as they land.
+> Design, partly built. One session of workspaces, each a strip of columns of stacked panes,
+> runs and can be detached from and reattached to. Scrollback viewing, animation and
+> configuration are planned. Update this page as they land.
 
 ## Layout model
 
-- A session has workspaces, arranged vertically.
+- A session has workspaces, arranged vertically. The last is always empty, and any other
+  empty one is removed once you leave it.
 - A workspace is an unbounded horizontal strip of columns.
 - A column holds one or more vertically stacked panes.
 - The viewport is a window onto the strip and scrolls to keep the focused column visible.
@@ -27,8 +28,11 @@ server, where the socket is and how they talk.
 After the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
 column, `v` opens a pane below the focused one, `x` closes the focused pane, `h` and `l`
 move the focus between columns, `k` and `j` (or up and down) move it within a stack, `r`
-cycles the width presets, `-` and `=` shrink and grow the column, and `d` detaches.
-[ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave.
+cycles the width presets, `-` and `=` shrink and grow the column, and `d` detaches. `K` and
+`J` switch to the workspace above or below, `1` to `9` switch by position, and `{` and `}`
+move the focused column up or down a workspace.
+[ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave, and
+[ADR 0013](decisions/0013-workspaces.md) how workspaces do.
 
 ## Server threads
 
@@ -73,6 +77,8 @@ colour, palette changes and replies to colour or pixel-size queries.
 
 - Events are client input, a new view size and a pane's exit.
 - Effects spawn, write to, resize and close panes, draw a `Scene`, detach and exit.
+- The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
+  session exits when none has a pane.
 
 `server::runtime` runs the core thread, which receives the events and carries out the
 effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
@@ -97,7 +103,7 @@ and sends the client its frames. The next frame waits for the client's ack
 
 | Module     | Responsibility                                                       |
 |------------|----------------------------------------------------------------------|
-| `layout`   | Pure data and operations: columns, stacks, focus, widths, viewport (exists) |
+| `layout`   | Pure data and operations: workspaces, columns, stacks, focus, widths, viewport (exists) |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
 | `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
 | `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |
@@ -117,9 +123,9 @@ and sends the client its frames. The next frame waits for the client's ack
 
 ## Milestones
 
-1. One workspace: open, close, focus and resize columns; viewport follows focus, no animation.
-2. Detach and reattach.
-3. Stacked panes, then workspaces.
+1. One workspace: open, close, focus and resize columns; viewport follows focus, no animation. (done)
+2. Detach and reattach. (done)
+3. Stacked panes, then workspaces. (done)
 4. Animation and configuration.
 
 ## Open questions
