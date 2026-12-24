@@ -1,0 +1,190 @@
+//! Turns a layout and pane snapshots into frames. Pure: no threads, pacing or
+//! sockets.
+
+mod compose;
+mod diff;
+mod style;
+
+pub use compose::compose;
+pub use diff::diff;
+
+use crate::layout::{Placement, Workspace};
+use crate::term::{Cell, Cursor, Size};
+
+/// What a frame shows, detached from the workspace so it can change threads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scene {
+    pub view: Size,
+    /// The panes overlapping the view, from left to right.
+    pub panes: Vec<Placement>,
+    /// View columns holding a separator.
+    pub separators: Vec<u16>,
+}
+
+impl From<&Workspace> for Scene {
+    fn from(workspace: &Workspace) -> Self {
+        let (cols, rows) = workspace.view();
+        Self {
+            view: Size { cols, rows },
+            panes: workspace.visible().collect(),
+            separators: workspace.separators().collect(),
+        }
+    }
+}
+
+/// One full screen, as the client's terminal should show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Frame {
+    pub size: Size,
+    /// Row-major, `size.cols * size.rows` long.
+    pub cells: Vec<Cell>,
+    /// `None` while the cursor is hidden.
+    pub cursor: Option<Cursor>,
+}
+
+impl Frame {
+    /// A frame of blank cells with no cursor.
+    pub fn blank(size: Size) -> Self {
+        let len = usize::from(size.cols) * usize::from(size.rows);
+        Self {
+            size,
+            cells: vec![Cell::default(); len],
+            cursor: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{PaneId, Width};
+    use crate::term::testing::Host;
+
+    #[test]
+    fn scene_takes_what_is_in_view() {
+        let mut ws = Workspace::new(80, 24);
+        for pane in 1..=3 {
+            ws.open(PaneId(pane), Width::Half);
+        }
+        let scene = Scene::from(&ws);
+        assert_eq!(scene.view, Size { cols: 80, rows: 24 });
+        let panes: Vec<_> = scene.panes.iter().map(|p| p.pane).collect();
+        assert_eq!(panes, [PaneId(2), PaneId(3)]);
+        assert_eq!(scene.separators, [0, 40]);
+    }
+
+    #[test]
+    fn scene_of_a_blank_frame() {
+        let frame = Frame::blank(Size { cols: 3, rows: 2 });
+        assert_eq!(frame.cells, vec![Cell::default(); 6]);
+        assert_eq!(frame.cursor, None);
+    }
+
+    const VIEW: Size = Size { cols: 20, rows: 4 };
+
+    /// A workspace, the programs in its panes and the terminal showing them.
+    struct Rig {
+        ws: Workspace,
+        /// Indexed by pane id.
+        panes: Vec<Host>,
+        host: Host,
+        shown: Option<Frame>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                ws: Workspace::new(VIEW.cols, VIEW.rows),
+                panes: Vec::new(),
+                host: Host::new(VIEW),
+                shown: None,
+            }
+        }
+
+        fn open(&mut self, width: Width) {
+            let id = PaneId(self.panes.len() as _);
+            self.ws.open(id, width);
+            let placement = self.ws.visible().find(|p| p.pane == id).unwrap();
+            self.panes.push(Host::new(Size {
+                cols: placement.cols,
+                rows: placement.rows,
+            }));
+        }
+
+        /// Sends the changes to the terminal and checks what it shows.
+        fn show(&mut self) {
+            let snapshots: Vec<_> = self.panes.iter_mut().map(Host::snapshot).collect();
+            let mut frame = Frame::default();
+            compose(
+                &Scene::from(&self.ws),
+                |pane| snapshots.get(pane.0 as usize),
+                &mut frame,
+            );
+            let mut bytes = Vec::new();
+            diff(self.shown.as_ref(), &frame, &mut bytes);
+            self.host.feed(&bytes);
+
+            let got = self.host.snapshot();
+            for (index, (got, want)) in got.cells.iter().zip(&frame.cells).enumerate() {
+                let cols = usize::from(VIEW.cols);
+                assert_eq!(got, want, "col {} row {}", index % cols, index / cols);
+            }
+            assert_eq!(got.cells.len(), frame.cells.len());
+            assert_eq!(got.cursor, frame.cursor);
+            self.shown = Some(frame);
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut rig = Rig::new();
+        rig.show();
+        rig.open(Width::Half);
+        rig.panes[0].feed("\x1b[1;31mred\x1b[0m 漢字 e\u{301}\r\n".as_bytes());
+        rig.panes[0].feed(b"\x1b[4:3;48;2;1;2;3mcurly\x1b[0m \x1b[7;38;5;200mx");
+        rig.show();
+        rig.open(Width::Half);
+        rig.panes[1].feed("漢漢漢漢漢\r\n\x1b[44m wide 漢 \x1b[?25l".as_bytes());
+        rig.show();
+        // Scrolls, cutting panes and their wide characters.
+        rig.open(Width::Half);
+        rig.show();
+        rig.panes[1].feed("\x1b[H ab漢\x1b[?25h".as_bytes());
+        rig.show();
+    }
+
+    #[test]
+    fn round_trip_of_random_output() {
+        const PIECES: [&str; 12] = [
+            "a",
+            " ",
+            "漢",
+            "字",
+            "é",
+            "e\u{301}",
+            "\x1b[0m",
+            "\x1b[32;2m",
+            "\x1b[3;9;100m",
+            "\r\n",
+            "\x1b[2;3H",
+            "\x1b[K",
+        ];
+        let mut seed = 1_u32;
+        let mut random = move |below: usize| {
+            // A linear congruential generator, so failures repeat.
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % below
+        };
+        let mut rig = Rig::new();
+        for _ in 0..3 {
+            rig.open(Width::Half);
+        }
+        for _ in 0..500 {
+            let pane = random(rig.panes.len());
+            for _ in 0..random(12) {
+                rig.panes[pane].feed(PIECES[random(PIECES.len())].as_bytes());
+            }
+            rig.show();
+        }
+    }
+}

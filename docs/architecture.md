@@ -1,7 +1,7 @@
 # Architecture
 
-> Planned design. Only `layout` and `term` exist so far; create each other module when
-> it has real code, and update this page as it lands.
+> Planned design. Only `layout`, `term` and the pure part of `server::render` exist so
+> far; create each other module when it has real code, and update this page as it lands.
 
 ## Layout model
 
@@ -55,13 +55,23 @@ Pane events (`Dirty`, `Title`, `Bell`, `Exited`) go to a callback that must not 
 Not supported yet: scrolling, selection, mouse modes, clipboard, hyperlinks, underline
 colour, palette changes and replies to colour or pixel-size queries.
 
+## Rendering
+
+`server::render` is pure ([ADR 0008](decisions/0008-render-frames.md)):
+
+- `Scene::from(&Workspace)` takes the view size, the placements in view and the separators.
+- `compose` draws a scene and the panes' snapshots into a `Frame`.
+- `diff` turns the previous and next frame into the bytes for the host terminal.
+
+The render thread, its pacing and the delivery to clients are not written yet.
+
 ## Modules
 
 | Module     | Responsibility                                                       |
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: columns, focus, widths, viewport (exists)  |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
-| `server`   | `core` (state, input dispatch) and `render` (compositing, diffing)   |
+| `server`   | `core` (state, input dispatch) and `render` (compositing and diffing exist) |
 | `client`   | Raw mode, input forwarding, writing frames                           |
 | `protocol` | Length-prefixed messages between client and server, version-checked  |
 
@@ -72,7 +82,7 @@ colour, palette changes and replies to colour or pixel-size queries.
 
 ## Known hard parts
 
-- Columns clipped at the viewport edge can cut a wide character in half.
+- Columns clipped at the viewport edge can cut a wide character in half; `compose` draws a space.
 - Scrolling repaints most of the screen; use synchronized output to avoid tearing.
 - Animation must be optional and able to drop frames.
 - Images (kitty graphics protocol) are deferred.

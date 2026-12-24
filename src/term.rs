@@ -7,6 +7,8 @@ mod listener;
 mod pane;
 mod pty;
 mod screen;
+#[cfg(test)]
+pub(crate) mod testing;
 
 use std::path::PathBuf;
 use std::process::ExitStatus;

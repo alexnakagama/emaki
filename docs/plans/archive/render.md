@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # Render: compositing and frame diffing (pure logic)
 
 **Goal:** turn a layout and pane snapshots into one frame, and two frames into the terminal bytes between them. No threads, pacing or sockets.

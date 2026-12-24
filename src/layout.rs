@@ -158,6 +158,22 @@ impl Workspace {
         self.follow_focus();
     }
 
+    /// The view size as `(cols, rows)`.
+    pub fn view(&self) -> (u16, u16) {
+        (self.view_cols, self.view_rows)
+    }
+
+    /// The view columns holding a separator, from left to right.
+    pub fn separators(&self) -> impl Iterator<Item = u16> {
+        let view = i64::from(self.view_cols);
+        self.columns()
+            .skip(1)
+            .map(|placement| i64::from(placement.x) - SEPARATOR)
+            .filter(move |x| (0..view).contains(x))
+            // Within `0..view`, so it fits in `u16`.
+            .map(|x| x as u16)
+    }
+
     /// Every column from left to right, including those outside the view.
     pub fn columns(&self) -> impl Iterator<Item = Placement> {
         let mut start = 0;
@@ -310,6 +326,33 @@ mod tests {
         ws.set_view(0, 0);
         assert_eq!(spans(&ws), [(-4, 1), (-2, 1), (0, 1)]);
         assert_eq!(shown(&ws), [C]);
+    }
+
+    fn separators_of(ws: &Workspace) -> Vec<u16> {
+        ws.separators().collect()
+    }
+
+    #[test]
+    fn separators_sit_left_of_every_column_but_the_first() {
+        assert_eq!(separators_of(&workspace(&[])), [] as [u16; 0]);
+        assert_eq!(separators_of(&workspace(&[A])), [] as [u16; 0]);
+        let mut ws = workspace(&[A, B]);
+        assert_eq!(ws.view(), (80, 24));
+        assert_eq!(separators_of(&ws), [39]);
+        ws.set_view(0, 0);
+        assert_eq!(ws.view(), (1, 1));
+    }
+
+    #[test]
+    fn separators_outside_the_view_are_left_out() {
+        let mut ws = workspace(&[A, B, C]);
+        // Scrolled by 39: the one left of B is at 0, the one left of C at 40.
+        assert_eq!(separators_of(&ws), [0, 40]);
+        ws.focus(A);
+        // The one left of C is at 79, the last column of the view.
+        assert_eq!(separators_of(&ws), [39, 79]);
+        ws.set_width(Width::Full);
+        assert_eq!(separators_of(&ws), [] as [u16; 0]);
     }
 
     fn widths(ws: &Workspace) -> Vec<u16> {
