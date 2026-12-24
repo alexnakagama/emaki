@@ -3,3 +3,4 @@
 //! See `docs/architecture.md` for the planned modules.
 
 pub mod layout;
+pub mod term;

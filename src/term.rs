@@ -1,0 +1,147 @@
+//! A pane's terminal and PTY, expressed in emaki's own types.
+//!
+//! This is the only module that may import `alacritty_terminal`.
+
+mod cell;
+mod listener;
+mod pane;
+mod pty;
+mod screen;
+
+use std::path::PathBuf;
+use std::process::ExitStatus;
+
+pub use pane::{PaneInput, spawn};
+pub use screen::PaneScreen;
+
+/// Size of a pane's terminal in cells.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Something a pane reports to its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneEvent {
+    /// The screen changed since the last snapshot.
+    Dirty,
+    /// The program set the title, or reset it with `None`.
+    Title(Option<String>),
+    Bell,
+    /// The pane is gone. The status is `None` if the child's is unknown.
+    Exited(Option<ExitStatus>),
+}
+
+/// How to start a pane.
+#[derive(Debug, Clone)]
+pub struct PaneOptions {
+    /// Program and arguments; `None` runs the user's shell.
+    pub command: Option<(String, Vec<String>)>,
+    /// Working directory; `None` inherits ours.
+    pub cwd: Option<PathBuf>,
+    /// Variables added to the child's environment.
+    pub env: Vec<(String, String)>,
+    /// Lines of history kept above the screen.
+    pub scrollback: usize,
+}
+
+/// A copy of the visible screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub size: Size,
+    /// Row-major, `size.cols * size.rows` long.
+    pub cells: Vec<Cell>,
+    /// `None` while the cursor is hidden.
+    pub cursor: Option<Cursor>,
+    pub modes: Modes,
+}
+
+/// Cursor position in cells from the top left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    pub col: u16,
+    pub row: u16,
+}
+
+/// Terminal modes that change how input is encoded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modes {
+    pub app_cursor: bool,
+    pub app_keypad: bool,
+    pub bracketed_paste: bool,
+    pub focus_events: bool,
+}
+
+/// One cell of the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    /// Combining characters drawn over `ch`.
+    pub zerowidth: Option<Box<[char]>>,
+    pub fg: Color,
+    pub bg: Color,
+    pub attrs: Attrs,
+    pub width: CellWidth,
+}
+
+impl Default for Cell {
+    /// A blank cell in the default colours.
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            zerowidth: None,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: Attrs::default(),
+            width: CellWidth::Narrow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Color {
+    /// The host terminal's foreground or background.
+    #[default]
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Attrs {
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub inverse: bool,
+    pub hidden: bool,
+    pub strikeout: bool,
+    pub underline: Option<Underline>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Underline {
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+/// How many columns a cell covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CellWidth {
+    #[default]
+    Narrow,
+    /// Covers this column and the next.
+    Wide,
+    /// The second column of a wide character; draw nothing.
+    Spacer,
+}
+
+/// The side of a pane that reads and resizes its terminal.
+pub trait Screen: Send {
+    /// Copies the visible screen into `into`, reusing its buffers.
+    fn snapshot(&mut self, into: &mut Snapshot);
+    fn resize(&mut self, size: Size);
+}

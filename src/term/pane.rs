@@ -1,0 +1,219 @@
+//! Starting a pane, and the side of it that takes input.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::tty::{self, Options, Shell};
+
+use super::listener::{Listener, OnEvent};
+use super::pty::PanePty;
+use super::screen::{self, PaneScreen};
+use super::{PaneEvent, PaneOptions, Size};
+
+/// The handle that sends a pane its input. It never locks the terminal, so it
+/// belongs on the core thread. Dropping it closes the pane.
+pub struct PaneInput {
+    sender: EventLoopSender,
+}
+
+impl PaneInput {
+    /// Queues bytes for the program without blocking.
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+        let bytes = bytes.into();
+        // The backend hangs on an empty write.
+        if !bytes.is_empty() {
+            // Fails only once the pane is gone, when no one is reading.
+            let _ = self.sender.send(Msg::Input(bytes.into()));
+        }
+    }
+}
+
+impl Drop for PaneInput {
+    fn drop(&mut self) {
+        let _ = self.sender.send(Msg::Shutdown);
+    }
+}
+
+/// Runs a program in a new PTY.
+///
+/// `on_event` is called from the pane's thread, at times with the terminal
+/// locked, so it must not block.
+pub fn spawn(
+    options: PaneOptions,
+    size: Size,
+    on_event: impl Fn(PaneEvent) + Send + Sync + 'static,
+) -> io::Result<(PaneInput, PaneScreen)> {
+    let on_event: OnEvent = Arc::new(on_event);
+    let size = screen::clamp(size);
+
+    let mut env = HashMap::from([
+        ("TERM".to_owned(), "xterm-256color".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+    ]);
+    env.extend(options.env);
+    let tty_options = Options {
+        shell: options
+            .command
+            .map(|(program, args)| Shell::new(program, args)),
+        working_directory: options.cwd,
+        drain_on_exit: true,
+        env,
+    };
+    // The window id only fills variables meant for X11 clients.
+    let pty = tty::new(&tty_options, screen::window_size(size), 0)?;
+
+    let listener = Listener::new(on_event.clone());
+    let screen = PaneScreen::new(size, options.scrollback, listener.clone());
+    let event_loop = EventLoop::new(
+        screen.term(),
+        listener.clone(),
+        PanePty::new(pty, on_event),
+        tty_options.drain_on_exit,
+        false,
+    )?;
+    let sender = event_loop.channel();
+    // Set before the thread starts, so no reply to the program is lost.
+    let _ = listener.sender().set(sender.clone());
+    // Not joined: the thread's result holds the PTY, whose drop waits for the
+    // child, and that must not happen on our thread.
+    drop(event_loop.spawn());
+
+    Ok((PaneInput { sender }, screen))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::term::{Screen, Snapshot};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn options(script: &str) -> PaneOptions {
+        PaneOptions {
+            command: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            cwd: None,
+            env: Vec::new(),
+            scrollback: 100,
+        }
+    }
+
+    fn start(script: &str) -> (PaneInput, PaneScreen, Receiver<PaneEvent>) {
+        let (tx, rx) = channel();
+        let size = Size { cols: 80, rows: 24 };
+        let (input, screen) = spawn(options(script), size, move |event| {
+            // The test may drop the receiver before the pane ends.
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        (input, screen, rx)
+    }
+
+    fn text(screen: &mut PaneScreen) -> String {
+        let mut snapshot = Snapshot::default();
+        screen.snapshot(&mut snapshot);
+        snapshot
+            .cells
+            .chunks(snapshot.size.cols.into())
+            .map(|row| {
+                let row: String = row.iter().map(|cell| cell.ch).collect();
+                row.trim_end().to_owned() + "\n"
+            })
+            .collect()
+    }
+
+    fn wait_for(screen: &mut PaneScreen, wanted: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !text(screen).contains(wanted) {
+            assert!(Instant::now() < deadline, "no {wanted:?} on screen");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Everything sent up to and including `Exited`.
+    fn until_exit(events: &Receiver<PaneEvent>) -> Vec<PaneEvent> {
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(PaneEvent::Exited(_))) {
+            seen.push(events.recv_timeout(TIMEOUT).expect("no exit"));
+        }
+        seen
+    }
+
+    #[test]
+    fn input_reaches_the_program() {
+        let (input, mut screen, _events) =
+            start("read line; echo \"$line:$TERM:$COLORTERM\"; sleep 60");
+        input.write("");
+        input.write("hi\n");
+        wait_for(&mut screen, "hi:xterm-256color:truecolor");
+    }
+
+    #[test]
+    fn exit_is_reported_after_the_last_output() {
+        let (_input, mut screen, events) = start("echo bye; exit 7");
+        let seen = until_exit(&events);
+        let Some(PaneEvent::Exited(Some(status))) = seen.last() else {
+            panic!("no exit status");
+        };
+        assert_eq!(status.code(), Some(7));
+        assert!(text(&mut screen).contains("bye"));
+    }
+
+    #[test]
+    fn resize_reaches_the_program() {
+        let (input, mut screen, _events) = start("read line; stty size; sleep 60");
+        screen.resize(Size {
+            cols: 100,
+            rows: 30,
+        });
+        input.write("\n");
+        wait_for(&mut screen, "30 100");
+    }
+
+    #[test]
+    fn dropping_the_input_ends_the_child() {
+        let (input, mut screen, events) = start("echo pid=$$.; exec sleep 60");
+        wait_for(&mut screen, ".");
+        let text = text(&mut screen);
+        let pid = text.split(['=', '.']).nth(1).unwrap().to_owned();
+
+        drop(input);
+        assert_eq!(until_exit(&events).last(), Some(&PaneEvent::Exited(None)));
+        // `kill -0` succeeds until the child is gone and reaped.
+        let deadline = Instant::now() + TIMEOUT;
+        while Command::new("/bin/sh")
+            .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+            .status()
+            .unwrap()
+            .success()
+        {
+            assert!(Instant::now() < deadline, "the child is still running");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error() {
+        let mut options = options("");
+        options.command = Some(("/nonexistent/program".into(), Vec::new()));
+        let size = Size { cols: 80, rows: 24 };
+        assert!(spawn(options, size, |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_flood_queues_one_dirty() {
+        let (_input, _screen, events) =
+            start("i=0; while [ $i -lt 2000 ]; do echo line $i; i=$((i+1)); done");
+        let dirty = until_exit(&events)
+            .iter()
+            .filter(|event| **event == PaneEvent::Dirty)
+            .count();
+        assert_eq!(dirty, 1);
+    }
+}

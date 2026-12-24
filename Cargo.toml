@@ -19,3 +19,6 @@ name = "emaki"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
+polling = "3"
+rustix = { version = "1", features = ["termios"] }

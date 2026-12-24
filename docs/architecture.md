@@ -1,7 +1,7 @@
 # Architecture
 
-> Planned design. Only `layout` exists so far; create each other module when it has
-> real code, and update this page as it lands.
+> Planned design. Only `layout` and `term` exist so far; create each other module when
+> it has real code, and update this page as it lands.
 
 ## Layout model
 
@@ -42,12 +42,25 @@ Rules:
 - Draw at once after idle, then at most every 8 ms, with one unacknowledged frame per client.
 - Wrap the crate's `Pty`: its own resize handler exits the process if the ioctl fails.
 
+## Panes
+
+`term::spawn` runs a program in a PTY and returns two handles
+([ADR 0007](decisions/0007-term-handles.md)):
+
+- `PaneInput`, for the core: queues input without locking. Dropping it closes the pane.
+- `PaneScreen`, for render: copies the visible screen into a `Snapshot` and resizes it,
+  through the `Screen` trait.
+
+Pane events (`Dirty`, `Title`, `Bell`, `Exited`) go to a callback that must not block.
+Not supported yet: scrolling, selection, mouse modes, clipboard, hyperlinks, underline
+colour, palette changes and replies to colour or pixel-size queries.
+
 ## Modules
 
 | Module     | Responsibility                                                       |
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: columns, focus, widths, viewport (exists)  |
-| `term`     | Trait for a pane's terminal and PTY, backed by `alacritty_terminal`  |
+| `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
 | `server`   | `core` (state, input dispatch) and `render` (compositing, diffing)   |
 | `client`   | Raw mode, input forwarding, writing frames                           |
 | `protocol` | Length-prefixed messages between client and server, version-checked  |

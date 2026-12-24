@@ -1,3 +1,4 @@
+Status: done 2026-12-24
 # Terminal and PTY module (`term`)
 
 **Goal:** spawn a program in a PTY, send it input, resize it, and copy its screen into emaki's own types. No compositing, server or client yet.
