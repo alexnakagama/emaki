@@ -1,4 +1,4 @@
-//! emaki: a terminal multiplexer with niri-style scrollable tiling.
+//! emaki: a terminal multiplexer with split-tree tiling.
 //!
 //! See `docs/architecture.md` for the planned modules.
 

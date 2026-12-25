@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Split tree layout
 **Goal:** Replace the scrolling strip of columns with a binary split tree per workspace, where every
 pane is on screen. The strip, its width presets and its slide are removed, not kept as an option.

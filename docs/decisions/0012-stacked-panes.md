@@ -1,6 +1,6 @@
 # 0012: Stacked panes
 
-Status: accepted (2026-12-24)
+Status: superseded by [0024](0024-split-tree.md) (2026-12-25)
 
 **Context.** [ADR 0006](0006-layout-behaviour.md) gave each column one pane. A column now
 holds a stack of them, which the layout, the [core](0009-core-behaviour.md) and the

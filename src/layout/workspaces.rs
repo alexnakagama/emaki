@@ -95,29 +95,31 @@ impl Workspaces {
         true
     }
 
-    /// Moves the focused column to the workspace above, right of its focused
-    /// column, and follows it. Returns `false` at the first workspace or if the
-    /// active one is empty.
-    pub fn move_column_up(&mut self) -> bool {
+    /// Moves the focused pane to the workspace above, splitting its focused
+    /// pane, and follows it. Returns `false` at the first workspace, if the
+    /// active one is empty or if there is no room there.
+    pub fn move_pane_up(&mut self) -> bool {
         match self.active.checked_sub(1) {
-            Some(to) => self.move_column(to),
+            Some(to) => self.move_pane(to),
             None => false,
         }
     }
 
-    /// As `move_column_up`, to the workspace below. A non-empty workspace always
+    /// As `move_pane_up`, to the workspace below. A non-empty workspace always
     /// has one.
-    pub fn move_column_down(&mut self) -> bool {
-        self.move_column(self.active + 1)
+    pub fn move_pane_down(&mut self) -> bool {
+        self.move_pane(self.active + 1)
     }
 
-    fn move_column(&mut self, to: usize) -> bool {
-        if to >= self.list.len() || is_vacant(self.active()) {
+    fn move_pane(&mut self, to: usize) -> bool {
+        let Some(pane) = self.active().focused() else {
+            return false;
+        };
+        // Opened there first, so that a pane without room stays where it is.
+        if !self.list.get_mut(to).is_some_and(|ws| ws.open(pane)) {
             return false;
         }
-        let from = &mut self.list[self.active];
-        let column = from.take(from.focus);
-        self.list[to].insert(column);
+        self.list[self.active].close(pane);
         self.active = to;
         self.tidy();
         true
@@ -150,7 +152,6 @@ fn is_vacant(workspace: &Workspace) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Width;
     use super::*;
 
     const A: PaneId = PaneId(1);
@@ -158,7 +159,7 @@ mod tests {
     const C: PaneId = PaneId(3);
 
     fn open(workspaces: &mut Workspaces, pane: PaneId) {
-        assert!(workspaces.change(|ws| ws.open(pane, Width::Half)));
+        assert!(workspaces.change(|ws| ws.open(pane)));
     }
 
     /// Each workspace's panes, from the top, and the active index.
@@ -237,7 +238,7 @@ mod tests {
     fn a_view_change_reaches_every_workspace() {
         let mut workspaces = two();
         workspaces.set_view(100, 30);
-        assert!(workspaces.panes().all(|p| (p.cols, p.rows) == (49, 30)));
+        assert!(workspaces.panes().all(|p| (p.cols, p.rows) == (100, 30)));
         assert_eq!(workspaces.panes().count(), 2);
         assert!(workspaces.list.iter().all(|ws| ws.view() == (100, 30)));
         open(&mut workspaces, C);
@@ -246,43 +247,47 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_column_lands_right_of_the_focused_one_and_is_followed() {
+    fn a_moved_pane_splits_the_focused_one_and_is_followed() {
         let mut workspaces = two();
         assert!(workspaces.switch_up());
         open(&mut workspaces, C);
         assert!(workspaces.change(Workspace::focus_left));
         assert!(workspaces.switch_down());
-        assert!(workspaces.move_column_up());
+        assert!(workspaces.move_pane_up());
+        // `B` split `A`, which is left of `C`.
         assert_eq!(state(&workspaces), (vec![vec![A, B, C], vec![]], 0));
         assert_eq!(workspaces.active().focused(), Some(B));
-        assert!(!workspaces.move_column_up());
+        assert!(!workspaces.move_pane_up());
     }
 
     #[test]
-    fn a_moved_column_keeps_its_width_and_stack() {
+    fn a_moved_pane_goes_alone() {
         let mut workspaces = two();
         assert!(workspaces.change(|ws| ws.open_below(C)));
-        assert!(workspaces.change(|ws| ws.set_width(Width::Full)));
-        let size = |workspaces: &Workspaces| {
-            let panes = workspaces.active().panes().filter(|p| p.pane != A);
-            panes.map(|p| (p.pane, p.cols, p.rows)).collect::<Vec<_>>()
-        };
-        let before = size(&workspaces);
-        assert!(workspaces.move_column_up());
-        assert_eq!(size(&workspaces), before);
+        assert!(workspaces.move_pane_up());
+        assert_eq!(state(&workspaces), (vec![vec![A, C], vec![B], vec![]], 0));
         assert_eq!(workspaces.active().focused(), Some(C));
     }
 
     #[test]
-    fn a_lone_column_moved_into_the_last_workspace_ends_up_where_it_was() {
+    fn a_pane_without_room_stays_where_it_is() {
+        let mut workspaces = two();
+        workspaces.set_view(4, 2);
+        let before = state(&workspaces);
+        assert!(!workspaces.move_pane_up());
+        assert_eq!(state(&workspaces), before);
+    }
+
+    #[test]
+    fn a_lone_pane_moved_into_the_last_workspace_ends_up_where_it_was() {
         let mut workspaces = Workspaces::new(80, 24);
-        assert!(!workspaces.move_column_down());
+        assert!(!workspaces.move_pane_down());
         open(&mut workspaces, A);
-        assert!(workspaces.move_column_down());
+        assert!(workspaces.move_pane_down());
         assert_eq!(state(&workspaces), (vec![vec![A], vec![]], 0));
         assert!(workspaces.switch_down());
-        assert!(!workspaces.move_column_down());
-        assert!(!workspaces.move_column_up());
+        assert!(!workspaces.move_pane_down());
+        assert!(!workspaces.move_pane_up());
     }
 
     #[test]
@@ -297,11 +302,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_column_moved_down_changes_the_active_id() {
+    fn a_lone_pane_moved_down_changes_the_active_id() {
         let mut workspaces = Workspaces::new(80, 24);
         open(&mut workspaces, A);
         assert_eq!(workspaces.active().id(), 0);
-        assert!(workspaces.move_column_down());
+        assert!(workspaces.move_pane_down());
         assert_eq!(workspaces.active().id(), 1);
         assert_eq!(workspaces.list[1].id(), 2);
     }
@@ -340,22 +345,15 @@ mod tests {
     fn apply(workspaces: &mut Workspaces, next: &mut u64, op: Op) {
         let pane = PaneId(*next);
         match op {
-            Op::Open => {
-                open(workspaces, pane);
-                *next += 1;
-            }
-            Op::OpenBelow => {
-                if workspaces.change(|ws| ws.open_below(pane)) {
-                    *next += 1;
-                }
-            }
+            Op::Open => *next += u64::from(workspaces.change(|ws| ws.open(pane))),
+            Op::OpenBelow => *next += u64::from(workspaces.change(|ws| ws.open_below(pane))),
             Op::Close(pane) => _ = workspaces.close(pane),
             Op::FocusLeft => _ = workspaces.change(Workspace::focus_left),
             Op::SwitchUp => _ = workspaces.switch_up(),
             Op::SwitchDown => _ = workspaces.switch_down(),
             Op::SwitchTo(at) => _ = workspaces.switch_to(at),
-            Op::MoveUp => _ = workspaces.move_column_up(),
-            Op::MoveDown => _ = workspaces.move_column_down(),
+            Op::MoveUp => _ = workspaces.move_pane_up(),
+            Op::MoveDown => _ = workspaces.move_pane_down(),
             Op::SetView(cols, rows) => workspaces.set_view(cols, rows),
         }
     }
@@ -380,24 +378,29 @@ mod tests {
         let view = after.active().view();
         assert!(after.list.iter().all(|ws| ws.view() == view), "{history:?}");
 
-        let ids = |workspaces: &Workspaces| sizes(workspaces).into_iter().map(|s| s.0);
-        let mut expected: Vec<u64> = ids(before).collect();
+        let ids = |workspaces: &Workspaces| {
+            sizes(workspaces)
+                .into_iter()
+                .map(|s| s.0)
+                .collect::<Vec<_>>()
+        };
+        let mut expected = ids(before);
         match history.last() {
             Some(Op::Close(pane)) => expected.retain(|&id| id != pane.0),
             // At most one new pane, numbered above every other.
             Some(Op::Open | Op::OpenBelow) => {
-                expected.extend(ids(after).skip(expected.len()).take(1));
+                expected.extend(ids(after).into_iter().skip(expected.len()).take(1));
             }
             _ => {}
         }
-        assert!(ids(after).eq(expected.iter().copied()), "{history:?}");
+        assert_eq!(ids(after), expected, "{history:?}");
         assert!(expected.windows(2).all(|w| w[0] < w[1]), "{history:?}");
 
-        let switches_or_moves = matches!(
+        let switches = matches!(
             history.last(),
-            Some(Op::SwitchUp | Op::SwitchDown | Op::SwitchTo(_) | Op::MoveUp | Op::MoveDown)
+            Some(Op::SwitchUp | Op::SwitchDown | Op::SwitchTo(_))
         );
-        if switches_or_moves {
+        if switches {
             assert_eq!(sizes(after), sizes(before), "{history:?}");
         }
     }

@@ -9,8 +9,9 @@ use crate::term::Scroll;
 const ESC: u8 = 0x1b;
 
 /// Commands that are named without a number.
-const NAMES: [(&str, Command); 18] = [
+const NAMES: [(&str, Command); 20] = [
     ("open", Command::Open),
+    ("open-right", Command::OpenRight),
     ("open-below", Command::OpenBelow),
     ("close", Command::Close),
     ("focus-left", Command::FocusLeft),
@@ -19,11 +20,12 @@ const NAMES: [(&str, Command); 18] = [
     ("focus-down", Command::FocusDown),
     ("workspace-up", Command::WorkspaceUp),
     ("workspace-down", Command::WorkspaceDown),
-    ("move-column-up", Command::MoveColumnUp),
-    ("move-column-down", Command::MoveColumnDown),
-    ("cycle-width", Command::CycleWidth),
+    ("move-pane-up", Command::MovePaneUp),
+    ("move-pane-down", Command::MovePaneDown),
     ("shrink", Command::Shrink),
     ("grow", Command::Grow),
+    ("shrink-height", Command::ShrinkHeight),
+    ("grow-height", Command::GrowHeight),
     ("detach", Command::Detach),
     ("scroll", Command::Scroll(Scroll::Start)),
     ("scroll-page-up", Command::Scroll(Scroll::PageUp)),
@@ -39,36 +41,36 @@ struct Group {
 
 /// The help, in the order it is listed. `Workspace(0)` stands for every
 /// position.
-const HELP: [Group; 4] = [
+const HELP: [Group; 3] = [
     Group {
         name: "Panes",
-        what: "stacked in a column",
-        lines: &[
-            (&[Command::OpenBelow], "open below"),
-            (&[Command::Close], "close"),
-            (&[Command::FocusUp, Command::FocusDown], "focus up / down"),
-        ],
-    },
-    Group {
-        name: "Columns",
-        what: "side by side",
+        what: "splitting the screen",
         lines: &[
             (&[Command::Open], "open"),
+            (
+                &[Command::OpenRight, Command::OpenBelow],
+                "open right / below",
+            ),
+            (&[Command::Close], "close"),
             (
                 &[Command::FocusLeft, Command::FocusRight],
                 "focus left / right",
             ),
-            (&[Command::CycleWidth], "cycle width"),
-            (&[Command::Shrink, Command::Grow], "shrink / grow"),
+            (&[Command::FocusUp, Command::FocusDown], "focus up / down"),
+            (&[Command::Shrink, Command::Grow], "narrower / wider"),
             (
-                &[Command::MoveColumnUp, Command::MoveColumnDown],
+                &[Command::ShrinkHeight, Command::GrowHeight],
+                "shorter / taller",
+            ),
+            (
+                &[Command::MovePaneUp, Command::MovePaneDown],
                 "move to the workspace above / below",
             ),
         ],
     },
     Group {
         name: "Workspaces",
-        what: "strips above and below",
+        what: "screens above and below",
         lines: &[
             (
                 &[Command::WorkspaceUp, Command::WorkspaceDown],
@@ -90,9 +92,9 @@ const HELP: [Group; 4] = [
 ];
 
 /// The hints shown after the prefix: the commands whose keys each one names.
-const HINTS: [(&[Command], &str); 9] = [
+const HINTS: [(&[Command], &str); 8] = [
     (&[Command::Open], "new"),
-    (&[Command::OpenBelow], "split"),
+    (&[Command::OpenRight, Command::OpenBelow], "split"),
     (&[Command::Close], "close"),
     (
         &[
@@ -103,7 +105,6 @@ const HINTS: [(&[Command], &str); 9] = [
         ],
         "focus",
     ),
-    (&[Command::CycleWidth], "width"),
     (&[Command::Scroll(Scroll::Start)], "scroll"),
     (&[Command::WorkspaceUp, Command::WorkspaceDown], "workspace"),
     (&[Command::Detach], "detach"),
@@ -230,7 +231,9 @@ pub struct KeyHint {
 /// What a key after the prefix does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
+    /// Splits the focused pane along its longer side.
     Open,
+    OpenRight,
     OpenBelow,
     Close,
     FocusLeft,
@@ -241,11 +244,13 @@ pub enum Command {
     WorkspaceDown,
     /// The workspace at this position, counting from 0 at the top.
     Workspace(usize),
-    MoveColumnUp,
-    MoveColumnDown,
-    CycleWidth,
+    MovePaneUp,
+    MovePaneDown,
+    /// Makes the focused pane narrower.
     Shrink,
     Grow,
+    ShrinkHeight,
+    GrowHeight,
     Detach,
     /// A step through the focused pane's history.
     Scroll(Scroll),
@@ -259,6 +264,7 @@ impl Command {
         !matches!(
             self,
             Command::Open
+                | Command::OpenRight
                 | Command::OpenBelow
                 | Command::Close
                 | Command::Workspace(_)
@@ -434,6 +440,7 @@ impl Default for Bindings {
 fn defaults() -> BTreeMap<Key, Command> {
     let named = [
         ('c', Command::Open),
+        ('s', Command::OpenRight),
         ('v', Command::OpenBelow),
         ('x', Command::Close),
         ('h', Command::FocusLeft),
@@ -442,11 +449,12 @@ fn defaults() -> BTreeMap<Key, Command> {
         ('j', Command::FocusDown),
         ('K', Command::WorkspaceUp),
         ('J', Command::WorkspaceDown),
-        ('{', Command::MoveColumnUp),
-        ('}', Command::MoveColumnDown),
-        ('r', Command::CycleWidth),
+        ('{', Command::MovePaneUp),
+        ('}', Command::MovePaneDown),
         ('-', Command::Shrink),
         ('=', Command::Grow),
+        ('_', Command::ShrinkHeight),
+        ('+', Command::GrowHeight),
         ('d', Command::Detach),
         ('[', Command::Scroll(Scroll::Start)),
         ('?', Command::Help),
@@ -588,7 +596,7 @@ mod tests {
         }
         // With its border, the box fits 23 rows.
         assert!(help.len() <= 20, "{}", help.len());
-        assert_eq!(help[0], heading("Panes", "stacked in a column"));
+        assert_eq!(help[0], heading("Panes", "splitting the screen"));
         assert!(help.contains(&line("h left / l right", "focus left / right")));
         assert!(help.contains(&line("1 2 3 4 5 6 7 8 9", "go to")));
     }
@@ -622,10 +630,9 @@ mod tests {
             hints(&Bindings::default()),
             [
                 "c new",
-                "v split",
+                "s v split",
                 "x close",
                 "h j k l focus",
-                "r width",
                 "[ scroll",
                 "K J workspace",
                 "d detach",
@@ -645,7 +652,7 @@ mod tests {
         ];
         let bindings = Bindings::new(Key::Char('\x01'), changes).unwrap();
         let hints = hints(&bindings);
-        assert_eq!(hints[..3], ["n new", "v split", "left j k l focus"]);
+        assert_eq!(hints[..3], ["n new", "s v split", "left j k l focus"]);
         assert!(hints.contains(&"J workspace".to_string()));
         assert_eq!(
             bindings.empty_hint(),

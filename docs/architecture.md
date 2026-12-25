@@ -1,17 +1,23 @@
 # Architecture
 
-> Design, partly built. One session of workspaces, each a strip of columns of stacked panes,
-> runs and can be detached from and reattached to, pane history can be read and copied, a file
-> configures it, and the strip slides when its view moves. Update this page as things land.
+> Design, partly built. One session of workspaces, each a split tree of panes, runs and can
+> be detached from and reattached to, pane history can be read and copied, and a file
+> configures it. Update this page as things land.
 
 ## Layout model
 
 - A session has workspaces, arranged vertically. The last is always empty, and any other
   empty one is removed once you leave it.
-- A workspace is an unbounded horizontal strip of columns.
-- A column holds one or more vertically stacked panes.
-- The viewport is a window onto the strip and scrolls to keep the focused column visible.
-- Column widths are presets (1/3, 1/2, 2/3, full) or a fixed number of cells.
+- A workspace is a binary split tree. Each split puts two parts side by side or one above
+  the other, with a line between them.
+- Every pane of the workspace on screen is visible. Only a terminal too small for the tree
+  clips it.
+- A new pane takes half of the focused one, along its longer side unless told which.
+- A split keeps its sides' shares when the terminal resizes.
+- Opening a pane resizes only the pane it splits, closing one only the other side of its
+  split, and focusing none.
+
+[ADR 0024](decisions/0024-split-tree.md) has the reasons and the details.
 
 ## Processes
 
@@ -26,23 +32,23 @@ server, where the socket is and how they talk.
 ## Keys
 
 By default, after the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
-column, `v` opens a pane below the focused one, `x` closes the focused pane, `h` and `l`
-move the focus between columns, `k` and `j` (or up and down) move it within a stack, `r`
-cycles the width presets, `-` and `=` shrink and grow the column, and `d` detaches. `K` and
-`J` switch to the workspace above or below, `1` to `9` switch by position, and `{` and `}`
-move the focused column up or down a workspace. `[` enters scroll mode, which reads the
-focused pane's history, and `PageUp` enters it a page up. In the mode a cursor selects text
+pane, `s` and `v` open one right of or below the focused one, `x` closes the focused pane,
+`h`, `j`, `k` and `l` (or the arrows) move the focus, `-` and `=` change its width, `_` and
+`+` its height, and `d` detaches. `K` and `J` switch to the workspace above or below, `1` to
+`9` switch by position, and `{` and `}` move the focused pane up or down a workspace.
+`[` enters scroll mode, which reads the focused
+pane's history, and `PageUp` enters it a page up. In the mode a cursor selects text
 and `y` copies it to the host clipboard.
 `/` searches the history upwards for literal text, and `n` and `N` go to the next match above
 and below.
-[ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave,
+[ADR 0024](decisions/0024-split-tree.md) covers how panes behave,
 [ADR 0013](decisions/0013-workspaces.md) how workspaces do, and
 [ADR 0014](decisions/0014-scrollback.md) scroll mode,
 [ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying, and
 [ADR 0023](decisions/0023-search.md) searching. The prefix and the keys
 after it can be [configured](#configuration); the keys of scroll mode cannot.
 
-`?` after the prefix lists the bound keys over the strip. The next key or mouse press closes
+`?` after the prefix lists the bound keys over the panes. The next key or mouse press closes
 the list and is swallowed ([ADR 0020](decisions/0020-visible-ui.md)).
 
 The host terminal marks pasted text, in which nothing is a key. It goes to the focused pane,
@@ -66,9 +72,7 @@ edits, and an error in the file stops a new one from starting. Every field is op
 prefix = "ctrl-a"           # a ctrl- key; default "ctrl-b"
 scrollback = 20000          # lines per pane, at most 1000000; default 10000
 shell = ["bash", "-l"]      # program and arguments; default is your shell
-column-width = "two-thirds" # one-third, half (default), two-thirds, full, or cells
 resize-step = 10            # cells, 1 to 255; default 5
-animation = 0               # slide time in ms, at most 1000; default 150, 0 is off
 mouse = false               # default true
 accent = "blue"             # marks the focus; default "green"
 status-bar = false          # default true
@@ -78,7 +82,7 @@ n = "open"
 c = "none"                  # unbinds
 H = "shrink"
 L = "grow"
-"|" = "cycle-width"
+"|" = "open-right"
 ```
 
 A key is a printable character, `space`, `enter`, `tab`, `up`, `down`, `left`, `right`,
@@ -88,10 +92,10 @@ A key is a printable character, `space`, `enter`, `tab`, `up`, `down`, `left`, `
 `accent` is `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white` or the
 `bright-` form of one.
 
-The commands are `open`, `open-below`, `close`, `focus-left`, `focus-right`, `focus-up`,
-`focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
-`move-column-up`, `move-column-down`, `cycle-width`, `shrink`, `grow`, `detach`, `scroll`,
-`scroll-page-up` and `help`.
+The commands are `open`, `open-right`, `open-below`, `close`, `focus-left`, `focus-right`,
+`focus-up`, `focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
+`move-pane-up`, `move-pane-down`, `shrink`, `grow`, `shrink-height`, `grow-height`,
+`detach`, `scroll`, `scroll-page-up` and `help`.
 
 ## Server threads
 
@@ -147,7 +151,7 @@ colour, palette changes and replies to colour or pixel-size queries.
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
 - With a status bar, panes are laid out in one row less than the view. The scene carries
-  what the bar, the help and an empty workspace say: the columns' names, from titles stripped
+  what the bar, the help and an empty workspace say: the panes' names, from titles stripped
   of control characters, and hints made from the bound keys
   ([ADR 0020](decisions/0020-visible-ui.md), [ADR 0021](decisions/0021-readable-ui.md)).
 
@@ -161,13 +165,12 @@ process. There is one client at a time. `server::daemon` is the server process.
 Composing and diffing in `server::render` are pure
 ([ADR 0008](decisions/0008-render-frames.md)):
 
-- `Scene::from(&Workspace)` takes the view size, the workspace's id, and the placements,
-  separators and dividers of the whole strip. `Scene::shifted` moves it sideways and keeps
-  what is in view.
+- `Scene::from(&Workspace)` takes the view size, the workspace's id, and the placements of
+  the panes and the lines between them.
 - `compose` draws a scene and the panes' snapshots into a `Frame`, with the position of a
   scrolled pane. It dims the panes without the focus, then draws the hint of an empty
-  workspace and the help over the strip, and the status bar in a row below it
-  ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the columns, and after the prefix
+  workspace and the help over the panes, and the status bar in a row below it
+  ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the panes, and after the prefix
   holds key hints instead ([ADR 0021](decisions/0021-readable-ui.md)).
 - `diff` turns the previous and next frame into the bytes for the host terminal. A frame
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
@@ -179,15 +182,11 @@ and sends the client its frames. Copied text goes out with the next one, as OSC 
 ([ADR 0017](decisions/0017-select-and-copy.md)). The next frame waits for the client's ack
 ([ADR 0010](decisions/0010-server-runtime.md)).
 
-When the view moves along the strip, the render thread slides it there
-([ADR 0016](decisions/0016-animation.md)). The core is already in the final state, and the
-position depends only on the time, so a slow client skips steps.
-
 ## Modules
 
 | Module     | Responsibility                                                       |
 |------------|----------------------------------------------------------------------|
-| `layout`   | Pure data and operations: workspaces, columns, stacks, focus, widths, viewport (exists) |
+| `layout`   | Pure data and operations: workspaces, split trees, focus, sizes (exists)                 |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
 | `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
 | `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |
@@ -201,18 +200,18 @@ position depends only on the time, so a slow client skips steps.
 
 ## Known hard parts
 
-- Columns clipped at the viewport edge can cut a wide character in half; `compose` draws a space.
+- Panes clipped by a terminal too small for them can cut a wide character in half; `compose`
+  draws a space.
 - Scrolling repaints most of the screen; use synchronized output to avoid tearing.
-- A slide repaints most of the screen in every frame, up to megabytes of colourful text.
-  It can be turned off, and drops frames for a slow client.
 - Images (kitty graphics protocol) are deferred.
 
 ## Milestones
 
-1. One workspace: open, close, focus and resize columns; viewport follows focus, no animation. (done)
+1. One workspace: open, close, focus and resize panes. (done)
 2. Detach and reattach. (done)
 3. Stacked panes, then workspaces. (done)
-4. Animation and configuration. (done)
+4. Configuration. (done)
+5. Split tree layout. (done)
 
 ## Open questions
 

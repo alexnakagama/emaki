@@ -2,7 +2,7 @@
 name = "emaki-mux"
 version = "0.1.0"
 edition = "2024"
-description = "A terminal multiplexer with niri-style scrollable tiling"
+description = "A terminal multiplexer with split-tree tiling"
 license = "MIT OR Apache-2.0"
 readme = false
 keywords = ["terminal", "multiplexer", "tiling", "tmux"]

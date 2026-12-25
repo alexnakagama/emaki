@@ -1,6 +1,6 @@
 # 0006: Layout behaviour
 
-Status: accepted (2026-12-24)
+Status: superseded by [0024](0024-split-tree.md) (2026-12-25)
 
 **Context.** [ADR 0003](0003-pure-layout-module.md) makes `layout` pure, but leaves
 open how focus, widths and the viewport behave.

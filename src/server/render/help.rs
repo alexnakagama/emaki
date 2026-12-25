@@ -1,4 +1,4 @@
-//! Draws the help: the bound keys, in a box over the middle of the strip.
+//! Draws the help: the bound keys, in a box over the middle of the panes.
 
 use super::Frame;
 use super::bar::{plain, width, write};

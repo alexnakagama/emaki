@@ -6,26 +6,21 @@ mod keys;
 mod mouse;
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint};
 use keys::{Action, Keys};
 use mouse::{Kind, Mouse};
 
-use crate::layout::{PaneId, Placement, Width, Workspace, Workspaces};
-use crate::server::render::{Bar, BarColumn, BarMode, Scene};
+use crate::layout::{PaneId, Placement, Workspace, Workspaces};
+use crate::server::render::{Bar, BarMode, BarPane, Scene};
 use crate::term::{Color, MouseModes, Paste, Reports, Scroll, Size};
 
 /// What the user can choose about a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub bindings: Bindings,
-    /// The width a new column opens at.
-    pub column_width: Width,
     /// Cells a column grows or shrinks by at a time.
     pub resize_step: u8,
-    /// How long the strip takes to slide; zero means it jumps.
-    pub animation: Duration,
     /// Whether the client's terminal reports the mouse to us.
     pub mouse: bool,
     /// The colour of what marks the focus, one of the terminal's 16.
@@ -38,9 +33,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             bindings: Bindings::default(),
-            column_width: Width::Half,
             resize_step: 5,
-            animation: Duration::from_millis(150),
             mouse: true,
             accent: Color::Indexed(2),
             status_bar: true,
@@ -67,10 +60,6 @@ pub enum Event {
 
 /// Something to be done, in the order returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a few are made per event and dropped at once; a scene is not worth a box"
-)]
 pub enum Effect {
     Spawn {
         pane: PaneId,
@@ -112,7 +101,6 @@ pub enum Effect {
 pub struct State {
     workspaces: Workspaces,
     keys: Keys,
-    column_width: Width,
     resize_step: u8,
     /// The id of the next pane to open.
     next: u64,
@@ -170,9 +158,9 @@ impl State {
     /// A session with one pane, and the effects that start it.
     pub fn new(size: Size, settings: Settings) -> (Self, Vec<Effect>) {
         let barred = barred(settings.status_bar, size);
-        let strip = strip(size, barred);
+        let area = pane_area(size, barred);
         let mut state = Self {
-            workspaces: Workspaces::new(strip.cols, strip.rows),
+            workspaces: Workspaces::new(area.cols, area.rows),
             status_bar: settings.status_bar,
             barred,
             help: settings.bindings.help(),
@@ -180,7 +168,6 @@ impl State {
             hints: settings.bindings.hints(),
             empty_hint: settings.bindings.empty_hint(),
             keys: Keys::new(settings.bindings),
-            column_width: settings.column_width,
             resize_step: settings.resize_step,
             next: 0,
             scene: Scene::default(),
@@ -189,32 +176,17 @@ impl State {
             grab: None,
         };
         let mut effects = Vec::new();
-        state.open(&mut effects);
+        state.open(&mut effects, Workspace::open);
         state.draw(&mut effects);
         (state, effects)
     }
 
-    /// Opens a pane right of the focused one.
-    fn open(&mut self, effects: &mut Vec<Effect>) {
-        let pane = PaneId(self.next);
-        self.next += 1;
-        let width = self.column_width;
-        let from = self.workspaces.active().focused();
-        self.workspaces
-            .change(|workspace| workspace.open(pane, width));
-        effects.extend(
-            sizes(&self.workspaces)
-                .find(|&(id, _)| id == pane)
-                .map(|(pane, size)| Effect::Spawn { pane, size, from }),
-        );
-    }
-
-    /// Opens a pane below the focused one, if its column has room.
-    fn open_below(&mut self, effects: &mut Vec<Effect>) {
+    /// Opens a pane with `open`, splitting the focused one, if it has room.
+    fn open(&mut self, effects: &mut Vec<Effect>, open: fn(&mut Workspace, PaneId) -> bool) {
         let pane = PaneId(self.next);
         let from = self.workspaces.active().focused();
         self.resize(effects, |workspaces| {
-            workspaces.change(|workspace| workspace.open_below(pane));
+            workspaces.change(|workspace| open(workspace, pane));
         });
         if let Some((pane, size)) = sizes(&self.workspaces).find(|&(id, _)| id == pane) {
             self.next += 1;
@@ -223,9 +195,11 @@ impl State {
     }
 
     fn run(&mut self, effects: &mut Vec<Effect>, command: Command) {
+        let step = i16::from(self.resize_step);
         match command {
-            Command::Open => self.open(effects),
-            Command::OpenBelow => self.open_below(effects),
+            Command::Open => self.open(effects, Workspace::open),
+            Command::OpenRight => self.open(effects, Workspace::open_right),
+            Command::OpenBelow => self.open(effects, Workspace::open_below),
             Command::Close => {
                 if let Some(pane) = self.workspaces.active().focused() {
                     effects.push(Effect::Close(pane));
@@ -236,17 +210,20 @@ impl State {
             Command::FocusRight => _ = self.workspaces.change(Workspace::focus_right),
             Command::FocusUp => _ = self.workspaces.change(Workspace::focus_up),
             Command::FocusDown => _ = self.workspaces.change(Workspace::focus_down),
-            // Switching and moving change no pane's size.
+            // Switching changes no pane's size.
             Command::WorkspaceUp => _ = self.workspaces.switch_up(),
             Command::WorkspaceDown => _ = self.workspaces.switch_down(),
             Command::Workspace(at) => _ = self.workspaces.switch_to(at),
-            Command::MoveColumnUp => _ = self.workspaces.move_column_up(),
-            Command::MoveColumnDown => _ = self.workspaces.move_column_down(),
-            Command::CycleWidth => self.resize(effects, |workspaces| {
-                workspaces.change(|workspace| workspace.cycle_width());
+            Command::MovePaneUp => self.resize(effects, |workspaces| {
+                workspaces.move_pane_up();
             }),
-            Command::Shrink => self.adjust_width(effects, -i16::from(self.resize_step)),
-            Command::Grow => self.adjust_width(effects, i16::from(self.resize_step)),
+            Command::MovePaneDown => self.resize(effects, |workspaces| {
+                workspaces.move_pane_down();
+            }),
+            Command::Shrink => self.adjust(effects, Workspace::adjust_width, -step),
+            Command::Grow => self.adjust(effects, Workspace::adjust_width, step),
+            Command::ShrinkHeight => self.adjust(effects, Workspace::adjust_height, -step),
+            Command::GrowHeight => self.adjust(effects, Workspace::adjust_height, step),
             Command::Detach => effects.push(Effect::Detach),
             // Showing the help is a mode of the keys, not a change to the state.
             Command::Help => {}
@@ -264,14 +241,20 @@ impl State {
         }
     }
 
-    /// Makes the focused column `cells` wider, or narrower if negative.
-    fn adjust_width(&mut self, effects: &mut Vec<Effect>, cells: i16) {
+    /// Makes the focused pane `cells` larger with `adjust`, or smaller if
+    /// negative.
+    fn adjust(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        adjust: fn(&mut Workspace, i16) -> bool,
+        cells: i16,
+    ) {
         self.resize(effects, |workspaces| {
-            workspaces.change(|workspace| workspace.adjust_width(cells));
+            workspaces.change(|workspace| adjust(workspace, cells));
         });
     }
 
-    /// Removes `pane`, resizing those left in its column and ending the session
+    /// Removes `pane`, resizing those that take its room and ending the session
     /// if it was the last.
     fn close(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
         self.mouse.remove(&pane);
@@ -286,9 +269,9 @@ impl State {
     /// Fits the session to a client of this size.
     fn set_view(&mut self, effects: &mut Vec<Effect>, size: Size) {
         self.barred = barred(self.status_bar, size);
-        let strip = strip(size, self.barred);
+        let area = pane_area(size, self.barred);
         self.resize(effects, |workspaces| {
-            workspaces.set_view(strip.cols, strip.rows);
+            workspaces.set_view(area.cols, area.rows);
         });
     }
 
@@ -515,17 +498,16 @@ impl State {
         let mut scene = Scene::from(self.workspaces.active());
         scene.bar = self.barred.then(|| {
             let (active, workspaces) = self.workspaces.position();
-            let columns = self.workspaces.active().columns();
-            let columns = columns.map(|mark| BarColumn {
-                name: (self.titles.get(&mark.pane)).map_or_else(|| "shell".into(), String::clone),
-                focused: mark.focused,
-                visible: mark.visible,
+            let panes = self.workspaces.active().panes();
+            let panes = panes.map(|placed| BarPane {
+                name: (self.titles.get(&placed.pane)).map_or_else(|| "shell".into(), String::clone),
+                focused: placed.focused,
             });
             let mode = self.keys.bar_mode();
             Bar {
                 workspaces,
                 active,
-                columns: columns.collect(),
+                panes: panes.collect(),
                 hints: match mode {
                     BarMode::Prefix => self.hints.clone(),
                     _ => Vec::new(),
@@ -550,7 +532,7 @@ fn barred(status_bar: bool, size: Size) -> bool {
 }
 
 /// What a view of `size` leaves for the panes.
-fn strip(size: Size, barred: bool) -> Size {
+fn pane_area(size: Size, barred: bool) -> Size {
     Size {
         rows: size.rows - u16::from(barred),
         ..size
@@ -680,7 +662,9 @@ mod tests {
     use super::*;
 
     const VIEW: Size = Size { cols: 80, rows: 24 };
+    /// A pane opened right of the only one, and what that one keeps.
     const HALF: Size = Size { cols: 39, rows: 24 };
+    const LEFT: Size = Size { cols: 40, rows: 24 };
 
     /// The defaults without the status bar, so panes are as tall as the view.
     fn settings() -> Settings {
@@ -711,7 +695,7 @@ mod tests {
             let (state, effects) = State::new(VIEW, settings());
             let spawn = Effect::Spawn {
                 pane: PaneId(0),
-                size: HALF,
+                size: VIEW,
                 from: None,
             };
             assert_eq!(effects, [spawn, drawn(&state)]);
@@ -772,16 +756,17 @@ mod tests {
         fn resizing_the_view_resizes_every_pane() {
             let (mut state, _) = State::new(VIEW, settings());
             for _ in 0..2 {
-                state.open(&mut Vec::new());
+                state.open(&mut Vec::new(), Workspace::open);
             }
             let size = Size {
                 cols: 100,
                 rows: 30,
             };
             let effects = update(&mut state, Event::Resize(size));
-            let resized = [0, 1, 2].map(|pane| Effect::Resize {
+            let resized = [(0, 50, 30), (1, 49, 15), (2, 49, 14)];
+            let resized = resized.map(|(pane, cols, rows)| Effect::Resize {
                 pane: PaneId(pane),
-                size: Size { cols: 49, rows: 30 },
+                size: Size { cols, rows },
             });
             assert_eq!(effects[..3], resized);
             assert_eq!(effects[3..], [drawn(&state)]);
@@ -789,24 +774,17 @@ mod tests {
         }
 
         #[test]
-        fn an_exited_pane_loses_its_column() {
+        fn an_exited_pane_gives_its_room_to_its_sibling() {
             let (mut state, _) = State::new(VIEW, settings());
-            state.open(&mut Vec::new());
+            state.open(&mut Vec::new(), Workspace::open);
             state.draw(&mut Vec::new());
             let effects = update(&mut state, Event::PaneExited(PaneId(0)));
-            assert_eq!(effects, [drawn(&state)]);
+            let resize = Effect::Resize {
+                pane: PaneId(1),
+                size: VIEW,
+            };
+            assert_eq!(effects, [resize, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
-        }
-
-        #[test]
-        fn an_exit_out_of_view_draws_the_new_strip() {
-            let (mut state, _) = State::new(VIEW, settings());
-            for _ in 0..3 {
-                state.open(&mut Vec::new());
-            }
-            state.draw(&mut Vec::new());
-            let effects = update(&mut state, Event::PaneExited(PaneId(0)));
-            assert_eq!(effects, [drawn(&state)]);
         }
 
         #[test]
@@ -842,7 +820,7 @@ mod tests {
         #[test]
         fn mouse_modes_are_kept_while_the_pane_is_open() {
             let (mut state, _) = State::new(VIEW, settings());
-            state.open(&mut Vec::new());
+            state.open(&mut Vec::new(), Workspace::open);
             state.draw(&mut Vec::new());
             let modes = MouseModes {
                 sgr: true,
@@ -879,14 +857,18 @@ mod tests {
         }
 
         #[test]
-        fn open_spawns_a_focused_pane_without_resizing() {
+        fn open_splits_the_focused_pane() {
             let (state, effects) = after(b"\x02c");
+            let resize = Effect::Resize {
+                pane: PaneId(0),
+                size: LEFT,
+            };
             let spawn = Effect::Spawn {
                 pane: PaneId(1),
                 size: HALF,
                 from: Some(PaneId(0)),
             };
-            assert_eq!(effects, [spawn, drawn(&state)]);
+            assert_eq!(effects, [resize, spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
         }
 
@@ -895,7 +877,7 @@ mod tests {
             let (mut state, _) = after(b"\x02c\x02h");
             let effects = update(&mut state, Event::Input(b"\x02c".to_vec()));
             let from = Some(PaneId(0));
-            assert!(matches!(effects[0], Effect::Spawn { from: f, .. } if f == from));
+            assert!(matches!(effects[1], Effect::Spawn { from: f, .. } if f == from));
 
             // Opening below does nothing there.
             let (_, effects) = after(b"\x02J\x02c");
@@ -906,14 +888,19 @@ mod tests {
         }
 
         #[test]
-        fn close_removes_the_focused_pane_without_resizing() {
+        fn close_gives_the_room_back() {
             let (mut state, _) = after(b"\x02c");
             let effects = update(&mut state, Event::Input(b"\x02x".to_vec()));
-            assert_eq!(effects, [Effect::Close(PaneId(1)), drawn(&state)]);
+            let close = Effect::Close(PaneId(1));
+            let resize = Effect::Resize {
+                pane: PaneId(0),
+                size: VIEW,
+            };
+            assert_eq!(effects, [close, resize, drawn(&state)]);
             assert_eq!(update(&mut state, Event::PaneExited(PaneId(1))), []);
         }
 
-        /// The effect that gives `pane` a height, at the default width.
+        /// The effect that gives `pane` a height, right of the other.
         fn resized(pane: u64, rows: u16) -> Effect {
             Effect::Resize {
                 pane: PaneId(pane),
@@ -922,7 +909,7 @@ mod tests {
         }
 
         #[test]
-        fn open_below_resizes_only_the_stack() {
+        fn open_below_resizes_only_the_split_pane() {
             let (mut state, _) = after(b"\x02c");
             let effects = update(&mut state, Event::Input(b"\x02v".to_vec()));
             let spawn = Effect::Spawn {
@@ -947,11 +934,38 @@ mod tests {
             let (mut state, _) = after(b"\x02v");
             let effects = update(&mut state, Event::Input(b"\x02x".to_vec()));
             let close = Effect::Close(PaneId(1));
-            assert_eq!(effects, [close, resized(0, 24), drawn(&state)]);
+            let resize = Effect::Resize {
+                pane: PaneId(0),
+                size: VIEW,
+            };
+            assert_eq!(effects, [close, resize, drawn(&state)]);
 
             let (mut state, _) = after(b"\x02v");
             let effects = update(&mut state, Event::PaneExited(PaneId(0)));
-            assert_eq!(effects, [resized(1, 24), drawn(&state)]);
+            let resize = Effect::Resize {
+                pane: PaneId(1),
+                size: VIEW,
+            };
+            assert_eq!(effects, [resize, drawn(&state)]);
+        }
+
+        #[test]
+        fn open_right_and_height_commands_resize_the_split() {
+            let (mut state, _) = State::new(VIEW, settings());
+            let effects = update(&mut state, Event::Input(b"\x02s".to_vec()));
+            let resize = Effect::Resize {
+                pane: PaneId(0),
+                size: LEFT,
+            };
+            assert_eq!(effects[0], resize);
+
+            update(&mut state, Event::Input(b"\x02v".to_vec()));
+            let effects = update(&mut state, Event::Input(b"\x02+".to_vec()));
+            let resize = [(1, 7), (2, 16)].map(|(pane, rows)| Effect::Resize {
+                pane: PaneId(pane),
+                size: Size { rows, ..HALF },
+            });
+            assert_eq!(effects[..2], resize);
         }
 
         #[test]
@@ -984,16 +998,17 @@ mod tests {
         }
 
         #[test]
-        fn width_commands_resize_only_the_focused_pane() {
+        fn width_commands_move_the_line_beside_the_focused_pane() {
             let (mut state, _) = after(b"\x02c");
-            let cases: [(&[u8], u16); 3] = [(b"\x02=", 44), (b"\x02-", 39), (b"\x02r", 53)];
-            for (input, cols) in cases {
+            let cases: [(&[u8], u16, u16); 2] = [(b"\x02=", 35, 44), (b"\x02-", 40, 39)];
+            for (input, left, right) in cases {
                 let effects = update(&mut state, Event::Input(input.to_vec()));
-                let resize = Effect::Resize {
-                    pane: PaneId(1),
+                let resize = [(0, left), (1, right)].map(|(pane, cols)| Effect::Resize {
+                    pane: PaneId(pane),
                     size: Size { cols, rows: 24 },
-                };
-                assert_eq!(effects, [resize, drawn(&state)], "{input:?}");
+                });
+                assert_eq!(effects[..2], resize, "{input:?}");
+                assert_eq!(effects[2..], [drawn(&state)], "{input:?}");
             }
         }
 
@@ -1051,12 +1066,10 @@ mod tests {
         }
 
         #[test]
-        fn settings_give_the_keys_width_and_step() {
+        fn settings_give_the_keys_and_step() {
             let settings = Settings {
                 bindings: Bindings::new(Key::Char('\x01'), []).unwrap(),
-                column_width: Width::Full,
                 resize_step: 10,
-                animation: Duration::ZERO,
                 mouse: true,
                 ..settings()
             };
@@ -1067,15 +1080,13 @@ mod tests {
                 from: None,
             };
             assert_eq!(effects[0], spawn);
-            let cases: [(&[u8], u16); 2] = [(b"\x01-", 70), (b"\x01=", 80)];
-            for (input, cols) in cases {
-                let effects = update(&mut state, Event::Input(input.to_vec()));
-                let resize = Effect::Resize {
-                    pane: PaneId(0),
-                    size: Size { cols, rows: 24 },
-                };
-                assert_eq!(effects, [resize, drawn(&state)], "{input:?}");
-            }
+            update(&mut state, Event::Input(b"\x01c".to_vec()));
+            let effects = update(&mut state, Event::Input(b"\x01=".to_vec()));
+            let resize = Effect::Resize {
+                pane: PaneId(1),
+                size: Size { cols: 49, rows: 24 },
+            };
+            assert_eq!(effects[1], resize);
         }
 
         #[test]
@@ -1089,8 +1100,8 @@ mod tests {
     mod pointer {
         use super::*;
 
-        /// A session with `panes` columns, the last one focused.
-        fn columns(panes: usize) -> State {
+        /// A session with `panes` panes, the last one focused.
+        fn with_panes(panes: usize) -> State {
             let (mut state, _) = State::new(VIEW, settings());
             for _ in 1..panes {
                 read(&mut state, b"\x02c");
@@ -1137,7 +1148,7 @@ mod tests {
 
         #[test]
         fn a_left_click_focuses_the_pane_under_it() {
-            let mut state = columns(2);
+            let mut state = with_panes(2);
             let effects = read(&mut state, &at(0, 5, 0));
             assert_eq!(effects, [drawn(&state)]);
             assert_eq!(focused(&state), Some(PaneId(0)));
@@ -1145,8 +1156,8 @@ mod tests {
 
         #[test]
         fn a_separator_or_another_button_focuses_nothing() {
-            let mut state = columns(2);
-            for input in [at(0, 39, 0), at(1, 5, 0), at(2, 5, 0)] {
+            let mut state = with_panes(2);
+            for input in [at(0, 40, 0), at(1, 5, 0), at(2, 5, 0)] {
                 assert_eq!(read(&mut state, &input), [], "{input:?}");
             }
             assert_eq!(focused(&state), Some(PaneId(1)));
@@ -1154,7 +1165,7 @@ mod tests {
 
         #[test]
         fn a_click_is_told_to_a_program_that_asks() {
-            let mut state = columns(2);
+            let mut state = with_panes(2);
             ask(&mut state, 0, Reports::Clicks);
             let effects = read(&mut state, &at(0, 5, 2));
             assert_eq!(effects, [write(0, b"\x1b[<0;6;3M"), drawn(&state)]);
@@ -1166,10 +1177,10 @@ mod tests {
 
         #[test]
         fn the_drag_and_release_stay_with_the_pressed_pane() {
-            let mut state = columns(2);
+            let mut state = with_panes(2);
             ask(&mut state, 1, Reports::Drags);
             let effects = read(&mut state, &at(0, 45, 1));
-            assert_eq!(effects, [write(1, b"\x1b[<0;6;2M")]);
+            assert_eq!(effects, [write(1, b"\x1b[<0;5;2M")]);
             let effects = read(&mut state, &at(32, 0, 30));
             assert_eq!(effects, [write(1, b"\x1b[<32;1;24M")]);
             let effects = read(&mut state, &release(79, 0));
@@ -1178,29 +1189,15 @@ mod tests {
 
         #[test]
         fn another_button_is_told_without_focusing() {
-            let mut state = columns(2);
+            let mut state = with_panes(2);
             ask(&mut state, 0, Reports::Clicks);
             let effects = read(&mut state, &at(2, 0, 0));
             assert_eq!(effects, [write(0, b"\x1b[<2;1;1M")]);
         }
 
         #[test]
-        fn a_click_that_moves_the_view_only_focuses() {
-            let mut state = columns(3);
-            ask(&mut state, 0, Reports::Drags);
-            // Narrower, so that the first column is partly in view.
-            read(&mut state, b"\x02-");
-            let first = state.placement(PaneId(0)).unwrap();
-            assert!(first.x < 0, "{first:?}");
-            let effects = read(&mut state, &at(0, 0, 0));
-            assert_eq!(effects, [drawn(&state)]);
-            assert_eq!(focused(&state), Some(PaneId(0)));
-            assert!(state.grab.is_none());
-        }
-
-        #[test]
         fn a_click_elsewhere_leaves_scroll_mode_first() {
-            let mut state = columns(2);
+            let mut state = with_panes(2);
             read(&mut state, b"\x02[");
             let effects = read(&mut state, &at(0, 0, 0));
             let stop = Effect::Scroll {
@@ -1213,7 +1210,7 @@ mod tests {
 
         #[test]
         fn a_scrolled_pane_is_not_told() {
-            let mut state = columns(1);
+            let mut state = with_panes(1);
             ask(&mut state, 0, Reports::Clicks);
             read(&mut state, b"\x02[");
             assert_eq!(read(&mut state, &at(0, 0, 0)), []);
@@ -1226,7 +1223,7 @@ mod tests {
                 Event::Input(b"\x02J".to_vec()),
                 Event::Attach(VIEW),
             ] {
-                let mut state = columns(2);
+                let mut state = with_panes(2);
                 ask(&mut state, 1, Reports::Drags);
                 read(&mut state, &at(0, 45, 0));
                 assert!(state.grab.is_some());
@@ -1429,12 +1426,24 @@ mod tests {
         }
 
         #[test]
-        fn switching_and_moving_only_draw() {
+        fn switching_only_draws() {
             let mut state = two();
-            for input in [b"\x02K", b"\x02J", b"\x02{", b"\x02}", b"\x021"] {
+            for input in [b"\x02K", b"\x02J", b"\x021"] {
                 let effects = read(&mut state, input);
                 assert_eq!(effects, [drawn(&state)], "{input:?}");
             }
+        }
+
+        #[test]
+        fn a_moved_pane_splits_the_one_there() {
+            let mut state = two();
+            let effects = read(&mut state, b"\x02{");
+            let resize = [(0, 40), (1, 39)].map(|(pane, cols)| Effect::Resize {
+                pane: PaneId(pane),
+                size: Size { cols, rows: 24 },
+            });
+            assert_eq!(effects[..2], resize);
+            assert_eq!(effects[2..], [drawn(&state)]);
         }
 
         #[test]
@@ -1596,7 +1605,7 @@ mod tests {
         #[test]
         fn the_bar_takes_the_bottom_row_from_the_panes() {
             let (mut state, effects) = started(VIEW);
-            let size = Size { rows: ROWS, ..HALF };
+            let size = Size { rows: ROWS, ..VIEW };
             let pane = PaneId(0);
             let from = None;
             assert_eq!(effects[0], Effect::Spawn { pane, size, from });
@@ -1604,20 +1613,20 @@ mod tests {
             assert_eq!(scene.view, Size { rows: ROWS, ..VIEW });
             let bar = scene.bar.as_ref().unwrap();
             assert_eq!((bar.active, bar.workspaces), (0, 1));
-            assert_eq!(bar.columns.len(), 1);
+            assert_eq!(bar.panes.len(), 1);
             assert_eq!(bar.mode, BarMode::Normal);
             assert_eq!(bar.help_key.as_deref(), Some("ctrl-b ?"));
 
             let rows = 30;
             let effects = update(&mut state, Event::Resize(Size { rows, ..VIEW }));
-            let size = Size { rows: 29, ..HALF };
+            let size = Size { rows: 29, ..VIEW };
             assert_eq!(effects[0], Effect::Resize { pane, size });
         }
 
         #[test]
         fn a_view_of_one_row_has_no_bar() {
             let (mut state, effects) = started(Size { rows: 1, ..VIEW });
-            let size = Size { rows: 1, ..HALF };
+            let size = Size { rows: 1, ..VIEW };
             let pane = PaneId(0);
             let from = None;
             assert_eq!(effects[0], Effect::Spawn { pane, size, from });
@@ -1682,18 +1691,18 @@ mod tests {
 
         /// The names in the bar, the focused one marked with `*`.
         fn names(effects: &[Effect]) -> Vec<String> {
-            let columns = &drawn(effects).bar.as_ref().unwrap().columns;
-            columns
+            let panes = &drawn(effects).bar.as_ref().unwrap().panes;
+            panes
                 .iter()
-                .map(|column| {
-                    let mark = if column.focused { "*" } else { "" };
-                    format!("{mark}{}", column.name)
+                .map(|pane| {
+                    let mark = if pane.focused { "*" } else { "" };
+                    format!("{mark}{}", pane.name)
                 })
                 .collect()
         }
 
         #[test]
-        fn the_bar_names_each_column_after_its_focused_pane() {
+        fn the_bar_names_each_pane_after_its_title() {
             let (mut state, effects) = started(VIEW);
             assert_eq!(names(&effects), ["*shell"]);
             assert_eq!(names(&titled(&mut state, 0, Some("vim"))), ["*vim"]);
@@ -1705,11 +1714,17 @@ mod tests {
                 names(&titled(&mut state, 0, Some("top"))),
                 ["top", "*shell"]
             );
-            // A stack goes by its focused pane.
-            assert_eq!(names(&read(&mut state, b"\x02v")), ["top", "*shell"]);
-            assert_eq!(names(&titled(&mut state, 2, Some("log"))), ["top", "*log"]);
-            assert_eq!(names(&read(&mut state, b"\x02k")), ["top", "*shell"]);
-            assert_eq!(names(&titled(&mut state, 0, None)), ["shell", "*shell"]);
+            // Every pane of a stack is named.
+            assert_eq!(
+                names(&read(&mut state, b"\x02v")),
+                ["top", "shell", "*shell"]
+            );
+            let effects = titled(&mut state, 2, Some("log"));
+            assert_eq!(names(&effects), ["top", "shell", "*log"]);
+            let effects = read(&mut state, b"\x02k");
+            assert_eq!(names(&effects), ["top", "*shell", "log"]);
+            let effects = titled(&mut state, 0, None);
+            assert_eq!(names(&effects), ["shell", "*shell", "log"]);
         }
 
         #[test]

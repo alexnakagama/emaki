@@ -1,11 +1,11 @@
 # emaki
 
-A terminal multiplexer in Rust with niri-style scrollable tiling. It is meant as a
+A terminal multiplexer in Rust with split-tree tiling. It is meant as a
 daily tmux replacement for the author and for other people, used mostly locally.
 
-Status: early development. One session of workspaces, each a strip of side-by-side columns of
-stacked panes, runs behind a socket and survives detaching. Pane history can be read, selected
-and copied in scroll mode, `config.toml` sets keys and defaults, and the strip slides when its view moves.
+Status: early development. One session of workspaces, each a binary split tree of panes,
+runs behind a socket and survives detaching. Pane history can be read, selected
+and copied in scroll mode, and `config.toml` sets keys and defaults.
 `docs/architecture.md` describes the design.
 
 ## Stack
@@ -28,7 +28,7 @@ and copied in scroll mode, `config.toml` sets keys and defaults, and the strip s
 - `layout` is pure: no I/O, no async, no clock, no terminal types.
 - Only `term` may import `alacritty_terminal`.
 - The server's core thread never locks a terminal; that work goes to the render thread.
-- Opening, closing or focusing a column never resizes the other columns.
+- Opening a pane resizes only the pane it splits, closing one only the other side of its split, and focusing none.
 - The client holds no session state; the server owns PTYs, layout and scrollback.
 
 ## Workflow

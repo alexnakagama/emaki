@@ -468,9 +468,10 @@ mod tests {
 
     #[test]
     fn every_binding_runs_its_command() {
-        let bindings: [(&[u8], Command); 27] = [
+        let bindings: [(&[u8], Command); 29] = [
             (b"c", Open),
             (b"v", OpenBelow),
+            (b"s", OpenRight),
             (b"k", FocusUp),
             (b"j", FocusDown),
             (b"\x1b[A", FocusUp),
@@ -484,16 +485,17 @@ mod tests {
             (b"\x1b[C", FocusRight),
             (b"\x1bOD", FocusLeft),
             (b"\x1bOC", FocusRight),
-            (b"r", CycleWidth),
             (b"-", Shrink),
             (b"=", Grow),
+            (b"_", ShrinkHeight),
+            (b"+", GrowHeight),
             (b"d", Detach),
             (b"K", WorkspaceUp),
             (b"J", WorkspaceDown),
             (b"1", Workspace(0)),
             (b"9", Workspace(8)),
-            (b"{", MoveColumnUp),
-            (b"}", MoveColumnDown),
+            (b"{", MovePaneUp),
+            (b"}", MovePaneDown),
             (b"[", Command::Scroll(Scroll::Start)),
             (b"\x1b[5~", Command::Scroll(Scroll::PageUp)),
         ];
@@ -541,16 +543,23 @@ mod tests {
     #[test]
     fn focus_and_width_keys_repeat() {
         assert_eq!(
-            parse(&[b"\x02hl\x1b[C", b"r-=\x1bOD"]),
+            parse(&[b"\x02hl\x1b[C", b"-=\x1bOD"]),
             [
                 Action::Run(FocusLeft),
                 Action::Run(FocusRight),
                 Action::Run(FocusRight),
-                Action::Run(CycleWidth),
                 Action::Run(Shrink),
                 Action::Run(Grow),
                 Action::Run(FocusLeft),
             ]
+        );
+    }
+
+    #[test]
+    fn height_keys_repeat() {
+        assert_eq!(
+            parse(&[b"\x02_+"]),
+            [Action::Run(ShrinkHeight), Action::Run(GrowHeight)]
         );
     }
 
@@ -574,8 +583,8 @@ mod tests {
             [
                 Action::Run(WorkspaceDown),
                 Action::Run(WorkspaceUp),
-                Action::Run(MoveColumnUp),
-                Action::Run(MoveColumnDown),
+                Action::Run(MovePaneUp),
+                Action::Run(MovePaneDown),
             ]
         );
     }
@@ -615,6 +624,7 @@ mod tests {
         let cases = [
             (b'c', Open),
             (b'v', OpenBelow),
+            (b's', OpenRight),
             (b'x', Close),
             (b'd', Detach),
         ];

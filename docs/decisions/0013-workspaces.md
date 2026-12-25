@@ -1,6 +1,7 @@
 # 0013: Workspaces
 
-Status: accepted (2026-12-24)
+Status: accepted (2026-12-24); moving columns superseded by
+[0024](0024-split-tree.md)
 
 **Context.** A session had one [strip of columns](0006-layout-behaviour.md). It now holds a
 vertical list of them, which the layout and the [core](0009-core-behaviour.md) have to

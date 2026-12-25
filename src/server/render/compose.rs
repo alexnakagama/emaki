@@ -1,4 +1,4 @@
-//! Draws a scene's panes, separators, dividers, hint, help,
+//! Draws a scene's panes, borders, hint, help,
 //! status bar and search prompt into a frame.
 
 use std::ops::Range;
@@ -8,11 +8,11 @@ use super::help::draw_help;
 use super::hint::draw_hint;
 use super::prompt::draw_prompt;
 use super::{Frame, Scene};
-use crate::layout::{Divider, PaneId, Placement};
-use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Snapshot};
+use crate::layout::{Line, PaneId, Placement, Side};
+use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Size, Snapshot};
 
-const SEPARATOR: char = '│';
-const DIVIDER: char = '─';
+const VERTICAL: char = '│';
+const HORIZONTAL: char = '─';
 const UNFOCUSED: Color = Color::Indexed(8);
 
 /// Draws `scene` into `into`, reusing its buffers. A pane without a snapshot is
@@ -35,8 +35,7 @@ pub fn compose<'a>(
             draw_pane(placement, snapshot, accent, into);
         }
     }
-    draw_separators(scene, accent, into);
-    draw_dividers(scene, accent, into);
+    draw_lines(scene, accent, into);
     draw_hint(&scene.hint, into);
     if let Some(help) = &scene.help {
         draw_help(help, accent, into);
@@ -158,46 +157,41 @@ pub(super) fn half(cell: &Cell) -> Cell {
     }
 }
 
-fn draw_separators(scene: &Scene, accent: Color, into: &mut Frame) {
+fn draw_lines(scene: &Scene, accent: Color, into: &mut Frame) {
     let focused = scene.panes.iter().find(|placement| placement.focused);
     let width = usize::from(into.size.cols);
-    let view = into.size.cols;
-    let in_view = |&col: &i32| u16::try_from(col).ok().filter(|&col| col < view);
-    for col in scene.separators.iter().filter_map(in_view) {
-        let beside_focus = focused.filter(|pane| {
-            let (col, x) = (i64::from(col), i64::from(pane.x));
-            col == x - 1 || col == x + i64::from(pane.cols)
-        });
-        for row in 0..into.size.rows {
-            // In the accent only along the focused pane's own rows.
-            let beside_focus = beside_focus.is_some_and(|pane| {
-                let (row, y) = (i64::from(row), i64::from(pane.y));
-                (y..y + i64::from(pane.rows)).contains(&row)
-            });
-            into.cells[usize::from(row) * width + usize::from(col)] =
-                line(SEPARATOR, beside_focus.then_some(accent));
+    let Size { cols, rows } = into.size;
+    for &Line { side, x, y, len } in &scene.lines {
+        let (x, y) = (i64::from(x), i64::from(y));
+        // The part of the line in view, as columns and rows from its start.
+        let (ch, across, down) = match side {
+            Side::Right => (VERTICAL, clip(x, 1, cols), clip(y, len, rows)),
+            Side::Below => (HORIZONTAL, clip(x, len, cols), clip(y, 1, rows)),
+        };
+        for row in down {
+            for col in across.clone() {
+                // Both are in the clipped ranges, so the cell is in the view.
+                let (col, row) = (x + col as i64, y + row as i64);
+                // In the accent only where the line touches the focused pane.
+                let beside = focused.is_some_and(|pane| touches(pane, side, col, row));
+                let to = row as usize * width + col as usize;
+                into.cells[to] = line(ch, beside.then_some(accent));
+            }
         }
     }
 }
 
-fn draw_dividers(scene: &Scene, accent: Color, into: &mut Frame) {
-    let focused = scene.panes.iter().find(|placement| placement.focused);
-    let width = usize::from(into.size.cols);
-    for &Divider { x, y, cols } in scene.dividers.iter().filter(|d| d.y < into.size.rows) {
-        let beside_focus = focused.is_some_and(|pane| {
-            let (row, top) = (i64::from(y), i64::from(pane.y));
-            pane.x == x && (row == top - 1 || row == top + i64::from(pane.rows))
-        });
-        let x = i64::from(x);
-        for col in clip(x, cols, into.size.cols) {
-            // `col` is in the clipped range, so `x + col` is in the view.
-            let to = usize::from(y) * width + (x + col as i64) as usize;
-            into.cells[to] = line(DIVIDER, beside_focus.then_some(accent));
-        }
+/// Whether the cell of a line on `side` at `col` and `row` is against `pane`.
+fn touches(pane: &Placement, side: Side, col: i64, row: i64) -> bool {
+    let (x, y) = (i64::from(pane.x), i64::from(pane.y));
+    let (right, bottom) = (x + i64::from(pane.cols), y + i64::from(pane.rows));
+    match side {
+        Side::Right => (col == x - 1 || col == right) && (y..bottom).contains(&row),
+        Side::Below => (row == y - 1 || row == bottom) && (x..right).contains(&col),
     }
 }
 
-/// A cell of a separator, divider or position label, in the accent if it has one.
+/// A cell of a border or position label, in the accent if it has one.
 fn line(ch: char, accent: Option<Color>) -> Cell {
     Cell {
         ch,
@@ -211,7 +205,6 @@ mod tests {
     use super::*;
     use crate::server::core::HelpLine;
     use crate::server::render::{Bar, BarMode};
-    use crate::term::Size;
 
     const PANE: PaneId = PaneId(1);
     const RED: Color = Color::Indexed(1);
@@ -412,7 +405,7 @@ mod tests {
             bar: Some(Bar {
                 workspaces: 1,
                 active: 0,
-                columns: Vec::new(),
+                panes: Vec::new(),
                 hints: Vec::new(),
                 mode: BarMode::Normal,
                 help_key: None,
@@ -428,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hint_is_over_the_strip_and_under_the_help() {
+    fn the_hint_is_over_the_panes_and_under_the_help() {
         let scene = Scene {
             view: Size { cols: 9, rows: 3 },
             hint: vec!["Empty".into()],
@@ -469,7 +462,7 @@ mod tests {
             view: Size { cols: 8, rows: 2 },
             panes: vec![placement(2, 2, 2)],
             // The outer two are beyond the view.
-            separators: vec![-1, 1, 4, 7, 8],
+            lines: [-1, 1, 4, 7, 8].map(|x| vertical(x, 2)).to_vec(),
             ..Scene::default()
         };
         let mut frame = Frame::default();
@@ -477,6 +470,35 @@ mod tests {
         assert_eq!(text(&frame), [" │  │  │", " │  │  │"]);
         let colors = [1, 4, 7].map(|col| frame.cells[col].fg);
         assert_eq!(colors, [ACCENT, ACCENT, UNFOCUSED]);
+    }
+
+    fn vertical(x: i32, len: u16) -> Line {
+        let side = Side::Right;
+        Line { side, x, y: 0, len }
+    }
+
+    fn horizontal(x: i32, y: i32, len: u16) -> Line {
+        let side = Side::Below;
+        Line { side, x, y, len }
+    }
+
+    #[test]
+    fn a_long_line_takes_the_accent_only_along_the_focused_pane() {
+        let focused = Placement {
+            y: 1,
+            ..placement(2, 2, 1)
+        };
+        let scene = Scene {
+            view: Size { cols: 6, rows: 2 },
+            panes: vec![focused],
+            lines: vec![horizontal(0, 0, 6)],
+            ..Scene::default()
+        };
+        let mut frame = Frame::default();
+        compose(&scene, |_| None, ACCENT, &mut frame);
+        assert_eq!(text(&frame), ["──────", "      "]);
+        let accented: Vec<_> = (0..6).filter(|&at| frame.cells[at].fg == ACCENT).collect();
+        assert_eq!(accented, [2, 3]);
     }
 
     #[test]
@@ -512,12 +534,17 @@ mod tests {
             y: 2,
             ..placement(0, 2, 1)
         };
-        let divider = |x, y| Divider { x, y, cols: 2 };
+
         let scene = Scene {
             view: Size { cols: 5, rows: 7 },
             panes: vec![focused],
-            separators: vec![2],
-            dividers: vec![divider(0, 1), divider(0, 3), divider(0, 5), divider(3, 1)],
+            lines: vec![
+                vertical(2, 7),
+                horizontal(0, 1, 2),
+                horizontal(0, 3, 2),
+                horizontal(0, 5, 2),
+                horizontal(3, 1, 2),
+            ],
             ..Scene::default()
         };
         let mut frame = Frame::default();
@@ -602,30 +629,24 @@ mod tests {
     }
 
     #[test]
-    fn dividers_are_clipped() {
+    fn lines_are_clipped() {
         let scene = Scene {
             view: Size { cols: 4, rows: 3 },
-            dividers: vec![
-                Divider {
-                    x: -2,
-                    y: 0,
-                    cols: 4,
-                },
-                Divider {
-                    x: 3,
-                    y: 1,
-                    cols: 4,
-                },
-                Divider {
-                    x: 0,
-                    y: 3,
-                    cols: 4,
+            lines: vec![
+                horizontal(-2, 0, 4),
+                horizontal(3, 1, 4),
+                horizontal(0, 3, 4),
+                Line {
+                    side: Side::Right,
+                    x: 2,
+                    y: 2,
+                    len: 4,
                 },
             ],
             ..Scene::default()
         };
         let mut frame = Frame::default();
         compose(&scene, |_| None, ACCENT, &mut frame);
-        assert_eq!(text(&frame), ["──  ", "   ─", "    "]);
+        assert_eq!(text(&frame), ["──  ", "   ─", "  │ "]);
     }
 }

@@ -6,12 +6,10 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Deserialize;
-use serde::de::{self, Deserializer, Visitor};
+use serde::de::{self, Deserializer};
 
-use crate::layout::Width;
 use crate::server::core::{Bindings, Command, Key, Settings};
 use crate::term::Color;
 
@@ -20,9 +18,6 @@ const SCROLLBACK: usize = 10_000;
 
 /// The most lines of history that can be asked for.
 const MAX_SCROLLBACK: usize = 1_000_000;
-
-/// The longest slide that can be asked for, in milliseconds.
-const MAX_ANIMATION: u64 = 1000;
 
 /// The terminal's first eight colours, by index. `bright-` names the next eight.
 const COLORS: [&str; 8] = [
@@ -118,15 +113,9 @@ fn parse(text: &str) -> Result<Config, String> {
     Ok(Config {
         settings: Settings {
             bindings: Bindings::new(prefix, changes)?,
-            column_width: file
-                .column_width
-                .map_or(defaults.settings.column_width, |width| width.0),
             resize_step: file
                 .resize_step
                 .map_or(defaults.settings.resize_step, |step| step.0),
-            animation: file
-                .animation
-                .map_or(defaults.settings.animation, |time| time.0),
             mouse: file.mouse.unwrap_or(defaults.settings.mouse),
             accent: file
                 .accent
@@ -146,9 +135,7 @@ struct File {
     prefix: Option<KeyName>,
     scrollback: Option<Lines>,
     shell: Option<Shell>,
-    column_width: Option<ColumnWidth>,
     resize_step: Option<Step>,
-    animation: Option<Animation>,
     mouse: Option<bool>,
     accent: Option<Accent>,
     status_bar: Option<bool>,
@@ -206,20 +193,6 @@ impl<'de> Deserialize<'de> for Step {
     }
 }
 
-/// How long a slide takes, written in milliseconds.
-struct Animation(Duration);
-
-impl<'de> Deserialize<'de> for Animation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match u64::deserialize(deserializer)? {
-            ms @ ..=MAX_ANIMATION => Ok(Animation(Duration::from_millis(ms))),
-            _ => Err(de::Error::custom(format!(
-                "animation is 0 to {MAX_ANIMATION} milliseconds"
-            ))),
-        }
-    }
-}
-
 /// A program and its arguments.
 struct Shell(String, Vec<String>);
 
@@ -256,41 +229,6 @@ impl<'de> Deserialize<'de> for Accent {
     }
 }
 
-struct ColumnWidth(Width);
-
-impl<'de> Deserialize<'de> for ColumnWidth {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(WidthVisitor).map(ColumnWidth)
-    }
-}
-
-struct WidthVisitor;
-
-impl Visitor<'_> for WidthVisitor {
-    type Value = Width;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("`one-third`, `half`, `two-thirds`, `full` or a number of cells from 1")
-    }
-
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<Width, E> {
-        match text {
-            "one-third" => Ok(Width::OneThird),
-            "half" => Ok(Width::Half),
-            "two-thirds" => Ok(Width::TwoThirds),
-            "full" => Ok(Width::Full),
-            _ => Err(E::invalid_value(de::Unexpected::Str(text), &self)),
-        }
-    }
-
-    fn visit_i64<E: de::Error>(self, number: i64) -> Result<Width, E> {
-        match u16::try_from(number) {
-            Ok(cells @ 1..) => Ok(Width::Cells(cells)),
-            _ => Err(E::invalid_value(de::Unexpected::Signed(number), &self)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,9 +252,7 @@ mod tests {
             prefix = "ctrl-a"
             scrollback = 500
             shell = ["fish", "-l"]
-            column-width = "two-thirds"
             resize-step = 8
-            animation = 0
             mouse = false
             accent = "bright-blue"
             status-bar = false
@@ -334,9 +270,7 @@ mod tests {
         ];
         let expected = Settings {
             bindings: Bindings::new(Key::Char('\x01'), changes).unwrap(),
-            column_width: Width::TwoThirds,
             resize_step: 8,
-            animation: Duration::ZERO,
             mouse: false,
             accent: Color::Indexed(12),
             status_bar: false,
@@ -344,20 +278,6 @@ mod tests {
         assert_eq!(config.settings, expected);
         assert_eq!(config.scrollback, 500);
         assert_eq!(config.shell, Some(("fish".into(), vec!["-l".into()])));
-    }
-
-    #[test]
-    fn a_width_is_a_preset_or_cells() {
-        let cases = [
-            ("\"one-third\"", Width::OneThird),
-            ("\"half\"", Width::Half),
-            ("\"full\"", Width::Full),
-            ("40", Width::Cells(40)),
-        ];
-        for (value, width) in cases {
-            let config = parse(&format!("column-width = {value}")).unwrap();
-            assert_eq!(config.settings.column_width, width, "{value}");
-        }
     }
 
     #[test]
@@ -384,12 +304,11 @@ mod tests {
             ("\nscrollback = 1000001", 2, "at most 1000000"),
             ("\nresize-step = 0", 2, "1 to 255"),
             ("\nresize-step = 256", 2, "256"),
-            ("\nanimation = 1001", 2, "0 to 1000 milliseconds"),
+            ("\nanimation = 0", 2, "unknown field `animation`"),
             ("\nshell = []", 2, "needs a program"),
             ("\naccent = \"orange\"", 2, "unknown colour `orange`"),
             ("\naccent = \"bright-\"", 2, "unknown colour `bright-`"),
-            ("\ncolumn-width = 0", 2, "number of cells"),
-            ("\ncolumn-width = \"third\"", 2, "one-third"),
+            ("\ncolumn-width = 40", 2, "unknown field `column-width`"),
             ("\n[keys]\nn = \"open\"\nn = \"close\"", 4, "duplicate"),
         ];
         for (text, line, reason) in cases {

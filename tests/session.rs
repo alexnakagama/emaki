@@ -381,16 +381,16 @@ fn the_bar_offers_the_help_which_the_next_key_closes() {
     host.wait_for("ctrl-b ? help");
     // The bar has the row the shell does without.
     host.type_in("stty size\r");
-    host.wait_for("23 39");
+    host.wait_for("23 80");
 
     host.type_in("\x02?");
-    host.wait_for("Panes  stacked in a column");
-    host.wait_for("open below");
+    host.wait_for("Panes  splitting the screen");
+    host.wait_for("open right / below");
     // The last group, so the whole box fits.
     host.wait_for("Session  keeps running when detached");
     host.wait_for("detach");
     host.type_in("x");
-    host.wait_until_gone("stacked in a column");
+    host.wait_until_gone("splitting the screen");
     host.type_in("echo $((6 * 7))\r");
     // Had the key reached the shell, it would be before the command.
     host.wait_for("ready>echo $((6 * 7))\n42");
@@ -422,7 +422,7 @@ fn without_the_status_bar_the_shell_has_every_row() {
     let mut host = runtime.attach();
     host.wait_for(PROMPT);
     host.type_in("stty size\r");
-    host.wait_for("24 39");
+    host.wait_for("24 80");
     assert!(!host.text().contains("ctrl-b ? help"));
     host.type_in("exit\r");
     host.wait_for_end("[exited]");
@@ -438,4 +438,21 @@ fn a_new_pane_starts_in_the_directory_of_the_focused_one() {
     host.type_in("\x02c");
     host.type_in("echo in-${PWD##*/}\r");
     host.wait_for("in-here");
+}
+
+#[test]
+fn splitting_keeps_both_panes_on_screen() {
+    let runtime = Runtime::new("split");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("echo left-$((6 * 7))\r");
+    host.wait_for("left-42");
+    host.type_in("\x02s");
+    host.type_in("echo right-$((6 * 7))\r");
+    host.wait_for("right-42");
+    assert!(host.text().contains("left-42"));
+    // The first shell, under the bar and left of the line.
+    host.type_in("\x02h");
+    host.type_in("stty size\r");
+    host.wait_for("23 40");
 }
