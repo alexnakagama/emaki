@@ -97,6 +97,11 @@ pub enum Scroll {
     Copy,
     /// Returns to live output.
     Stop,
+    /// Jumps to the next match of the searched text above the cursor, wrapping
+    /// around.
+    MatchUp,
+    /// The same below it.
+    MatchDown,
     /// Moves the view and the cursor, upwards if positive.
     Lines(i32),
     /// Starts selecting characters at a cell of the view, dropping any selection.
@@ -129,6 +134,8 @@ pub struct ScrollPosition {
     pub offset: usize,
     /// Lines of history.
     pub history: usize,
+    /// The last step was a search that matched nothing.
+    pub missed: bool,
 }
 
 /// Cursor position in cells from the top left.
@@ -243,4 +250,7 @@ pub trait Screen: Send {
     fn resize(&mut self, size: Size);
     /// Moves the view through the history.
     fn scroll(&mut self, scroll: Scroll);
+    /// Searches the history for `text` as written, ignoring case unless it has
+    /// an uppercase letter, and jumps to the nearest match above the cursor.
+    fn search(&mut self, text: &str);
 }

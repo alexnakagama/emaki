@@ -242,6 +242,9 @@ impl Core {
                 Effect::Scroll { pane, scroll } => {
                     self.render(RenderMsg::Scroll(pane, scroll))?;
                 }
+                Effect::Search { pane, text } => {
+                    self.render(RenderMsg::Search(pane, text))?;
+                }
                 Effect::Draw(scene) => self.render(RenderMsg::Scene(Box::new(scene)))?,
                 Effect::Detach => self.detach()?,
                 Effect::Exit => return Err(Stop),
@@ -484,6 +487,26 @@ mod tests {
         term.client.input(b"after\r".to_vec());
         term.wait_for("got:after");
         assert!(!term.text().contains("got:xafter"), "{}", term.text());
+    }
+
+    #[test]
+    fn a_search_jumps_to_a_match_or_says_there_is_none() {
+        let script = "i=1
+            while [ $i -le 60 ]; do echo line$i.; i=$((i+1)); done
+            sleep 60";
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
+        let mut term = Term::attach(&server);
+        term.wait_for("line60.");
+
+        // A row of its own, not the text at the prompt.
+        let shows = |text: &str, line: &str| text.lines().any(|row| row.starts_with(line));
+        term.client.input(b"\x02[/line7.\r".to_vec());
+        term.wait_until(|text| shows(text, "line7."));
+
+        term.client.input(b"/absent\r".to_vec());
+        term.wait_for("no match [");
+        term.client.input(b"q".to_vec());
+        term.wait_until(|text| shows(text, "line60.") && !text.contains("no match"));
     }
 
     /// Shows frames until the bytes of one hold `wanted`: `Host` ignores OSC 52.

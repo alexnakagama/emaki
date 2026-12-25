@@ -8,6 +8,7 @@ mod help;
 mod hint;
 mod pacer;
 mod painter;
+mod prompt;
 mod slide;
 mod style;
 mod worker;
@@ -40,6 +41,8 @@ pub struct Scene {
     pub help: Option<Vec<HelpLine>>,
     /// What an empty workspace says; no lines while it has a pane.
     pub hint: Vec<String>,
+    /// The text at the search prompt, while it is open.
+    pub prompt: Option<String>,
 }
 
 /// What the status bar says.
@@ -89,13 +92,14 @@ impl From<&Workspace> for Scene {
             bar: None,
             help: None,
             hint: Vec::new(),
+            prompt: None,
         }
     }
 }
 
 impl Scene {
     /// The scene moved `by` cells to the right, keeping only what is in view.
-    /// The bar, the help and the hint stay where they are.
+    /// The bar, the help, the hint and the prompt stay where they are.
     pub fn shifted(&self, by: i32) -> Scene {
         let Size { cols, rows } = self.view;
         let panes = self.panes.iter().map(|&pane| Placement {
@@ -120,6 +124,7 @@ impl Scene {
             bar: self.bar.clone(),
             help: self.help.clone(),
             hint: self.hint.clone(),
+            prompt: self.prompt.clone(),
         }
     }
 }

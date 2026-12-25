@@ -67,6 +67,10 @@ pub enum Event {
 
 /// Something to be done, in the order returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a few are made per event and dropped at once; a scene is not worth a box"
+)]
 pub enum Effect {
     Spawn {
         pane: PaneId,
@@ -92,6 +96,11 @@ pub enum Effect {
     Scroll {
         pane: PaneId,
         scroll: Scroll,
+    },
+    /// Looks for `text` in the pane's history.
+    Search {
+        pane: PaneId,
+        text: String,
     },
     Draw(Scene),
     Detach,
@@ -500,8 +509,8 @@ impl State {
         }
     }
 
-    /// The active workspace, with the bar, the help and the hint if they are
-    /// shown.
+    /// The active workspace, with the bar, the help, the hint and the search
+    /// prompt if they are shown.
     fn scene(&self) -> Scene {
         let mut scene = Scene::from(self.workspaces.active());
         scene.bar = self.barred.then(|| {
@@ -525,6 +534,7 @@ impl State {
                 help_key: self.help_key.clone(),
             }
         });
+        scene.prompt = self.keys.prompt().map(String::from);
         scene.help = self.keys.helping().then(|| self.help.clone());
         if scene.panes.is_empty() {
             scene.hint = self.empty_hint.clone();
@@ -598,6 +608,11 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                     }
                     Action::Run(command) => state.run(&mut effects, command),
                     Action::Mouse(mouse) => state.mouse(&mut effects, mouse),
+                    Action::Search(text) => {
+                        if let Some(pane) = state.workspaces.active().focused() {
+                            effects.push(Effect::Search { pane, text });
+                        }
+                    }
                     Action::Paste(part) => {
                         if let Some(pane) = state.workspaces.active().focused() {
                             effects.push(Effect::Paste { pane, part });
@@ -987,6 +1002,22 @@ mod tests {
                 pane: PaneId(pane),
                 scroll,
             }
+        }
+
+        #[test]
+        fn a_query_goes_to_the_focused_pane() {
+            let (mut state, _) = after(b"\x02c\x02[");
+            let effects = update(&mut state, Event::Input(b"/ab".to_vec()));
+            assert!(
+                matches!(&effects[..], [Effect::Draw(scene)] if scene.prompt.as_deref() == Some("ab"))
+            );
+            let effects = update(&mut state, Event::Input(b"\r".to_vec()));
+            let search = Effect::Search {
+                pane: PaneId(1),
+                text: "ab".to_string(),
+            };
+            assert_eq!(effects, [search, drawn(&state)]);
+            assert!(state.keys.scrolling());
         }
 
         #[test]
@@ -1468,7 +1499,7 @@ mod tests {
                     Effect::Close(pane) => {
                         assert!(self.panes.remove(&pane.0).is_some(), "{history:?}");
                     }
-                    Effect::Scroll { pane, .. } => {
+                    Effect::Scroll { pane, .. } | Effect::Search { pane, .. } => {
                         assert!(self.panes.contains_key(&pane.0), "{history:?}");
                     }
                     Effect::Draw(scene) => {

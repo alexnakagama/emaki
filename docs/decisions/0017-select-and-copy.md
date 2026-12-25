@@ -46,4 +46,5 @@ it, and copies made by programs in panes were dropped. The core never sees pane 
 - The backend leaves its cursor in the history when a program swaps to the alternate screen,
   and reading it there panics, so `PaneScreen` clamps it before each step and snapshot.
 - There is no mouse selection, block selection, search, internal paste buffer or copy
-  command for hosts without OSC 52. Mouse selection came with [0019](0019-mouse.md).
+  command for hosts without OSC 52. Mouse selection came with [0019](0019-mouse.md), and search
+  with [0023](0023-search.md).

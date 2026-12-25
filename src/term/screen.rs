@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::Msg;
 use alacritty_terminal::grid::{Dimensions, Scroll as GridScroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vi_mode::ViMotion;
@@ -16,8 +17,11 @@ use alacritty_terminal::vte::ansi::CursorShape;
 
 use super::listener::Listener;
 use super::{
-    Cursor, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition, Size, Snapshot, cell,
+    Color, Cursor, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition, Size, Snapshot, cell,
 };
+
+/// How far outside the view a wrapped line is followed to find its matches.
+const MAX_WRAPPED_LINES: i32 = 100;
 
 /// The handle that reads and resizes a pane's terminal. It locks the terminal,
 /// so it belongs on the render thread.
@@ -28,6 +32,10 @@ pub struct PaneScreen {
     scrolling: bool,
     /// The mouse modes the owner was last told of.
     mouse: MouseModes,
+    /// What was last searched for, until scrolling ends.
+    pattern: Option<RegexSearch>,
+    /// Whether the last step was a search that matched nothing.
+    missed: bool,
 }
 
 impl PaneScreen {
@@ -43,6 +51,8 @@ impl PaneScreen {
             listener,
             scrolling: false,
             mouse: MouseModes::default(),
+            pattern: None,
+            missed: false,
         }
     }
 
@@ -128,6 +138,46 @@ fn select_to(term: &mut Term<Listener>, col: i32, row: i32) {
     term.vi_goto_point(point);
 }
 
+/// Takes the cursor to the start of the next match, looking past its own cell.
+/// Returns whether there was one.
+fn jump(term: &mut Term<Listener>, regex: &mut RegexSearch, direction: Direction) -> bool {
+    let cursor = term.vi_mode_cursor.point;
+    let origin = match direction {
+        Direction::Left => cursor.sub(term, Boundary::None, 1),
+        Direction::Right => cursor.add(term, Boundary::None, 1),
+    };
+    let found = term.search_next(regex, origin, direction, Side::Left, None);
+    if let Some(found) = &found {
+        term.vi_goto_point(*found.start());
+    }
+    found.is_some()
+}
+
+/// The matches that touch the view, in order.
+fn matches_in_view(term: &Term<Listener>, regex: &mut RegexSearch) -> Vec<Match> {
+    // Both came from `u16`s or the history limit.
+    let top = Line(-(term.grid().display_offset() as i32));
+    let bottom = top + (term.screen_lines() as i32 - 1);
+    let mut start = term.line_search_left(Point::new(top, Column(0)));
+    let mut end = term.line_search_right(Point::new(bottom, Column(0)));
+    start.line = start.line.max(top - MAX_WRAPPED_LINES);
+    end.line = end.line.min(bottom + MAX_WRAPPED_LINES);
+    RegexIter::new(start, end, Direction::Right, term, regex).collect()
+}
+
+/// `text` as a pattern that matches only itself. Other characters must be left
+/// alone: `\<`, for one, is a word boundary.
+fn escape(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if r"\.+*?()|[]{}^$#&-~".contains(ch) {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern
+}
+
 fn mouse_modes(mode: TermMode) -> MouseModes {
     let reports = if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
         Reports::Drags
@@ -163,6 +213,10 @@ impl Screen for PaneScreen {
         if self.scrolling {
             clamp_cursor(&mut term);
         }
+        let matches = match &mut self.pattern {
+            Some(regex) if self.scrolling => matches_in_view(&term, regex),
+            _ => Vec::new(),
+        };
         let content = term.renderable_content();
 
         // Both came from `u16`s, and the cursor lies inside them.
@@ -175,6 +229,13 @@ impl Screen for PaneScreen {
         let at = content.cursor.point;
         into.cells.extend(content.display_iter.map(|item| {
             let mut cell = cell::convert(item.cell);
+            let next = matches.partition_point(|found| *found.end() < item.point);
+            if matches
+                .get(next)
+                .is_some_and(|found| found.contains(&item.point))
+            {
+                (cell.fg, cell.bg) = (Color::Indexed(0), Color::Indexed(3));
+            }
             // A hidden cursor, so that the ends of the selection are included.
             if selection.is_some_and(|range| range.contains_cell(&item, at, CursorShape::Hidden)) {
                 cell.attrs.inverse = !cell.attrs.inverse;
@@ -197,6 +258,7 @@ impl Screen for PaneScreen {
         into.scroll = self.scrolling.then(|| ScrollPosition {
             offset: content.display_offset,
             history: term.history_size(),
+            missed: self.missed,
         });
         let mouse = mouse_modes(content.mode);
         drop(term);
@@ -217,6 +279,7 @@ impl Screen for PaneScreen {
 
     fn scroll(&mut self, scroll: Scroll) {
         self.scrolling = !matches!(scroll, Scroll::Stop | Scroll::Copy);
+        self.missed = false;
         let mut term = self.term.lock();
         // The cursor is the backend's vi mode one.
         if term.mode().contains(TermMode::VI) != self.scrolling {
@@ -228,6 +291,9 @@ impl Screen for PaneScreen {
                 _ => None,
             };
             term.selection = None;
+            if !self.scrolling {
+                self.pattern = None;
+            }
             // The listener must not be called with the terminal locked here.
             drop(term);
             if let Some(text) = text.filter(|text| !text.is_empty()) {
@@ -245,6 +311,16 @@ impl Screen for PaneScreen {
             Scroll::Lines(lines) => return page(&mut term, lines),
             Scroll::SelectFrom { col, row } => return select_from(&mut term, col, row),
             Scroll::SelectTo { col, row } => return select_to(&mut term, col, row),
+            Scroll::MatchUp | Scroll::MatchDown => {
+                let direction = match scroll {
+                    Scroll::MatchUp => Direction::Left,
+                    _ => Direction::Right,
+                };
+                if let Some(regex) = &mut self.pattern {
+                    self.missed = !jump(&mut term, regex, direction);
+                }
+                return;
+            }
             Scroll::Select => return select(&mut term, SelectionType::Simple),
             Scroll::SelectLines => return select(&mut term, SelectionType::Lines),
             Scroll::LineUp => ViMotion::Up,
@@ -271,6 +347,15 @@ impl Screen for PaneScreen {
             }
         };
         term.vi_motion(motion);
+    }
+
+    fn search(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // Fails only on a pattern too long to compile.
+        self.pattern = RegexSearch::new(&escape(text)).ok();
+        self.scroll(Scroll::MatchUp);
     }
 }
 
@@ -521,6 +606,7 @@ mod tests {
         let position = ScrollPosition {
             offset: 5,
             history: 8,
+            missed: false,
         };
         assert_eq!(got.scroll, Some(position));
     }
@@ -782,6 +868,158 @@ mod tests {
         };
         assert_eq!(after("\x1b[?1049h"), [keys]);
         assert_eq!(after("\x1b[?1007l"), [off]);
+    }
+
+    /// Where the cursor is in the view.
+    fn cursor(screen: &mut PaneScreen) -> (u16, u16) {
+        let cursor = snapshot(screen).cursor.unwrap();
+        (cursor.col, cursor.row)
+    }
+
+    #[test]
+    fn search_goes_up_and_down_and_wraps_around() {
+        let (mut screen, _rx) = screen(10, 4);
+        feed(&screen, "ab\r\nx\r\nab\r\n");
+        screen.search("ab");
+        assert_eq!(cursor(&mut screen), (0, 2));
+        screen.scroll(Scroll::MatchUp);
+        assert_eq!(cursor(&mut screen), (0, 0));
+        screen.scroll(Scroll::MatchUp);
+        assert_eq!(cursor(&mut screen), (0, 2));
+        screen.scroll(Scroll::MatchDown);
+        assert_eq!(cursor(&mut screen), (0, 0));
+        screen.scroll(Scroll::MatchDown);
+        assert_eq!(cursor(&mut screen), (0, 2));
+    }
+
+    #[test]
+    fn search_reaches_into_the_history() {
+        let mut screen = filled();
+        screen.search("1");
+        let got = snapshot(&mut screen);
+        assert_eq!(text(&got)[usize::from(got.cursor.unwrap().row)], "1");
+        assert!(got.scroll.unwrap().offset > 0);
+    }
+
+    #[test]
+    fn search_is_literal() {
+        let (mut screen, _rx) = screen(20, 3);
+        feed(&screen, "a.b axb\r\n<(a|b)>\\\r\n");
+        screen.search("a.b");
+        assert_eq!(cursor(&mut screen), (0, 0));
+        screen.search("<(a|b)>\\");
+        assert_eq!(cursor(&mut screen), (0, 1));
+    }
+
+    #[test]
+    fn search_ignores_case_without_an_uppercase_letter() {
+        let (mut screen, _rx) = screen(20, 2);
+        feed(&screen, "Ab AB ab\r\n");
+        screen.search("ab");
+        screen.scroll(Scroll::MatchUp);
+        assert_eq!(cursor(&mut screen), (3, 0));
+        screen.search("Ab");
+        assert_eq!(cursor(&mut screen), (0, 0));
+    }
+
+    #[test]
+    fn search_past_wide_characters() {
+        let (mut screen, _rx) = screen(10, 2);
+        feed(&screen, "漢a漢漢\r\n");
+        screen.search("漢");
+        assert_eq!(cursor(&mut screen), (5, 0));
+        screen.scroll(Scroll::MatchUp);
+        assert_eq!(cursor(&mut screen), (3, 0));
+        screen.scroll(Scroll::MatchUp);
+        assert_eq!(cursor(&mut screen), (0, 0));
+        screen.scroll(Scroll::MatchDown);
+        assert_eq!(cursor(&mut screen), (3, 0));
+        screen.scroll(Scroll::MatchDown);
+        assert_eq!(cursor(&mut screen), (5, 0));
+    }
+
+    #[test]
+    fn search_across_a_wrapped_line() {
+        let (mut screen, _rx) = screen(4, 3);
+        feed(&screen, "abcdef\r\n");
+        screen.search("cdef");
+        assert_eq!(cursor(&mut screen), (2, 0));
+    }
+
+    #[test]
+    fn search_extends_a_selection() {
+        let (mut screen, rx) = screen(10, 2);
+        feed(&screen, "one two\r\n");
+        screen.search("zzz");
+        steps(
+            &mut screen,
+            &[Scroll::LineUp, Scroll::LineEnd, Scroll::Select],
+        );
+        screen.search("two");
+        screen.scroll(Scroll::Copy);
+        assert_eq!(copies(&rx), ["two"]);
+    }
+
+    #[test]
+    fn a_failed_search_is_reported_until_the_next_step() {
+        let (mut screen, _rx) = screen(10, 2);
+        feed(&screen, "ab\r\n");
+        let missed = |screen: &mut PaneScreen| snapshot(screen).scroll.unwrap().missed;
+        screen.search("zz");
+        assert!(missed(&mut screen));
+        screen.scroll(Scroll::MatchDown);
+        assert!(missed(&mut screen));
+        screen.scroll(Scroll::LineUp);
+        assert!(!missed(&mut screen));
+        screen.search("ab");
+        assert!(!missed(&mut screen));
+    }
+
+    /// The columns of each row drawn as a match.
+    fn matched(screen: &mut PaneScreen) -> Vec<Vec<usize>> {
+        let got = snapshot(screen);
+        got.cells
+            .chunks(got.size.cols.into())
+            .map(|row| {
+                let found = |(col, cell): (usize, &crate::term::Cell)| {
+                    let colors = (cell.fg, cell.bg);
+                    (colors == (Color::Indexed(0), Color::Indexed(3))).then_some(col)
+                };
+                row.iter().enumerate().filter_map(found).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matches_in_view_are_highlighted_while_scrolling() {
+        let (mut screen, _rx) = screen(10, 3);
+        feed(&screen, "ab cd ab\r\n\x1b[31mab\r\n");
+        screen.search("ab");
+        assert_eq!(matched(&mut screen), [vec![0, 1, 6, 7], vec![0, 1], vec![]]);
+        // The selection is drawn over them.
+        screen.scroll(Scroll::Select);
+        assert_eq!(highlighted(&mut screen)[1], [0]);
+        screen.scroll(Scroll::Stop);
+        assert_eq!(matched(&mut screen), vec![Vec::<usize>::new(); 3]);
+    }
+
+    #[test]
+    fn a_match_that_starts_above_the_view_is_highlighted() {
+        let (mut screen, _rx) = screen(4, 2);
+        feed(&screen, "abcdefgh\r\nx");
+        screen.search("cdef");
+        screen.scroll(Scroll::Bottom);
+        screen.scroll(Scroll::Lines(-100));
+        assert_eq!(matched(&mut screen), [vec![0, 1], vec![]]);
+    }
+
+    #[test]
+    fn leaving_forgets_the_pattern() {
+        let (mut screen, _rx) = screen(10, 3);
+        feed(&screen, "ab\r\n\r\n");
+        screen.search("ab");
+        steps(&mut screen, &[Scroll::Stop, Scroll::Start, Scroll::MatchUp]);
+        assert_eq!(cursor(&mut screen), (0, 2));
     }
 
     #[test]

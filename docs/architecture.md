@@ -33,10 +33,13 @@ cycles the width presets, `-` and `=` shrink and grow the column, and `d` detach
 move the focused column up or down a workspace. `[` enters scroll mode, which reads the
 focused pane's history, and `PageUp` enters it a page up. In the mode a cursor selects text
 and `y` copies it to the host clipboard.
+`/` searches the history upwards for literal text, and `n` and `N` go to the next match above
+and below.
 [ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave,
 [ADR 0013](decisions/0013-workspaces.md) how workspaces do, and
-[ADR 0014](decisions/0014-scrollback.md) scroll mode, and
-[ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying. The prefix and the keys
+[ADR 0014](decisions/0014-scrollback.md) scroll mode,
+[ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying, and
+[ADR 0023](decisions/0023-search.md) searching. The prefix and the keys
 after it can be [configured](#configuration); the keys of scroll mode cannot.
 
 `?` after the prefix lists the bound keys over the strip. The next key or mouse press closes

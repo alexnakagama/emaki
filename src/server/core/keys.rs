@@ -23,6 +23,8 @@ pub(super) enum Action {
     Run(Command),
     Paste(Paste),
     Mouse(Mouse),
+    /// Look for the text in the history.
+    Search(String),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -33,6 +35,8 @@ enum Mode {
     Repeat,
     /// Keys move through the history; none reaches the pane.
     Scroll,
+    /// Keys write the text to look for, from scroll mode.
+    Search,
     /// The mouse moved through the history; the next key returns to live
     /// output and is then read as usual.
     Browse,
@@ -57,6 +61,8 @@ pub(super) struct Keys {
     /// What may be the start of the marker that ends the paste, or a mouse
     /// report that is not all here.
     held: Vec<u8>,
+    /// The text typed at the search prompt.
+    query: String,
 }
 
 impl Keys {
@@ -131,7 +137,7 @@ impl Keys {
     fn start_paste(&mut self, actions: &mut Vec<Action>) {
         self.stop_browsing(actions);
         // In scroll mode, as for unbound keys, nothing reaches the pane.
-        self.pasting = Some(if matches!(self.mode, Mode::Scroll) {
+        self.pasting = Some(if matches!(self.mode, Mode::Scroll | Mode::Search) {
             Pasting::Nowhere
         } else {
             self.mode = Mode::Normal;
@@ -215,9 +221,14 @@ impl Keys {
                         0
                     }
                 },
-                Mode::Scroll if first == prefix => {
+                Mode::Scroll | Mode::Search if first == prefix => {
                     actions.push(Action::Run(Command::Scroll(Scroll::Stop)));
                     self.mode = Mode::Prefix;
+                    1
+                }
+                Mode::Scroll if first == b'/' => {
+                    self.mode = Mode::Search;
+                    self.query.clear();
                     1
                 }
                 Mode::Scroll => match scroll_binding(input) {
@@ -227,6 +238,7 @@ impl Keys {
                     }
                     None => key_len(input),
                 },
+                Mode::Search => self.edit_query(actions, input),
                 Mode::Help => {
                     self.mode = Mode::Normal;
                     key_len(input)
@@ -235,6 +247,43 @@ impl Keys {
             };
             input = &input[used..];
         }
+    }
+
+    /// Takes the key at the start of `input` as typed at the search prompt, and
+    /// returns its length.
+    fn edit_query(&mut self, actions: &mut Vec<Action>, input: &[u8]) -> usize {
+        let used = key_len(input);
+        match input {
+            // With more after it, `Esc` starts another key.
+            [ESC] => self.mode = Mode::Scroll,
+            [b'\r', ..] => {
+                self.mode = Mode::Scroll;
+                if !self.query.is_empty() {
+                    actions.push(Action::Search(std::mem::take(&mut self.query)));
+                }
+            }
+            // Backspace, as `DEL` or `Ctrl-h`.
+            [0x7f | 0x08, ..] => {
+                if self.query.pop().is_none() {
+                    self.mode = Mode::Scroll;
+                }
+            }
+            // `Ctrl-u`.
+            [0x15, ..] => self.query.clear(),
+            _ => {
+                if let Ok(key) = std::str::from_utf8(&input[..used])
+                    && !key.contains(char::is_control)
+                {
+                    self.query.push_str(key);
+                }
+            }
+        }
+        used
+    }
+
+    /// The text typed at the search prompt, while it is open.
+    pub(super) fn prompt(&self) -> Option<&str> {
+        matches!(self.mode, Mode::Search).then_some(self.query.as_str())
     }
 
     /// Returns to live output if the mouse had moved away from it, before a key
@@ -257,7 +306,7 @@ impl Keys {
 
     /// Whether the history is being read, by keys or by the mouse.
     pub(super) fn scrolling(&self) -> bool {
-        matches!(self.mode, Mode::Scroll | Mode::Browse)
+        matches!(self.mode, Mode::Scroll | Mode::Search | Mode::Browse)
     }
 
     /// Whether the help is shown.
@@ -271,7 +320,7 @@ impl Keys {
             Mode::Normal | Mode::Help => BarMode::Normal,
             Mode::Prefix => BarMode::Prefix,
             Mode::Repeat => BarMode::Repeat,
-            Mode::Scroll | Mode::Browse => BarMode::Scroll,
+            Mode::Scroll | Mode::Search | Mode::Browse => BarMode::Scroll,
         }
     }
 
@@ -356,6 +405,8 @@ fn scroll_binding(input: &[u8]) -> Option<(Scroll, usize)> {
         [b'v', ..] => Scroll::Select,
         [b'V', ..] => Scroll::SelectLines,
         [b'y', ..] => Scroll::Copy,
+        [b'n', ..] => Scroll::MatchUp,
+        [b'N', ..] => Scroll::MatchDown,
         // `Ctrl-u` and `Ctrl-d`.
         [0x15, ..] => Scroll::HalfUp,
         [0x04, ..] => Scroll::HalfDown,
@@ -581,7 +632,7 @@ mod tests {
 
     #[test]
     fn every_scroll_mode_key_takes_its_step_and_stays() {
-        let bindings: [(&[u8], Scroll); 28] = [
+        let bindings: [(&[u8], Scroll); 30] = [
             (b"k", Scroll::LineUp),
             (b"j", Scroll::LineDown),
             (b"\x1b[A", Scroll::LineUp),
@@ -602,6 +653,8 @@ mod tests {
             (b"$", Scroll::LineEnd),
             (b"v", Scroll::Select),
             (b"V", Scroll::SelectLines),
+            (b"n", Scroll::MatchUp),
+            (b"N", Scroll::MatchDown),
             (b"\x15", Scroll::HalfUp),
             (b"\x04", Scroll::HalfDown),
             (b"\x1b[5~", Scroll::PageUp),
@@ -666,6 +719,82 @@ mod tests {
                 "{key:?}"
             );
         }
+    }
+
+    /// A parser with the search prompt open.
+    fn searching() -> Keys {
+        let mut keys = Keys::default();
+        keys.feed(b"\x02[/");
+        keys
+    }
+
+    fn search(text: &str) -> Action {
+        Action::Search(text.to_string())
+    }
+
+    #[test]
+    fn the_prompt_takes_text_until_enter() {
+        let mut keys = searching();
+        assert_eq!(keys.prompt(), Some(""));
+        // Keys bound in scroll mode are text here.
+        assert_eq!(keys.feed("qn/ é漢".as_bytes()), []);
+        assert_eq!(keys.prompt(), Some("qn/ é漢"));
+        assert_eq!(
+            keys.feed(b"\rk"),
+            [search("qn/ é漢"), scrolled(Scroll::LineUp)]
+        );
+        assert_eq!(keys.prompt(), None);
+        keys.feed(b"/");
+        assert_eq!(keys.prompt(), Some(""));
+    }
+
+    #[test]
+    fn the_prompt_is_edited_and_swallows_other_keys() {
+        let mut keys = searching();
+        keys.feed("aé".as_bytes());
+        for backspace in [b"\x7f", b"\x08"] {
+            keys.feed(b"z");
+            keys.feed(backspace);
+        }
+        assert_eq!(keys.prompt(), Some("aé"));
+        let others: [&[u8]; 6] = [b"\t", b"\x1b[A", b"\x1b[15~", b"\x1ba", b"\x04", b"\xff"];
+        for key in others {
+            assert_eq!(keys.feed(key), [], "{key:?}");
+            assert_eq!(keys.prompt(), Some("aé"), "{key:?}");
+        }
+        keys.feed(b"\x15b");
+        assert_eq!(keys.prompt(), Some("b"));
+    }
+
+    #[test]
+    fn the_prompt_closes_without_a_search() {
+        for key in [b"\x1b".as_slice(), b"\r", b"\x7f"] {
+            let mut keys = searching();
+            assert_eq!(keys.feed(key), [], "{key:?}");
+            assert_eq!(keys.prompt(), None, "{key:?}");
+            assert_eq!(keys.feed(b"k"), [scrolled(Scroll::LineUp)], "{key:?}");
+        }
+    }
+
+    #[test]
+    fn prefix_and_lost_focus_leave_the_prompt() {
+        let mut keys = searching();
+        assert_eq!(
+            keys.feed(b"a\x02c"),
+            [scrolled(Scroll::Stop), Action::Run(Open)]
+        );
+        assert_eq!(keys.prompt(), None);
+
+        let mut keys = searching();
+        keys.focus_lost();
+        assert_eq!(keys.feed(b"k"), [sent(b"k")]);
+    }
+
+    #[test]
+    fn a_paste_at_the_prompt_is_dropped() {
+        let mut keys = searching();
+        assert_eq!(keys.feed(b"\x1b[200~ab\r\x1b[201~"), []);
+        assert_eq!(keys.prompt(), Some(""));
     }
 
     #[test]

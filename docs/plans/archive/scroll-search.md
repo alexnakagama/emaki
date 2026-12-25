@@ -1,5 +1,6 @@
+Status: done 2026-12-25
 # Search in scroll mode
-**Goal:** In scroll mode, `/` opens a prompt; `Enter` jumps to the nearest match above, `n`/`N` go on up/down, and matches in view are highlighted.   **ADR:** to write, `docs/decisions/0023-search.md`; builds on [0014](../../decisions/0014-scrollback.md) and [0017](../../decisions/0017-select-and-copy.md)
+**Goal:** In scroll mode, `/` opens a prompt; `Enter` jumps to the nearest match above, `n`/`N` go on up/down, and matches in view are highlighted.   **ADR:** [0023](../../decisions/0023-search.md); builds on [0014](../../decisions/0014-scrollback.md) and [0017](../../decisions/0017-select-and-copy.md)
 ## Decisions
 - Matching uses `alacritty_terminal`'s `RegexSearch` inside `term` — no new dependency, and it handles wrapped lines and wide characters.
 - The query is literal text (metacharacters escaped), ignoring case unless it has an uppercase letter — `RegexSearch::new` already does the case part.

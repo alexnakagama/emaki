@@ -179,7 +179,10 @@ fn right(bar: &Bar, accent: Color) -> Vec<Span> {
         // The hints take the whole row.
         BarMode::Prefix => Vec::new(),
         BarMode::Repeat => vec![mode("REPEAT"), plain("  no prefix needed")],
-        BarMode::Scroll => vec![mode("SCROLL"), plain("  v select  y copy  q quit")],
+        BarMode::Scroll => vec![
+            mode("SCROLL"),
+            plain("  v select  / search  y copy  q quit"),
+        ],
     }
 }
 
@@ -313,7 +316,10 @@ mod tests {
     fn names_the_mode() {
         for (mode, right) in [
             (BarMode::Repeat, "REPEAT  no prefix needed"),
-            (BarMode::Scroll, "SCROLL  v select  y copy  q quit"),
+            (
+                BarMode::Scroll,
+                "SCROLL  v select  / search  y copy  q quit",
+            ),
         ] {
             let got = text(&Bar { mode, ..bar() }, 100);
             assert!(got.ends_with(&format!("  {right}")), "{got}");

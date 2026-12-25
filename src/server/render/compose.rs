@@ -1,11 +1,12 @@
-//! Draws a scene's panes, separators, dividers, hint, help and
-//! status bar into a frame.
+//! Draws a scene's panes, separators, dividers, hint, help,
+//! status bar and search prompt into a frame.
 
 use std::ops::Range;
 
 use super::bar::draw_bar;
 use super::help::draw_help;
 use super::hint::draw_hint;
+use super::prompt::draw_prompt;
 use super::{Frame, Scene};
 use crate::layout::{Divider, PaneId, Placement};
 use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Snapshot};
@@ -43,6 +44,10 @@ pub fn compose<'a>(
     // Last: it is a row below the view.
     if let Some(bar) = &scene.bar {
         draw_bar(bar, accent, into);
+    }
+    // Over the bar, or over the panes' last row without one.
+    if let Some(query) = &scene.prompt {
+        draw_prompt(query, accent, into);
     }
 }
 
@@ -94,7 +99,8 @@ fn draw_pane(placement: &Placement, snapshot: &Snapshot, accent: Color, into: &m
     }
 }
 
-/// Writes `[offset/history]` over the right end of the pane's first row, which
+/// Writes `[offset/history]`, with `no match` before it after a failed search,
+/// over the right end of the pane's first row, which
 /// is in view, as are its columns `cols`. Nothing is written if it does not fit.
 fn draw_position(
     placement: &Placement,
@@ -103,7 +109,13 @@ fn draw_position(
     accent: Color,
     into: &mut Frame,
 ) {
-    let label = format!("[{}/{}]", position.offset, position.history);
+    let mut label = format!("[{}/{}]", position.offset, position.history);
+    if position.missed {
+        let missed = format!("no match {label}");
+        if missed.len() <= cols.len() {
+            label = missed;
+        }
+    }
     // ASCII, so a byte is a column.
     if label.len() > cols.len() {
         return;
@@ -535,6 +547,7 @@ mod tests {
             scroll: Some(ScrollPosition {
                 offset: 2,
                 history: 10,
+                missed: false,
             }),
             ..snapshot(rows)
         }
@@ -551,6 +564,16 @@ mod tests {
         assert_eq!(text(&right), [" a[2/10]", " ijklmno"]);
         let left = draw(8, 2, placement(-1, 8, 2), &shot);
         assert_eq!(text(&left), ["b[2/10] ", "jklmnop "]);
+    }
+
+    #[test]
+    fn the_position_says_that_a_search_failed() {
+        let mut shot = scrolled(&["abcdefghijklmnop"]);
+        shot.scroll.as_mut().unwrap().missed = true;
+        let got = draw(16, 1, placement(0, 16, 1), &shot);
+        assert_eq!(text(&got), ["ano match [2/10]"]);
+        let narrow = draw(14, 1, placement(0, 14, 1), &shot);
+        assert_eq!(text(&narrow), ["abcdefgh[2/10]"]);
     }
 
     #[test]

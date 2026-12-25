@@ -76,6 +76,13 @@ impl Painter {
         }
     }
 
+    pub fn search(&mut self, pane: PaneId, text: &str) {
+        if let Some(pane) = self.panes.get_mut(&pane) {
+            pane.screen.search(text);
+            pane.stale = true;
+        }
+    }
+
     /// Notes that a pane changed. Returns whether it is in view.
     pub fn dirty(&mut self, pane: PaneId) -> bool {
         let Some(state) = self.panes.get_mut(&pane) else {
@@ -189,6 +196,8 @@ mod tests {
         }
 
         fn scroll(&mut self, _: Scroll) {}
+
+        fn search(&mut self, _: &str) {}
     }
 
     /// A pane showing what a program wrote.
@@ -202,6 +211,8 @@ mod tests {
         fn resize(&mut self, _: Size) {}
 
         fn scroll(&mut self, _: Scroll) {}
+
+        fn search(&mut self, _: &str) {}
     }
 
     /// Three half-width panes, the first of them out of view.

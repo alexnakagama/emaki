@@ -37,6 +37,8 @@ pub(in crate::server) enum RenderMsg {
     Close(PaneId),
     Resize(PaneId, Size),
     Scroll(PaneId, Scroll),
+    /// Text to look for in the pane's history.
+    Search(PaneId, String),
     Dirty(PaneId),
     /// Text for the client's clipboard.
     Copy(String),
@@ -74,6 +76,10 @@ impl Worker {
             }
             RenderMsg::Scroll(pane, scroll) => {
                 self.painter.scroll(pane, scroll);
+                self.pacer.request();
+            }
+            RenderMsg::Search(pane, text) => {
+                self.painter.search(pane, &text);
                 self.pacer.request();
             }
             RenderMsg::Dirty(pane) => {
@@ -239,6 +245,10 @@ mod tests {
         fn scroll(&mut self, _: Scroll) {
             self.letter = 's';
         }
+
+        fn search(&mut self, text: &str) {
+            self.letter = text.chars().next().unwrap_or(self.letter);
+        }
     }
 
     struct Rig {
@@ -340,6 +350,16 @@ mod tests {
         rig.send(RenderMsg::Ack(ClientId(1)));
         rig.send(RenderMsg::Scroll(PANE, Scroll::LineUp));
         assert!(frame(&client).contains("sssssssss"));
+    }
+
+    #[test]
+    fn a_search_draws_a_frame() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.send(RenderMsg::Search(PANE, "f".to_string()));
+        assert!(frame(&client).contains("fffffffff"));
     }
 
     #[test]
