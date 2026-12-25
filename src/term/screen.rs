@@ -3,12 +3,15 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use alacritty_terminal::event::WindowSize;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::Msg;
 use alacritty_terminal::grid::{Dimensions, Scroll as GridScroll};
+use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
+use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::CursorShape;
 
 use super::listener::Listener;
@@ -62,6 +65,35 @@ pub(super) fn window_size(size: Size) -> WindowSize {
     }
 }
 
+/// Keeps the cursor in view. The backend leaves it where it was when a program
+/// swaps to the alternate screen, which has no history, and then indexes there.
+fn clamp_cursor(term: &mut Term<Listener>) {
+    term.scroll_display(GridScroll::Delta(0));
+}
+
+/// Moves the view and the cursor by `lines`, upwards if positive.
+fn page(term: &mut Term<Listener>, lines: i32) {
+    let cursor = term.vi_mode_cursor.scroll(term, lines);
+    term.vi_mode_cursor = cursor;
+    term.scroll_display(GridScroll::Delta(lines));
+}
+
+/// Starts a selection at the cursor. One of the same kind is cleared instead,
+/// and one of another kind keeps its start.
+fn select(term: &mut Term<Listener>, ty: SelectionType) {
+    let cursor = term.vi_mode_cursor.point;
+    term.selection = match term.selection.take() {
+        Some(selection) if selection.ty == ty => None,
+        selection => {
+            let mut selection = selection.unwrap_or_else(|| Selection::new(ty, cursor, Side::Left));
+            selection.ty = ty;
+            // Without this both end cells are left out.
+            selection.include_all();
+            Some(selection)
+        }
+    };
+}
+
 fn term_size(size: Size) -> TermSize {
     TermSize::new(size.cols.into(), size.rows.into())
 }
@@ -76,6 +108,9 @@ impl Screen for PaneScreen {
         if !self.scrolling && term.grid().display_offset() != 0 {
             term.scroll_display(GridScroll::Bottom);
         }
+        if self.scrolling {
+            clamp_cursor(&mut term);
+        }
         let content = term.renderable_content();
 
         // Both came from `u16`s, and the cursor lies inside them.
@@ -84,8 +119,16 @@ impl Screen for PaneScreen {
             rows: term.screen_lines() as u16,
         };
         into.cells.clear();
-        into.cells
-            .extend(content.display_iter.map(|item| cell::convert(item.cell)));
+        let selection = content.selection;
+        let at = content.cursor.point;
+        into.cells.extend(content.display_iter.map(|item| {
+            let mut cell = cell::convert(item.cell);
+            // A hidden cursor, so that the ends of the selection are included.
+            if selection.is_some_and(|range| range.contains_cell(&item, at, CursorShape::Hidden)) {
+                cell.attrs.inverse = !cell.attrs.inverse;
+            }
+            cell
+        }));
         let point = content.cursor.point;
         into.cursor = (content.cursor.shape != CursorShape::Hidden).then(|| Cursor {
             col: point.column.0 as u16,
@@ -113,22 +156,58 @@ impl Screen for PaneScreen {
     }
 
     fn scroll(&mut self, scroll: Scroll) {
-        self.scrolling = scroll != Scroll::Stop;
+        self.scrolling = !matches!(scroll, Scroll::Stop | Scroll::Copy);
         let mut term = self.term.lock();
+        // The cursor is the backend's vi mode one.
+        if term.mode().contains(TermMode::VI) != self.scrolling {
+            term.toggle_vi_mode();
+        }
+        if !self.scrolling {
+            let text = match scroll {
+                Scroll::Copy => term.selection_to_string(),
+                _ => None,
+            };
+            term.selection = None;
+            // The listener must not be called with the terminal locked here.
+            drop(term);
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                let event = Event::ClipboardStore(ClipboardType::Clipboard, text);
+                self.listener.send_event(event);
+            }
+            return;
+        }
+        clamp_cursor(&mut term);
         // At most `u16::MAX` rows.
-        let half = (term.screen_lines() / 2).max(1) as i32;
-        let step = match scroll {
-            Scroll::Start | Scroll::Stop => return,
-            Scroll::LineUp => GridScroll::Delta(1),
-            Scroll::LineDown => GridScroll::Delta(-1),
-            Scroll::HalfUp => GridScroll::Delta(half),
-            Scroll::HalfDown => GridScroll::Delta(-half),
-            Scroll::PageUp => GridScroll::PageUp,
-            Scroll::PageDown => GridScroll::PageDown,
-            Scroll::Top => GridScroll::Top,
-            Scroll::Bottom => GridScroll::Bottom,
+        let full = term.screen_lines() as i32;
+        let half = (full / 2).max(1);
+        let motion = match scroll {
+            Scroll::Start | Scroll::Stop | Scroll::Copy => return,
+            Scroll::Select => return select(&mut term, SelectionType::Simple),
+            Scroll::SelectLines => return select(&mut term, SelectionType::Lines),
+            Scroll::LineUp => ViMotion::Up,
+            Scroll::LineDown => ViMotion::Down,
+            Scroll::Left => ViMotion::Left,
+            Scroll::Right => ViMotion::Right,
+            Scroll::NextWord => ViMotion::SemanticRight,
+            Scroll::PrevWord => ViMotion::SemanticLeft,
+            Scroll::WordEnd => ViMotion::SemanticRightEnd,
+            Scroll::LineStart => ViMotion::First,
+            Scroll::FirstChar => ViMotion::FirstOccupied,
+            Scroll::LineEnd => ViMotion::Last,
+            Scroll::HalfUp => return page(&mut term, half),
+            Scroll::HalfDown => return page(&mut term, -half),
+            Scroll::PageUp => return page(&mut term, full),
+            Scroll::PageDown => return page(&mut term, -full),
+            Scroll::Top => {
+                let top = Point::new(term.topmost_line(), Column(0));
+                return term.vi_goto_point(top);
+            }
+            Scroll::Bottom => {
+                let bottom = Point::new(term.bottommost_line(), Column(0));
+                return term.vi_goto_point(bottom);
+            }
         };
-        term.scroll_display(step);
+        term.vi_motion(motion);
     }
 }
 
@@ -136,7 +215,6 @@ impl Screen for PaneScreen {
 mod tests {
     use std::sync::mpsc::{Receiver, channel};
 
-    use alacritty_terminal::event::{Event, EventListener};
     use alacritty_terminal::vte::ansi::Processor;
 
     use super::*;
@@ -258,32 +336,106 @@ mod tests {
         screen
     }
 
-    fn at(offset: usize) -> Option<ScrollPosition> {
-        Some(ScrollPosition { offset, history: 7 })
+    /// The offset and the cursor's row after a step.
+    fn after(screen: &mut PaneScreen, step: Scroll) -> (usize, u16) {
+        screen.scroll(step);
+        let got = snapshot(screen);
+        (got.scroll.unwrap().offset, got.cursor.unwrap().row)
     }
 
     #[test]
     fn scroll_steps_are_clamped() {
         let mut screen = filled();
         assert_eq!(snapshot(&mut screen).scroll, None);
-        for (step, offset) in [
-            (Scroll::Start, 0),
-            (Scroll::LineDown, 0),
-            (Scroll::LineUp, 1),
-            (Scroll::HalfUp, 3),
-            (Scroll::PageUp, 7),
-            (Scroll::LineUp, 7),
-            (Scroll::LineDown, 6),
-            (Scroll::HalfDown, 4),
-            (Scroll::PageDown, 0),
-            (Scroll::Top, 7),
-            (Scroll::Bottom, 0),
+        for (step, want) in [
+            (Scroll::Start, (0, 3)),
+            (Scroll::LineDown, (0, 3)),
+            (Scroll::LineUp, (0, 2)),
+            (Scroll::HalfUp, (2, 2)),
+            (Scroll::PageUp, (6, 2)),
+            (Scroll::LineUp, (6, 1)),
+            (Scroll::LineUp, (6, 0)),
+            (Scroll::LineUp, (7, 0)),
+            (Scroll::LineUp, (7, 0)),
+            (Scroll::LineDown, (7, 1)),
+            (Scroll::HalfDown, (5, 1)),
+            (Scroll::PageDown, (1, 1)),
+            (Scroll::PageDown, (0, 3)),
+            (Scroll::Top, (7, 0)),
+            (Scroll::Bottom, (0, 3)),
         ] {
-            screen.scroll(step);
-            assert_eq!(snapshot(&mut screen).scroll, at(offset), "{step:?}");
+            assert_eq!(after(&mut screen, step), want, "{step:?}");
         }
         screen.scroll(Scroll::Top);
         assert_eq!(text(&snapshot(&mut screen)), ["0", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn the_view_moves_only_at_an_edge() {
+        let mut screen = filled();
+        for row in [2, 1, 0] {
+            assert_eq!(after(&mut screen, Scroll::LineUp), (0, row));
+        }
+        assert_eq!(after(&mut screen, Scroll::LineUp), (1, 0));
+        assert_eq!(after(&mut screen, Scroll::LineDown), (1, 1));
+    }
+
+    #[test]
+    fn the_cursor_moves_along_a_line() {
+        let (mut screen, _rx) = screen(20, 1);
+        feed(&screen, "  one two");
+        screen.scroll(Scroll::Start);
+        assert_eq!(
+            snapshot(&mut screen).cursor,
+            Some(Cursor { col: 9, row: 0 })
+        );
+        for (step, col) in [
+            (Scroll::LineStart, 0),
+            (Scroll::FirstChar, 2),
+            (Scroll::Right, 3),
+            (Scroll::Left, 2),
+            (Scroll::NextWord, 6),
+            (Scroll::PrevWord, 2),
+            (Scroll::WordEnd, 4),
+            (Scroll::LineEnd, 8),
+        ] {
+            screen.scroll(step);
+            let cursor = snapshot(&mut screen).cursor;
+            assert_eq!(cursor, Some(Cursor { col, row: 0 }), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn scroll_mode_shows_a_cursor_the_program_hid() {
+        let mut screen = filled();
+        feed(&screen, "\x1b[?25l");
+        screen.scroll(Scroll::Start);
+        assert!(snapshot(&mut screen).cursor.is_some());
+        screen.scroll(Scroll::Stop);
+        assert_eq!(snapshot(&mut screen).cursor, None);
+    }
+
+    #[test]
+    fn the_alternate_screen_takes_the_cursor_from_the_history() {
+        let mut screen = filled();
+        screen.scroll(Scroll::Top);
+        feed(&screen, "\x1b[?1049h");
+        // A step before and after the first snapshot.
+        screen.scroll(Scroll::Left);
+        assert_eq!(
+            snapshot(&mut screen).cursor,
+            Some(Cursor { col: 0, row: 0 })
+        );
+        assert_eq!(after(&mut screen, Scroll::LineDown), (0, 1));
+
+        screen.scroll(Scroll::Stop);
+        feed(&screen, "\x1b[?1049l");
+        screen.scroll(Scroll::Top);
+        feed(&screen, "\x1b[?1049h");
+        assert_eq!(
+            snapshot(&mut screen).cursor,
+            Some(Cursor { col: 0, row: 0 })
+        );
     }
 
     #[test]
@@ -344,6 +496,134 @@ mod tests {
         assert_eq!(snapshot(&mut screen).scroll, None);
         // The live screen again: two lines came back from history.
         assert_eq!(text(&snapshot(&mut screen)), ["5", "6", "7", "8", "9", ""]);
+    }
+
+    /// The highlighted columns of each row.
+    fn highlighted(screen: &mut PaneScreen) -> Vec<Vec<usize>> {
+        let got = snapshot(screen);
+        got.cells
+            .chunks(got.size.cols.into())
+            .map(|row| {
+                let inverse =
+                    |(col, cell): (usize, &crate::term::Cell)| cell.attrs.inverse.then_some(col);
+                row.iter().enumerate().filter_map(inverse).collect()
+            })
+            .collect()
+    }
+
+    fn steps(screen: &mut PaneScreen, steps: &[Scroll]) {
+        for &step in steps {
+            screen.scroll(step);
+        }
+    }
+
+    fn copies(events: &Receiver<PaneEvent>) -> Vec<String> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                PaneEvent::Copy(text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn select_one_cell_and_copy() {
+        let (mut screen, rx) = screen(10, 1);
+        feed(&screen, "hello");
+        steps(&mut screen, &[Scroll::LineStart, Scroll::Select]);
+        assert_eq!(highlighted(&mut screen), [vec![0]]);
+        screen.scroll(Scroll::Copy);
+        assert_eq!(copies(&rx), ["h"]);
+        // Back to live output with nothing highlighted.
+        assert_eq!(snapshot(&mut screen).scroll, None);
+        assert_eq!(highlighted(&mut screen), [Vec::<usize>::new()]);
+    }
+
+    #[test]
+    fn select_backwards() {
+        let (mut screen, rx) = screen(10, 1);
+        feed(&screen, "hello");
+        steps(
+            &mut screen,
+            &[Scroll::LineStart, Scroll::WordEnd, Scroll::Select],
+        );
+        steps(&mut screen, &[Scroll::Left, Scroll::Left]);
+        assert_eq!(highlighted(&mut screen), [vec![2, 3, 4]]);
+        screen.scroll(Scroll::Copy);
+        assert_eq!(copies(&rx), ["llo"]);
+    }
+
+    #[test]
+    fn select_a_wide_character() {
+        let (mut screen, rx) = screen(10, 1);
+        feed(&screen, "a漢b");
+        steps(
+            &mut screen,
+            &[Scroll::LineStart, Scroll::Right, Scroll::Select],
+        );
+        let row = &highlighted(&mut screen)[0];
+        assert!(row.contains(&1) && !row.contains(&0) && !row.contains(&3));
+        screen.scroll(Scroll::Copy);
+        assert_eq!(copies(&rx), ["漢"]);
+    }
+
+    #[test]
+    fn select_lines_and_switch_kinds() {
+        let (mut screen, rx) = screen(10, 2);
+        feed(&screen, "one two\r\nthree");
+        steps(&mut screen, &[Scroll::SelectLines, Scroll::LineUp]);
+        let all: Vec<usize> = (0..10).collect();
+        assert_eq!(highlighted(&mut screen), [all.clone(), all.clone()]);
+
+        // The same kind again clears.
+        screen.scroll(Scroll::SelectLines);
+        let none = Vec::<usize>::new();
+        assert_eq!(highlighted(&mut screen), [none.clone(), none.clone()]);
+
+        // The other kind switches, keeping where it started.
+        steps(&mut screen, &[Scroll::LineStart, Scroll::Select]);
+        steps(&mut screen, &[Scroll::LineDown, Scroll::SelectLines]);
+        assert_eq!(highlighted(&mut screen), [all.clone(), all]);
+        screen.scroll(Scroll::Copy);
+        assert_eq!(copies(&rx), ["one two\nthree\n"]);
+    }
+
+    #[test]
+    fn select_across_history() {
+        let (mut screen, rx) = screen(10, 4);
+        for line in 0..10 {
+            feed(&screen, &format!("{line}\r\n"));
+        }
+        steps(&mut screen, &[Scroll::Top, Scroll::Select]);
+        steps(&mut screen, &[Scroll::LineDown; 5]);
+        screen.scroll(Scroll::Copy);
+        assert_eq!(copies(&rx), ["0\n1\n2\n3\n4\n5"]);
+    }
+
+    #[test]
+    fn selecting_flips_inverse_cells() {
+        let (mut screen, _rx) = screen(10, 1);
+        feed(&screen, "\x1b[7mab");
+        steps(&mut screen, &[Scroll::LineStart, Scroll::Select]);
+        assert_eq!(highlighted(&mut screen), [vec![1]]);
+    }
+
+    #[test]
+    fn copy_without_a_selection_only_leaves() {
+        let (mut screen, rx) = screen(10, 1);
+        feed(&screen, "hello");
+        steps(&mut screen, &[Scroll::Start, Scroll::Copy]);
+        assert_eq!(copies(&rx), Vec::<String>::new());
+        assert_eq!(snapshot(&mut screen).scroll, None);
+
+        // Nor does `Stop` keep or copy a selection.
+        steps(
+            &mut screen,
+            &[Scroll::LineStart, Scroll::Select, Scroll::Stop],
+        );
+        steps(&mut screen, &[Scroll::Start, Scroll::Copy]);
+        assert_eq!(copies(&rx), Vec::<String>::new());
     }
 
     #[test]

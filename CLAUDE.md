@@ -4,8 +4,8 @@ A terminal multiplexer in Rust with niri-style scrollable tiling. It is meant as
 daily tmux replacement for the author and for other people, used mostly locally.
 
 Status: early development. One session of workspaces, each a strip of side-by-side columns of
-stacked panes, runs behind a socket and survives detaching. Pane history can be read in
-scroll mode, `config.toml` sets keys and defaults, and the strip slides when its view moves.
+stacked panes, runs behind a socket and survives detaching. Pane history can be read, selected
+and copied in scroll mode, `config.toml` sets keys and defaults, and the strip slides when its view moves.
 `docs/architecture.md` describes the design.
 
 ## Stack

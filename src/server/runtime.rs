@@ -248,6 +248,7 @@ impl Core {
             // Sends fail only once the session is ending.
             PaneEvent::Dirty => _ = render.send(RenderMsg::Dirty(pane)),
             PaneEvent::Exited(_) => _ = core.send(CoreMsg::PaneExited(pane)),
+            PaneEvent::Copy(text) => _ = render.send(RenderMsg::Copy(text)),
             PaneEvent::Title(_) | PaneEvent::Bell => {}
         };
         match term::spawn(self.options.clone(), size, on_event) {
@@ -470,6 +471,58 @@ mod tests {
         term.client.input(b"after\r".to_vec());
         term.wait_for("got:after");
         assert!(!term.text().contains("got:xafter"), "{}", term.text());
+    }
+
+    /// Shows frames until the bytes of one hold `wanted`: `Host` ignores OSC 52.
+    fn wait_for_bytes(term: &mut Term, wanted: &[u8]) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match term.client.recv_timeout(left) {
+                Ok(ToClient::Frame(bytes)) => {
+                    term.host.feed(&bytes);
+                    term.client.ack();
+                    if bytes.windows(wanted.len()).any(|part| part == wanted) {
+                        return;
+                    }
+                }
+                other => panic!("{other:?} with the screen:\n{}", term.text()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_selected_in_the_history_is_copied() {
+        let script = "i=1
+            while [ $i -le 60 ]; do echo line$i.; i=$((i+1)); done
+            sleep 60";
+        let server = start(
+            options("/bin/sh", &["-c", script]),
+            Settings::default(),
+            VIEW,
+        )
+        .unwrap();
+        let mut term = Term::attach(&server);
+        term.wait_for("line60.");
+
+        term.client.input(b"\x02[gVy".to_vec());
+        // `line1.` and its newline.
+        wait_for_bytes(&mut term, b"\x1b]52;c;bGluZTEuCg==\x07");
+    }
+
+    #[test]
+    fn a_copy_made_by_a_program_is_forwarded() {
+        let script = "read line; printf '\\033]52;c;aGk=\\007'; sleep 60";
+        let server = start(
+            options("/bin/sh", &["-c", script]),
+            Settings::default(),
+            VIEW,
+        )
+        .unwrap();
+        let mut term = Term::attach(&server);
+        // Copied only once a client is there to take it.
+        term.client.input(b"go\r".to_vec());
+        wait_for_bytes(&mut term, b"\x1b]52;c;aGk=\x07");
     }
 
     #[test]

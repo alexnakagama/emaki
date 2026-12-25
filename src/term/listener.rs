@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::event_loop::{EventLoopSender, Msg};
+use alacritty_terminal::term::ClipboardType;
 
 use super::PaneEvent;
 
@@ -52,6 +53,10 @@ impl EventListener for Listener {
             Event::Title(title) => (self.on_event)(PaneEvent::Title(Some(title))),
             Event::ResetTitle => (self.on_event)(PaneEvent::Title(None)),
             Event::Bell => (self.on_event)(PaneEvent::Bell),
+            // The primary selection is not forwarded.
+            Event::ClipboardStore(ClipboardType::Clipboard, text) => {
+                (self.on_event)(PaneEvent::Copy(text));
+            }
             Event::PtyWrite(text) if !text.is_empty() => {
                 if let Some(sender) = self.sender.get() {
                     // Fails only once the pane is gone, when no one is reading.
@@ -101,6 +106,17 @@ mod tests {
                 PaneEvent::Title(None),
                 PaneEvent::Bell,
             ]
+        );
+    }
+
+    #[test]
+    fn only_clipboard_copies_are_forwarded() {
+        let (listener, rx) = listener();
+        listener.send_event(Event::ClipboardStore(ClipboardType::Selection, "p".into()));
+        listener.send_event(Event::ClipboardStore(ClipboardType::Clipboard, "c".into()));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [PaneEvent::Copy("c".into())]
         );
     }
 

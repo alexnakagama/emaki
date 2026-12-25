@@ -1,7 +1,7 @@
 # Architecture
 
 > Design, partly built. One session of workspaces, each a strip of columns of stacked panes,
-> runs and can be detached from and reattached to, pane history can be read, a file
+> runs and can be detached from and reattached to, pane history can be read and copied, a file
 > configures it, and the strip slides when its view moves. Update this page as things land.
 
 ## Layout model
@@ -31,10 +31,12 @@ move the focus between columns, `k` and `j` (or up and down) move it within a st
 cycles the width presets, `-` and `=` shrink and grow the column, and `d` detaches. `K` and
 `J` switch to the workspace above or below, `1` to `9` switch by position, and `{` and `}`
 move the focused column up or down a workspace. `[` enters scroll mode, which reads the
-focused pane's history, and `PageUp` enters it a page up.
+focused pane's history, and `PageUp` enters it a page up. In the mode a cursor selects text
+and `y` copies it to the host clipboard.
 [ADR 0012](decisions/0012-stacked-panes.md) covers how stacks behave,
 [ADR 0013](decisions/0013-workspaces.md) how workspaces do, and
-[ADR 0014](decisions/0014-scrollback.md) scroll mode and its keys. The prefix and the keys
+[ADR 0014](decisions/0014-scrollback.md) scroll mode, and
+[ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying. The prefix and the keys
 after it can be [configured](#configuration); the keys of scroll mode cannot.
 
 ## Configuration
@@ -98,11 +100,11 @@ Rules:
 ([ADR 0007](decisions/0007-term-handles.md)):
 
 - `PaneInput`, for the core: queues input without locking. Dropping it closes the pane.
-- `PaneScreen`, for render: copies the visible screen into a `Snapshot`, resizes it and
-  scrolls it through the history, through the `Screen` trait.
+- `PaneScreen`, for render: copies the visible screen into a `Snapshot`, resizes it, scrolls
+  it through the history and selects and copies text in it, through the `Screen` trait.
 
-Pane events (`Dirty`, `Title`, `Bell`, `Exited`) go to a callback that must not block.
-Not supported yet: selection, mouse modes, clipboard, hyperlinks, underline
+Pane events (`Dirty`, `Title`, `Bell`, `Copy`, `Exited`) go to a callback that must not block.
+Not supported yet: mouse modes, reading the clipboard, hyperlinks, underline
 colour, palette changes and replies to colour or pixel-size queries.
 
 ## Core
@@ -132,7 +134,8 @@ Composing and diffing in `server::render` are pure
 - `diff` turns the previous and next frame into the bytes for the host terminal.
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
-and sends the client its frames. The next frame waits for the client's ack
+and sends the client its frames. Copied text goes out with the next one, as OSC 52
+([ADR 0017](decisions/0017-select-and-copy.md)). The next frame waits for the client's ack
 ([ADR 0010](decisions/0010-server-runtime.md)).
 
 When the view moves along the strip, the render thread slides it there

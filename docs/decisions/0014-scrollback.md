@@ -1,6 +1,7 @@
 # 0014: Scrollback viewing
 
-Status: accepted (2026-12-24)
+Status: accepted (2026-12-24); line movement and the lack of copying superseded by
+[ADR 0017](0017-select-and-copy.md)
 
 **Context.** Panes kept 10,000 lines of history that could not be read. The
 [core](0009-core-behaviour.md) reads keys but never locks a terminal, and the
@@ -9,7 +10,7 @@ Status: accepted (2026-12-24)
 **Decision.**
 
 - `Ctrl-b [` enters scroll mode, and `Ctrl-b PageUp` enters it a page up.
-- In the mode, `k`, `j`, up and down move a line, `Ctrl-u` and `Ctrl-d` half a page,
+- In the mode, `k`, `j`, up and down move a line (since 0017, a cursor), `Ctrl-u` and `Ctrl-d` half a page,
   `PageUp` and `PageDown` a page, and `g` and `G` go to the top and bottom. `q` or `Esc`
   leaves. Every other key is swallowed whole. Reaching the bottom does not leave.
 - The prefix leaves the mode at once, before its command is read, so no focus change
@@ -38,5 +39,6 @@ Status: accepted (2026-12-24)
 - The alternate screen has no history; the mode works there and shows `[0/0]`.
 - The mode outlives the client: one that attaches after another was lost mid-scroll finds
   the pane still scrolled.
-- There is no mouse wheel, search, selection or copying, and neither the keys nor the
-  history size can be configured.
+- There is no mouse wheel, search, selection or copying (the last two came with 0017), and
+  neither the keys nor the history size can be configured (the size can since
+  [0015](0015-configuration.md)).

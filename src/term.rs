@@ -31,6 +31,8 @@ pub enum PaneEvent {
     /// The program set the title, or reset it with `None`.
     Title(Option<String>),
     Bell,
+    /// Text to put on the clipboard.
+    Copy(String),
     /// The pane is gone. The status is `None` if the child's is unknown.
     Exited(Option<ExitStatus>),
 }
@@ -61,19 +63,35 @@ pub struct Snapshot {
     pub scroll: Option<ScrollPosition>,
 }
 
-/// A step through a pane's history.
+/// A step through a pane's history. While scrolling there is a cursor, and the
+/// view follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scroll {
     /// Starts scrolling without moving.
     Start,
     LineUp,
     LineDown,
+    Left,
+    Right,
+    NextWord,
+    PrevWord,
+    WordEnd,
+    LineStart,
+    /// The first character of the line that is not a blank.
+    FirstChar,
+    LineEnd,
     HalfUp,
     HalfDown,
     PageUp,
     PageDown,
     Top,
     Bottom,
+    /// Starts selecting characters at the cursor, or stops if already doing so.
+    Select,
+    /// The same for whole lines.
+    SelectLines,
+    /// Copies the selection, if there is one, and returns to live output.
+    Copy,
     /// Returns to live output.
     Stop,
 }

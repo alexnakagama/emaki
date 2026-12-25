@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Select and copy
 **Goal:** Select text in scroll mode with a keyboard cursor and copy it to the host clipboard; forward copies made by programs in panes.
 **ADR:** builds on [0014](../../decisions/0014-scrollback.md) (scroll mode) and [0005](../../decisions/0005-runtime-architecture.md) (render thread owns terminals); new 0017 in the last task.

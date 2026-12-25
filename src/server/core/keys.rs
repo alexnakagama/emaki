@@ -113,7 +113,7 @@ impl Keys {
 
     fn run(&mut self, actions: &mut Vec<Action>, command: Command) {
         self.mode = match command {
-            Command::Scroll(Scroll::Stop) => Mode::Normal,
+            Command::Scroll(Scroll::Stop | Scroll::Copy) => Mode::Normal,
             Command::Scroll(_) => Mode::Scroll,
             _ if command.repeats() => Mode::Repeat,
             _ => Mode::Normal,
@@ -134,6 +134,8 @@ fn scroll_binding(input: &[u8]) -> Option<(Scroll, usize)> {
     let scroll = match input {
         [ESC, b'[' | b'O', b'A', ..] => return Some((Scroll::LineUp, 3)),
         [ESC, b'[' | b'O', b'B', ..] => return Some((Scroll::LineDown, 3)),
+        [ESC, b'[' | b'O', b'D', ..] => return Some((Scroll::Left, 3)),
+        [ESC, b'[' | b'O', b'C', ..] => return Some((Scroll::Right, 3)),
         [ESC, b'[', b'5', b'~', ..] => return Some((Scroll::PageUp, 4)),
         [ESC, b'[', b'6', b'~', ..] => return Some((Scroll::PageDown, 4)),
         // With more after it, `Esc` starts another key.
@@ -141,6 +143,17 @@ fn scroll_binding(input: &[u8]) -> Option<(Scroll, usize)> {
         [b'q', ..] => Scroll::Stop,
         [b'k', ..] => Scroll::LineUp,
         [b'j', ..] => Scroll::LineDown,
+        [b'h', ..] => Scroll::Left,
+        [b'l', ..] => Scroll::Right,
+        [b'w', ..] => Scroll::NextWord,
+        [b'b', ..] => Scroll::PrevWord,
+        [b'e', ..] => Scroll::WordEnd,
+        [b'0', ..] => Scroll::LineStart,
+        [b'^', ..] => Scroll::FirstChar,
+        [b'$', ..] => Scroll::LineEnd,
+        [b'v', ..] => Scroll::Select,
+        [b'V', ..] => Scroll::SelectLines,
+        [b'y', ..] => Scroll::Copy,
         // `Ctrl-u` and `Ctrl-d`.
         [0x15, ..] => Scroll::HalfUp,
         [0x04, ..] => Scroll::HalfDown,
@@ -366,13 +379,27 @@ mod tests {
 
     #[test]
     fn every_scroll_mode_key_takes_its_step_and_stays() {
-        let bindings: [(&[u8], Scroll); 14] = [
+        let bindings: [(&[u8], Scroll); 28] = [
             (b"k", Scroll::LineUp),
             (b"j", Scroll::LineDown),
             (b"\x1b[A", Scroll::LineUp),
             (b"\x1b[B", Scroll::LineDown),
             (b"\x1bOA", Scroll::LineUp),
             (b"\x1bOB", Scroll::LineDown),
+            (b"h", Scroll::Left),
+            (b"l", Scroll::Right),
+            (b"\x1b[D", Scroll::Left),
+            (b"\x1b[C", Scroll::Right),
+            (b"\x1bOD", Scroll::Left),
+            (b"\x1bOC", Scroll::Right),
+            (b"w", Scroll::NextWord),
+            (b"b", Scroll::PrevWord),
+            (b"e", Scroll::WordEnd),
+            (b"0", Scroll::LineStart),
+            (b"^", Scroll::FirstChar),
+            (b"$", Scroll::LineEnd),
+            (b"v", Scroll::Select),
+            (b"V", Scroll::SelectLines),
             (b"\x15", Scroll::HalfUp),
             (b"\x04", Scroll::HalfDown),
             (b"\x1b[5~", Scroll::PageUp),
@@ -402,6 +429,19 @@ mod tests {
         assert_eq!(
             parse(&[b"\x02[qls"]),
             [scrolled(Scroll::Start), scrolled(Scroll::Stop), sent(b"ls")]
+        );
+    }
+
+    #[test]
+    fn y_copies_and_leaves_scroll_mode() {
+        assert_eq!(
+            parse(&[b"\x02[yls", b"k"]),
+            [
+                scrolled(Scroll::Start),
+                scrolled(Scroll::Copy),
+                sent(b"ls"),
+                sent(b"k")
+            ]
         );
     }
 

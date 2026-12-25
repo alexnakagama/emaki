@@ -4,11 +4,18 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use super::Scene;
 use super::pacer::Pacer;
 use super::painter::Painter;
 use crate::layout::PaneId;
 use crate::term::{Screen, Scroll, Size};
+
+/// The longest text forwarded to a clipboard. One much longer would not fit in
+/// a frame the client accepts.
+const MAX_COPY: usize = 4 << 20;
 
 /// Tells one client from the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +38,8 @@ pub(in crate::server) enum RenderMsg {
     Resize(PaneId, Size),
     Scroll(PaneId, Scroll),
     Dirty(PaneId),
+    /// Text for the client's clipboard.
+    Copy(String),
     Scene(Scene),
     Attach(ClientId, Sender<ToClient>),
     Detach(ClientId),
@@ -43,6 +52,8 @@ struct Worker {
     painter: Painter,
     pacer: Pacer,
     client: Option<(ClientId, Sender<ToClient>)>,
+    /// Goes out with the next frame.
+    copied: Option<String>,
 }
 
 impl Worker {
@@ -70,6 +81,12 @@ impl Worker {
                     self.pacer.request();
                 }
             }
+            RenderMsg::Copy(text) => {
+                if self.client.is_some() && text.len() <= MAX_COPY {
+                    self.copied = Some(text);
+                    self.pacer.request();
+                }
+            }
             RenderMsg::Scene(scene) => {
                 self.painter.set_scene(scene, Instant::now());
                 self.pacer.request();
@@ -77,6 +94,7 @@ impl Worker {
             RenderMsg::Attach(id, sender) => {
                 self.let_go(ToClient::Detached);
                 self.client = Some((id, sender));
+                self.copied = None;
                 self.painter.forget_frame();
                 self.pacer.reset();
                 self.pacer.request();
@@ -119,6 +137,12 @@ impl Worker {
         };
         let mut bytes = Vec::new();
         self.painter.paint(now, &mut bytes);
+        if let Some(text) = self.copied.take() {
+            // OSC 52: set the clipboard of the client's terminal.
+            bytes.extend_from_slice(b"\x1b]52;c;");
+            bytes.extend_from_slice(STANDARD.encode(text).as_bytes());
+            bytes.push(b'\x07');
+        }
         let sent = !bytes.is_empty();
         if sent && sender.send(ToClient::Frame(bytes)).is_err() {
             self.client = None;
@@ -309,6 +333,59 @@ mod tests {
         rig.send(RenderMsg::Ack(ClientId(1)));
         rig.send(RenderMsg::Scroll(PANE, Scroll::LineUp));
         assert!(frame(&client).contains("sssssssss"));
+    }
+
+    #[test]
+    fn a_copy_is_sent_once() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        // Nothing on screen changed, so the frame holds only the copy.
+        rig.send(RenderMsg::Copy("hi".to_string()));
+        assert_eq!(frame(&client), "\x1b]52;c;aGk=\x07");
+
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.show('b');
+        assert!(!frame(&client).contains("]52;"));
+    }
+
+    #[test]
+    fn a_copy_waits_for_the_ack() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Copy("first".to_string()));
+        rig.send(RenderMsg::Copy("hi".to_string()));
+        assert_eq!(client.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+
+        rig.show('b');
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        let next = frame(&client);
+        assert!(next.contains("bbbbbbbbb"));
+        // After what was painted, and only the last one.
+        assert!(next.ends_with("\x1b]52;c;aGk=\x07"));
+        assert_eq!(next.matches("]52;").count(), 1);
+    }
+
+    #[test]
+    fn a_copy_without_a_client_is_dropped() {
+        let rig = Rig::new();
+        rig.send(RenderMsg::Copy("hi".to_string()));
+        let client = rig.attach(1);
+        assert!(!frame(&client).contains("]52;"));
+    }
+
+    #[test]
+    fn a_copy_too_long_is_dropped() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.send(RenderMsg::Copy("a".repeat(MAX_COPY + 1)));
+        assert_eq!(client.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+        rig.send(RenderMsg::Copy("a".repeat(MAX_COPY)));
+        assert!(frame(&client).starts_with("\x1b]52;c;"));
     }
 
     #[test]
