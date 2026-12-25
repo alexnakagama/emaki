@@ -3,15 +3,18 @@
 
 mod bindings;
 mod keys;
+mod mouse;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub use bindings::{Bindings, Command, Key};
 use keys::{Action, Keys};
+use mouse::{Kind, Mouse};
 
-use crate::layout::{PaneId, Width, Workspace, Workspaces};
+use crate::layout::{PaneId, Placement, Width, Workspace, Workspaces};
 use crate::server::render::Scene;
-use crate::term::{Paste, Scroll, Size};
+use crate::term::{MouseModes, Paste, Reports, Scroll, Size};
 
 /// What the user can choose about a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +26,8 @@ pub struct Settings {
     pub resize_step: u8,
     /// How long the strip takes to slide; zero means it jumps.
     pub animation: Duration,
+    /// Whether the client's terminal reports the mouse to us.
+    pub mouse: bool,
 }
 
 impl Default for Settings {
@@ -32,6 +37,7 @@ impl Default for Settings {
             column_width: Width::Half,
             resize_step: 5,
             animation: Duration::from_millis(150),
+            mouse: true,
         }
     }
 }
@@ -47,6 +53,8 @@ pub enum Event {
     Resize(Size),
     /// The pane's program ended, or could not be started.
     PaneExited(PaneId),
+    /// What the pane's program wants of the mouse changed.
+    PaneMouse(PaneId, MouseModes),
 }
 
 /// Something to be done, in the order returned.
@@ -91,6 +99,37 @@ pub struct State {
     next: u64,
     /// The scene last sent to be drawn.
     scene: Scene,
+    /// The panes whose programs have said something about the mouse.
+    mouse: HashMap<PaneId, MouseModes>,
+    /// What the button now held down is doing.
+    grab: Option<Grab>,
+}
+
+/// Lines of history, or arrow keys, that one step of the wheel moves.
+const WHEEL_LINES: u8 = 3;
+
+/// What a press started, which lasts until the release.
+#[derive(Debug, Clone, Copy)]
+enum Grab {
+    /// The pane's program is told of the drag and the release.
+    Report(PaneId),
+    /// Dragging selects text in the pane.
+    Select {
+        pane: PaneId,
+        /// The cell of the pane that was pressed.
+        from: (u16, u16),
+        /// `None` until the first drag, then whether the pane showed live
+        /// output before it.
+        live: Option<bool>,
+    },
+}
+
+impl Grab {
+    fn pane(self) -> PaneId {
+        match self {
+            Grab::Report(pane) | Grab::Select { pane, .. } => pane,
+        }
+    }
 }
 
 impl State {
@@ -103,6 +142,8 @@ impl State {
             resize_step: settings.resize_step,
             next: 0,
             scene: Scene::default(),
+            mouse: HashMap::new(),
+            grab: None,
         };
         let mut effects = Vec::new();
         state.open(&mut effects);
@@ -163,6 +204,12 @@ impl State {
             Command::Grow => self.adjust_width(effects, i16::from(self.resize_step)),
             Command::Detach => effects.push(Effect::Detach),
             Command::Scroll(scroll) => {
+                // The view a selection was being dragged over is gone.
+                if matches!(scroll, Scroll::Stop | Scroll::Copy)
+                    && matches!(self.grab, Some(Grab::Select { .. }))
+                {
+                    self.grab = None;
+                }
                 if let Some(pane) = self.workspaces.active().focused() {
                     effects.push(Effect::Scroll { pane, scroll });
                 }
@@ -180,6 +227,7 @@ impl State {
     /// Removes `pane`, resizing those left in its column and ending the session
     /// if it was the last.
     fn close(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
+        self.mouse.remove(&pane);
         let mut closed = false;
         self.resize(effects, |workspaces| closed = workspaces.close(pane));
         if closed && self.workspaces.is_empty() {
@@ -205,6 +253,200 @@ impl State {
         );
     }
 
+    /// Acts on a mouse event.
+    fn mouse(&mut self, effects: &mut Vec<Effect>, mouse: Mouse) {
+        match mouse.kind() {
+            Kind::Press(button) => self.press(effects, mouse, button),
+            Kind::Drag => self.follow(effects, mouse),
+            Kind::Release => self.release(effects, mouse),
+            Kind::WheelUp => self.wheel(effects, mouse, true),
+            Kind::WheelDown => self.wheel(effects, mouse, false),
+            Kind::Other => {
+                if let Some(at) = self.pane_under(mouse)
+                    && let Some(modes) = self.reports(at.pane)
+                {
+                    tell(effects, modes, at, mouse);
+                }
+            }
+        }
+    }
+
+    /// A button went down. The left one focuses the pane under it.
+    fn press(&mut self, effects: &mut Vec<Effect>, mouse: Mouse, button: u8) {
+        self.grab = None;
+        let Some(at) = self.pane_under(mouse) else {
+            return;
+        };
+        if button == 0 && self.workspaces.active().focused() != Some(at.pane) {
+            self.focus(effects, at.pane);
+            // The pane slid from under the pointer: the click only focuses.
+            let moved = self
+                .placement(at.pane)
+                .is_none_or(|now| (now.x, now.y) != (at.x, at.y));
+            if moved {
+                return;
+            }
+        }
+        if let Some(modes) = self.reports(at.pane) {
+            tell(effects, modes, at, mouse);
+            self.grab = Some(Grab::Report(at.pane));
+        } else if button == 0 {
+            self.grab = Some(Grab::Select {
+                pane: at.pane,
+                from: local(at, mouse),
+                live: None,
+            });
+        }
+    }
+
+    /// Focuses `pane`, returning the one left to its live output.
+    fn focus(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
+        // A selection being dragged over the pane left behind ends with it: its
+        // release must not act on the view of the new one.
+        if matches!(self.grab, Some(Grab::Select { .. })) {
+            self.grab = None;
+        }
+        if self.keys.scrolling()
+            && let Some(old) = self.workspaces.active().focused()
+        {
+            let scroll = Scroll::Stop;
+            effects.push(Effect::Scroll { pane: old, scroll });
+            self.keys.focus_lost();
+        }
+        self.workspaces.change(|workspace| workspace.focus(pane));
+    }
+
+    /// The wheel turned one step over a pane.
+    fn wheel(&mut self, effects: &mut Vec<Effect>, mouse: Mouse, up: bool) {
+        let Some(at) = self.pane_under(mouse) else {
+            return;
+        };
+        let pane = at.pane;
+        let focused = self.workspaces.active().focused() == Some(pane);
+        let lines = i32::from(WHEEL_LINES);
+        let scroll = Scroll::Lines(if up { lines } else { -lines });
+        if focused && self.keys.scrolling() {
+            effects.push(Effect::Scroll { pane, scroll });
+            return;
+        }
+        if let Some(modes) = self.reports(pane) {
+            tell(effects, modes, at, mouse);
+            return;
+        }
+        if let Some(modes) = self.mouse.get(&pane).filter(|modes| modes.wheel_keys) {
+            let arrow: &[u8] = match (modes.app_cursor, up) {
+                (false, true) => b"\x1b[A",
+                (false, false) => b"\x1b[B",
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1bOB",
+            };
+            let bytes = arrow.repeat(usize::from(WHEEL_LINES));
+            effects.push(Effect::Write { pane, bytes });
+            return;
+        }
+        // Below live output there is nothing to scroll to.
+        if !up {
+            return;
+        }
+        if !focused {
+            self.focus(effects, pane);
+        }
+        self.keys.browse();
+        effects.push(Effect::Scroll { pane, scroll });
+    }
+
+    /// The pointer moved with a button held, which belongs to the pane that was
+    /// pressed.
+    fn follow(&mut self, effects: &mut Vec<Effect>, mouse: Mouse) {
+        match self.grab {
+            Some(Grab::Report(pane)) => {
+                if let Some(at) = self.placement(pane)
+                    && let Some(modes) = self.reports(pane)
+                {
+                    tell(effects, modes, at, mouse);
+                }
+            }
+            Some(Grab::Select { pane, from, live }) => {
+                // A key may have moved the focus since the press.
+                let Some(at) = self.placement(pane).filter(|at| at.focused) else {
+                    self.grab = None;
+                    return;
+                };
+                let live = live.unwrap_or_else(|| {
+                    let (col, row) = from;
+                    let scroll = Scroll::SelectFrom { col, row };
+                    effects.push(Effect::Scroll { pane, scroll });
+                    self.keys.browse()
+                });
+                let scroll = Scroll::SelectTo {
+                    col: i32::from(mouse.col) - at.x,
+                    row: i32::from(mouse.row) - at.y,
+                };
+                effects.push(Effect::Scroll { pane, scroll });
+                self.grab = Some(Grab::Select {
+                    pane,
+                    from,
+                    live: Some(live),
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// The button went up.
+    fn release(&mut self, effects: &mut Vec<Effect>, mouse: Mouse) {
+        match self.grab {
+            Some(Grab::Report(_)) => self.follow(effects, mouse),
+            Some(Grab::Select {
+                pane,
+                live: Some(live),
+                ..
+            }) => {
+                // Back to live output only if the drag started there.
+                let scroll = if live {
+                    self.keys.stop_scrolling();
+                    Scroll::Copy
+                } else {
+                    Scroll::Yank
+                };
+                effects.push(Effect::Scroll { pane, scroll });
+            }
+            Some(Grab::Select { live: None, .. }) | None => {}
+        }
+        self.grab = None;
+    }
+
+    fn pane_under(&self, mouse: Mouse) -> Option<Placement> {
+        self.workspaces.active().pane_at(mouse.col, mouse.row)
+    }
+
+    /// Where `pane` is, if it is in the active workspace.
+    fn placement(&self, pane: PaneId) -> Option<Placement> {
+        self.workspaces
+            .active()
+            .panes()
+            .find(|placement| placement.pane == pane)
+    }
+
+    /// The modes of `pane`, if its program is to be told of the mouse: it asked,
+    /// and the user is not reading the pane's history.
+    fn reports(&self, pane: PaneId) -> Option<MouseModes> {
+        if self.keys.scrolling() && self.workspaces.active().focused() == Some(pane) {
+            return None;
+        }
+        let modes = self.mouse.get(&pane).copied()?;
+        (modes.reports != Reports::Off).then_some(modes)
+    }
+
+    /// Lets go of a pane that was closed or is in another workspace now.
+    fn drop_lost_grab(&mut self) {
+        if let Some(grab) = self.grab
+            && self.placement(grab.pane()).is_none()
+        {
+            self.grab = None;
+        }
+    }
+
     /// Ends `effects` with the new scene, if there is one to show.
     fn draw(&mut self, effects: &mut Vec<Effect>) {
         if self.workspaces.is_empty() {
@@ -215,6 +457,28 @@ impl State {
             self.scene = scene.clone();
             effects.push(Effect::Draw(scene));
         }
+    }
+}
+
+/// The cell of the pane at `at` nearest to where the event was.
+fn local(at: Placement, mouse: Mouse) -> (u16, u16) {
+    let within = |cell: u16, start: i32, len: u16| {
+        let last = i32::from(len.saturating_sub(1));
+        // Within `0..len`, so it fits in `u16`.
+        (i32::from(cell) - start).clamp(0, last) as u16
+    };
+    (
+        within(mouse.col, at.x, at.cols),
+        within(mouse.row, at.y, at.rows),
+    )
+}
+
+/// Writes the event to the program of the pane at `at`, in the form it asked for.
+fn tell(effects: &mut Vec<Effect>, modes: MouseModes, at: Placement, mouse: Mouse) {
+    let (col, row) = local(at, mouse);
+    if let Some(bytes) = mouse.report(modes, col, row) {
+        let pane = at.pane;
+        effects.push(Effect::Write { pane, bytes });
     }
 }
 
@@ -246,12 +510,14 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                         }
                     }
                     Action::Run(command) => state.run(&mut effects, command),
+                    Action::Mouse(mouse) => state.mouse(&mut effects, mouse),
                     Action::Paste(part) => {
                         if let Some(pane) = state.workspaces.active().focused() {
                             effects.push(Effect::Paste { pane, part });
                         }
                     }
                 }
+                state.drop_lost_grab();
                 // Nothing is left to act on after `Exit`.
                 if state.workspaces.is_empty() {
                     break;
@@ -259,6 +525,7 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::Attach(size) => {
+            state.grab = None;
             // The client before may have left in the middle of a paste.
             if state.keys.end_paste()
                 && let Some(pane) = state.workspaces.active().focused()
@@ -277,7 +544,14 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                 state.keys.focus_lost();
             }
         }
+        Event::PaneMouse(pane, modes) => {
+            // The pane may have been closed while this was on its way.
+            if state.workspaces.panes().any(|at| at.pane == pane) {
+                state.mouse.insert(pane, modes);
+            }
+        }
     }
+    state.drop_lost_grab();
     state.draw(&mut effects);
     effects
 }
@@ -427,6 +701,23 @@ mod tests {
         fn an_unknown_pane_is_ignored() {
             let (mut state, _) = State::new(VIEW, Settings::default());
             assert_eq!(update(&mut state, Event::PaneExited(PaneId(9))), []);
+        }
+
+        #[test]
+        fn mouse_modes_are_kept_while_the_pane_is_open() {
+            let (mut state, _) = State::new(VIEW, Settings::default());
+            state.open(&mut Vec::new());
+            state.draw(&mut Vec::new());
+            let modes = MouseModes {
+                sgr: true,
+                ..MouseModes::default()
+            };
+            assert_eq!(update(&mut state, Event::PaneMouse(PaneId(0), modes)), []);
+            assert_eq!(state.mouse.get(&PaneId(0)), Some(&modes));
+
+            update(&mut state, Event::PaneExited(PaneId(0)));
+            update(&mut state, Event::PaneMouse(PaneId(0), modes));
+            assert!(state.mouse.is_empty());
         }
     }
 
@@ -597,6 +888,7 @@ mod tests {
                 column_width: Width::Full,
                 resize_step: 10,
                 animation: Duration::ZERO,
+                mouse: true,
             };
             let (mut state, effects) = State::new(VIEW, settings);
             let spawn = Effect::Spawn {
@@ -620,6 +912,330 @@ mod tests {
             let (state, effects) = after(b"\x02d");
             assert_eq!(effects, [Effect::Detach]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(0)));
+        }
+    }
+
+    mod pointer {
+        use super::*;
+
+        /// A session with `panes` columns, the last one focused.
+        fn columns(panes: usize) -> State {
+            let (mut state, _) = State::new(VIEW, Settings::default());
+            for _ in 1..panes {
+                read(&mut state, b"\x02c");
+            }
+            state
+        }
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        /// The host's report of an event at a cell of the view, counted from 0.
+        fn at(code: u16, col: u16, row: u16) -> Vec<u8> {
+            format!("\x1b[<{code};{};{}M", col + 1, row + 1).into_bytes()
+        }
+
+        fn release(col: u16, row: u16) -> Vec<u8> {
+            format!("\x1b[<0;{};{}m", col + 1, row + 1).into_bytes()
+        }
+
+        fn ask(state: &mut State, pane: u64, reports: Reports) {
+            let modes = MouseModes {
+                reports,
+                sgr: true,
+                ..MouseModes::default()
+            };
+            update(state, Event::PaneMouse(PaneId(pane), modes));
+        }
+
+        fn write(pane: u64, bytes: &[u8]) -> Effect {
+            Effect::Write {
+                pane: PaneId(pane),
+                bytes: bytes.to_vec(),
+            }
+        }
+
+        fn drawn(state: &State) -> Effect {
+            Effect::Draw(Scene::from(state.workspaces.active()))
+        }
+
+        fn focused(state: &State) -> Option<PaneId> {
+            state.workspaces.active().focused()
+        }
+
+        #[test]
+        fn a_left_click_focuses_the_pane_under_it() {
+            let mut state = columns(2);
+            let effects = read(&mut state, &at(0, 5, 0));
+            assert_eq!(effects, [drawn(&state)]);
+            assert_eq!(focused(&state), Some(PaneId(0)));
+        }
+
+        #[test]
+        fn a_separator_or_another_button_focuses_nothing() {
+            let mut state = columns(2);
+            for input in [at(0, 39, 0), at(1, 5, 0), at(2, 5, 0)] {
+                assert_eq!(read(&mut state, &input), [], "{input:?}");
+            }
+            assert_eq!(focused(&state), Some(PaneId(1)));
+        }
+
+        #[test]
+        fn a_click_is_told_to_a_program_that_asks() {
+            let mut state = columns(2);
+            ask(&mut state, 0, Reports::Clicks);
+            let effects = read(&mut state, &at(0, 5, 2));
+            assert_eq!(effects, [write(0, b"\x1b[<0;6;3M"), drawn(&state)]);
+            let effects = read(&mut state, &release(5, 2));
+            assert_eq!(effects, [write(0, b"\x1b[<0;6;3m")]);
+            // Nothing is held any more.
+            assert_eq!(read(&mut state, &release(5, 2)), []);
+        }
+
+        #[test]
+        fn the_drag_and_release_stay_with_the_pressed_pane() {
+            let mut state = columns(2);
+            ask(&mut state, 1, Reports::Drags);
+            let effects = read(&mut state, &at(0, 45, 1));
+            assert_eq!(effects, [write(1, b"\x1b[<0;6;2M")]);
+            let effects = read(&mut state, &at(32, 0, 30));
+            assert_eq!(effects, [write(1, b"\x1b[<32;1;24M")]);
+            let effects = read(&mut state, &release(79, 0));
+            assert_eq!(effects, [write(1, b"\x1b[<0;39;1m")]);
+        }
+
+        #[test]
+        fn another_button_is_told_without_focusing() {
+            let mut state = columns(2);
+            ask(&mut state, 0, Reports::Clicks);
+            let effects = read(&mut state, &at(2, 0, 0));
+            assert_eq!(effects, [write(0, b"\x1b[<2;1;1M")]);
+        }
+
+        #[test]
+        fn a_click_that_moves_the_view_only_focuses() {
+            let mut state = columns(3);
+            ask(&mut state, 0, Reports::Drags);
+            // Narrower, so that the first column is partly in view.
+            read(&mut state, b"\x02-");
+            let first = state.placement(PaneId(0)).unwrap();
+            assert!(first.x < 0, "{first:?}");
+            let effects = read(&mut state, &at(0, 0, 0));
+            assert_eq!(effects, [drawn(&state)]);
+            assert_eq!(focused(&state), Some(PaneId(0)));
+            assert!(state.grab.is_none());
+        }
+
+        #[test]
+        fn a_click_elsewhere_leaves_scroll_mode_first() {
+            let mut state = columns(2);
+            read(&mut state, b"\x02[");
+            let effects = read(&mut state, &at(0, 0, 0));
+            let stop = Effect::Scroll {
+                pane: PaneId(1),
+                scroll: Scroll::Stop,
+            };
+            assert_eq!(effects, [stop, drawn(&state)]);
+            assert_eq!(read(&mut state, b"k"), [write(0, b"k")]);
+        }
+
+        #[test]
+        fn a_scrolled_pane_is_not_told() {
+            let mut state = columns(1);
+            ask(&mut state, 0, Reports::Clicks);
+            read(&mut state, b"\x02[");
+            assert_eq!(read(&mut state, &at(0, 0, 0)), []);
+        }
+
+        #[test]
+        fn a_grab_ends_with_its_pane_its_workspace_or_its_client() {
+            for event in [
+                Event::PaneExited(PaneId(1)),
+                Event::Input(b"\x02J".to_vec()),
+                Event::Attach(VIEW),
+            ] {
+                let mut state = columns(2);
+                ask(&mut state, 1, Reports::Drags);
+                read(&mut state, &at(0, 45, 0));
+                assert!(state.grab.is_some());
+                update(&mut state, event.clone());
+                assert!(state.grab.is_none(), "{event:?}");
+            }
+        }
+    }
+
+    mod wheel_and_drag {
+        use super::*;
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        /// The host's report of an event at a cell of the view, counted from 1.
+        fn at(code: u16, col: u16, row: u16) -> Vec<u8> {
+            format!("\x1b[<{code};{col};{row}M").into_bytes()
+        }
+
+        fn release(col: u16, row: u16) -> Vec<u8> {
+            format!("\x1b[<0;{col};{row}m").into_bytes()
+        }
+
+        const UP: u16 = 64;
+        const DOWN: u16 = 65;
+
+        fn scrolled(pane: u64, scroll: Scroll) -> Effect {
+            Effect::Scroll {
+                pane: PaneId(pane),
+                scroll,
+            }
+        }
+
+        fn write(pane: u64, bytes: &[u8]) -> Effect {
+            Effect::Write {
+                pane: PaneId(pane),
+                bytes: bytes.to_vec(),
+            }
+        }
+
+        fn one() -> State {
+            State::new(VIEW, Settings::default()).0
+        }
+
+        /// Panes 0 and 1 side by side, the latter focused.
+        fn two() -> State {
+            let mut state = one();
+            read(&mut state, b"\x02c");
+            state
+        }
+
+        fn modes(state: &mut State, pane: u64, modes: MouseModes) {
+            update(state, Event::PaneMouse(PaneId(pane), modes));
+        }
+
+        #[test]
+        fn the_wheel_scrolls_history_until_the_next_key() {
+            let mut state = one();
+            assert_eq!(read(&mut state, &at(DOWN, 1, 1)), []);
+            let up = scrolled(0, Scroll::Lines(3));
+            assert_eq!(read(&mut state, &at(UP, 1, 1)), [up]);
+            let down = scrolled(0, Scroll::Lines(-3));
+            assert_eq!(read(&mut state, &at(DOWN, 1, 1)), [down]);
+            let effects = read(&mut state, b"k");
+            assert_eq!(effects, [scrolled(0, Scroll::Stop), write(0, b"k")]);
+        }
+
+        #[test]
+        fn the_wheel_focuses_the_pane_whose_history_it_scrolls() {
+            let mut state = two();
+            read(&mut state, b"\x02[");
+            let effects = read(&mut state, &at(UP, 1, 1));
+            assert_eq!(effects[0], scrolled(1, Scroll::Stop));
+            assert_eq!(effects[1], scrolled(0, Scroll::Lines(3)));
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(0)));
+        }
+
+        #[test]
+        fn the_wheel_goes_to_a_program_that_asks_without_focusing() {
+            let mut state = two();
+            let asks = MouseModes {
+                reports: Reports::Clicks,
+                sgr: true,
+                wheel_keys: true,
+                ..MouseModes::default()
+            };
+            modes(&mut state, 0, asks);
+            let effects = read(&mut state, &at(UP, 2, 3));
+            assert_eq!(effects, [write(0, b"\x1b[<64;2;3M")]);
+        }
+
+        #[test]
+        fn the_wheel_is_arrows_on_the_alternate_screen() {
+            for (app_cursor, code, bytes) in [
+                (false, UP, b"\x1b[A\x1b[A\x1b[A"),
+                (false, DOWN, b"\x1b[B\x1b[B\x1b[B"),
+                (true, UP, b"\x1bOA\x1bOA\x1bOA"),
+                (true, DOWN, b"\x1bOB\x1bOB\x1bOB"),
+            ] {
+                let mut state = two();
+                let keys = MouseModes {
+                    wheel_keys: true,
+                    app_cursor,
+                    ..MouseModes::default()
+                };
+                modes(&mut state, 0, keys);
+                let effects = read(&mut state, &at(code, 1, 1));
+                assert_eq!(effects, [write(0, bytes)]);
+            }
+        }
+
+        #[test]
+        fn dragging_selects_and_releasing_copies_and_goes_live() {
+            let mut state = one();
+            assert_eq!(read(&mut state, &at(0, 3, 2)), []);
+            let from = Scroll::SelectFrom { col: 2, row: 1 };
+            let to = Scroll::SelectTo { col: 4, row: 1 };
+            let effects = read(&mut state, &at(32, 5, 2));
+            assert_eq!(effects, [scrolled(0, from), scrolled(0, to)]);
+            // Past the pane, not clamped.
+            let to = Scroll::SelectTo { col: 59, row: 39 };
+            assert_eq!(read(&mut state, &at(32, 60, 40)), [scrolled(0, to)]);
+            let effects = read(&mut state, &release(60, 40));
+            assert_eq!(effects, [scrolled(0, Scroll::Copy)]);
+            assert_eq!(read(&mut state, b"k"), [write(0, b"k")]);
+        }
+
+        #[test]
+        fn selecting_in_a_scrolled_pane_keeps_the_view() {
+            for enter in [b"\x02[".to_vec(), at(UP, 1, 1)] {
+                let mut state = one();
+                read(&mut state, &enter);
+                read(&mut state, &at(0, 1, 1));
+                read(&mut state, &at(32, 5, 1));
+                let effects = read(&mut state, &release(5, 1));
+                assert_eq!(effects, [scrolled(0, Scroll::Yank)], "{enter:?}");
+                assert!(state.keys.scrolling(), "{enter:?}");
+            }
+        }
+
+        #[test]
+        fn a_click_without_a_drag_copies_nothing() {
+            let mut state = one();
+            read(&mut state, &at(0, 1, 1));
+            assert_eq!(read(&mut state, &release(1, 1)), []);
+        }
+
+        #[test]
+        fn a_key_drops_the_selection_being_dragged() {
+            let mut state = one();
+            read(&mut state, &at(0, 1, 1));
+            read(&mut state, &at(32, 5, 1));
+            let effects = read(&mut state, b"k");
+            assert_eq!(effects, [scrolled(0, Scroll::Stop), write(0, b"k")]);
+            assert_eq!(read(&mut state, &at(32, 6, 1)), []);
+            assert_eq!(read(&mut state, &release(6, 1)), []);
+        }
+
+        #[test]
+        fn the_wheel_over_another_pane_drops_the_selection_being_dragged() {
+            let mut state = two();
+            read(&mut state, &at(0, 45, 1));
+            read(&mut state, &at(32, 50, 1));
+            let effects = read(&mut state, &at(UP, 1, 1));
+            assert_eq!(effects[0], scrolled(1, Scroll::Stop));
+            assert_eq!(effects[1], scrolled(0, Scroll::Lines(3)));
+            assert_eq!(read(&mut state, &release(50, 1)), []);
+            // Still browsing, so the next key returns the new pane to live output.
+            let effects = read(&mut state, b"k");
+            assert_eq!(effects, [scrolled(0, Scroll::Stop), write(0, b"k")]);
+        }
+
+        #[test]
+        fn a_focus_change_before_the_drag_selects_nothing() {
+            let mut state = two();
+            read(&mut state, &at(0, 45, 1));
+            read(&mut state, b"\x02h");
+            assert_eq!(read(&mut state, &at(32, 50, 1)), []);
         }
     }
 

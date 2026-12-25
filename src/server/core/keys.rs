@@ -1,23 +1,27 @@
-//! Splits client input into bytes for the pane, commands after the prefix, and
-//! pasted text, in which there are no keys.
+//! Splits client input into bytes for the pane, commands after the prefix,
+//! mouse reports, and pasted text, in which there are no keys.
 //!
 //! A key split across reads is not reassembled, so that `Esc` needs no timer.
 //! The same goes for the marker that starts a paste. The one that ends it is
-//! reassembled, as it always follows.
+//! reassembled, as it always follows, and so is a mouse report past `ESC[<`.
 
 use super::bindings::{Bindings, Command, Key};
+use super::mouse::{self, Mouse, Read};
 use crate::term::{Paste, Scroll};
 
 const ESC: u8 = 0x1b;
 /// What the host terminal puts around pasted text.
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+/// What a mouse report starts with.
+const MOUSE_START: &[u8] = b"\x1b[<";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
     Send(Vec<u8>),
     Run(Command),
     Paste(Paste),
+    Mouse(Mouse),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -28,6 +32,9 @@ enum Mode {
     Repeat,
     /// Keys move through the history; none reaches the pane.
     Scroll,
+    /// The mouse moved through the history; the next key returns to live
+    /// output and is then read as usual.
+    Browse,
 }
 
 /// Where the text of the current paste goes.
@@ -44,7 +51,8 @@ pub(super) struct Keys {
     mode: Mode,
     /// `Some` from the start of a paste to its end.
     pasting: Option<Pasting>,
-    /// What may be the start of the marker that ends the paste.
+    /// What may be the start of the marker that ends the paste, or a mouse
+    /// report that is not all here.
     held: Vec<u8>,
 }
 
@@ -65,19 +73,50 @@ impl Keys {
         while !input.is_empty() {
             if let Some(pasting) = self.pasting {
                 input = self.paste(&mut actions, pasting, input);
-            } else if let Some(at) = find(input, PASTE_START) {
-                self.keys(&mut actions, &input[..at]);
-                self.start_paste(&mut actions);
-                input = &input[at + PASTE_START.len()..];
-            } else {
-                self.keys(&mut actions, input);
-                break;
+                continue;
+            }
+            let paste = find(input, PASTE_START);
+            match find(input, MOUSE_START) {
+                Some(at) if paste.is_none_or(|paste| at < paste) => {
+                    self.keys(&mut actions, &input[..at]);
+                    input = self.mouse(&mut actions, &input[at..]);
+                }
+                _ => {
+                    let Some(at) = paste else {
+                        self.keys(&mut actions, input);
+                        break;
+                    };
+                    self.keys(&mut actions, &input[..at]);
+                    self.start_paste(&mut actions);
+                    input = &input[at + PASTE_START.len()..];
+                }
             }
         }
         actions
     }
 
+    /// Takes the mouse report at the start of `input` and returns what follows.
+    fn mouse<'a>(&mut self, actions: &mut Vec<Action>, input: &'a [u8]) -> &'a [u8] {
+        // Like a paste, the mouse is not the key a prefix or a repeat waits for.
+        if matches!(self.mode, Mode::Prefix | Mode::Repeat) {
+            self.mode = Mode::Normal;
+        }
+        let used = match mouse::read(input) {
+            Read::Report(mouse, used) => {
+                actions.push(Action::Mouse(mouse));
+                used
+            }
+            Read::Partial => {
+                self.held = input.to_vec();
+                input.len()
+            }
+            Read::Invalid(used) => used,
+        };
+        &input[used..]
+    }
+
     fn start_paste(&mut self, actions: &mut Vec<Action>) {
+        self.stop_browsing(actions);
         // In scroll mode, as for unbound keys, nothing reaches the pane.
         self.pasting = Some(if matches!(self.mode, Mode::Scroll) {
             Pasting::Nowhere
@@ -125,6 +164,7 @@ impl Keys {
     fn keys(&mut self, actions: &mut Vec<Action>, mut input: &[u8]) {
         let prefix = self.bindings.prefix();
         while let Some(&first) = input.first() {
+            self.stop_browsing(actions);
             let used = match self.mode {
                 Mode::Normal if first == prefix => {
                     self.mode = Mode::Prefix;
@@ -174,8 +214,40 @@ impl Keys {
                     }
                     None => key_len(input),
                 },
+                Mode::Browse => unreachable!("left before the key is read"),
             };
             input = &input[used..];
+        }
+    }
+
+    /// Returns to live output if the mouse had moved away from it, before a key
+    /// or a paste is read.
+    fn stop_browsing(&mut self, actions: &mut Vec<Action>) {
+        if matches!(self.mode, Mode::Browse) {
+            self.run(actions, Command::Scroll(Scroll::Stop));
+        }
+    }
+
+    /// Enters browse mode, unless the history is already being read. True if it
+    /// did.
+    pub(super) fn browse(&mut self) -> bool {
+        let entered = !self.scrolling();
+        if entered {
+            self.mode = Mode::Browse;
+        }
+        entered
+    }
+
+    /// Whether the history is being read, by keys or by the mouse.
+    pub(super) fn scrolling(&self) -> bool {
+        matches!(self.mode, Mode::Scroll | Mode::Browse)
+    }
+
+    /// Forgets that the history is being read, for when the pane was returned to
+    /// live output by other means.
+    pub(super) fn stop_scrolling(&mut self) {
+        if self.scrolling() {
+            self.mode = Mode::Normal;
         }
     }
 
@@ -186,12 +258,10 @@ impl Keys {
         self.pasting.take() == Some(Pasting::Pane)
     }
 
-    /// Leaves scroll mode and drops the rest of a paste, for when the pane they
-    /// were for is no longer focused.
+    /// Stops reading the history and drops the rest of a paste, for when the
+    /// pane they were for is no longer focused.
     pub(super) fn focus_lost(&mut self) {
-        if matches!(self.mode, Mode::Scroll) {
-            self.mode = Mode::Normal;
-        }
+        self.stop_scrolling();
         if self.pasting.is_some() {
             self.pasting = Some(Pasting::Nowhere);
         }
@@ -747,5 +817,122 @@ mod tests {
         keys.feed(b"\x1b[200~a");
         keys.focus_lost();
         assert_eq!(keys.feed(b"\x02c\x1b[201~k"), [sent(b"k")]);
+    }
+
+    fn moused(report: &[u8]) -> Action {
+        match mouse::read(report) {
+            Read::Report(mouse, _) => Action::Mouse(mouse),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const CLICK: &[u8] = b"\x1b[<0;3;4M";
+
+    #[test]
+    fn a_mouse_report_is_neither_sent_nor_a_key() {
+        let input = [b"a".as_slice(), CLICK, b"b"].concat();
+        assert_eq!(parse(&[&input]), [sent(b"a"), moused(CLICK), sent(b"b")]);
+    }
+
+    #[test]
+    fn a_split_mouse_report_is_reassembled() {
+        for at in MOUSE_START.len()..CLICK.len() {
+            assert_eq!(
+                parse(&[&CLICK[..at], &CLICK[at..]]),
+                [moused(CLICK)],
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_mouse_report_is_dropped() {
+        assert_eq!(parse(&[b"\x1b[<0;1Mls"]), [sent(b"ls")]);
+    }
+
+    #[test]
+    fn a_mouse_report_ends_the_prefix_and_a_repeat() {
+        for keys in [b"\x02".as_slice(), b"\x02l"] {
+            let actions = parse(&[keys, CLICK, b"l"]);
+            let rest = &actions[actions.len() - 2..];
+            assert_eq!(rest, [moused(CLICK), sent(b"l")], "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_mouse_report_in_a_paste_is_text() {
+        let input = [PASTE_START, CLICK, PASTE_END, CLICK].concat();
+        assert_eq!(
+            parse(&[&input]),
+            [
+                pasted(Paste::Start),
+                text(CLICK),
+                pasted(Paste::End),
+                moused(CLICK),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mouse_report_keeps_scroll_mode() {
+        assert_eq!(
+            parse(&[b"\x02[", CLICK, b"k"]),
+            [
+                scrolled(Scroll::Start),
+                moused(CLICK),
+                scrolled(Scroll::LineUp)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_leaves_browse_mode_and_is_then_read() {
+        for (key, then) in [(b"q".as_slice(), sent(b"q")), (b"\x02c", Action::Run(Open))] {
+            let mut keys = Keys::default();
+            assert!(keys.browse());
+            assert_eq!(keys.feed(key), [scrolled(Scroll::Stop), then], "{key:?}");
+            assert!(!keys.scrolling());
+        }
+    }
+
+    #[test]
+    fn a_paste_leaves_browse_mode_and_reaches_the_pane() {
+        let mut keys = Keys::default();
+        keys.browse();
+        assert_eq!(
+            keys.feed(b"\x1b[200~x\x1b[201~"),
+            [
+                scrolled(Scroll::Stop),
+                pasted(Paste::Start),
+                text(b"x"),
+                pasted(Paste::End),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mouse_report_keeps_browse_mode() {
+        let mut keys = Keys::default();
+        keys.browse();
+        assert_eq!(keys.feed(CLICK), [moused(CLICK)]);
+        assert!(keys.scrolling());
+    }
+
+    #[test]
+    fn browsing_starts_only_when_the_history_is_not_being_read() {
+        let mut keys = Keys::default();
+        assert!(keys.browse());
+        assert!(!keys.browse());
+        keys.stop_scrolling();
+        assert_eq!(keys.feed(b"q"), [sent(b"q")]);
+
+        keys.feed(b"\x02[");
+        assert!(!keys.browse());
+        assert_eq!(keys.feed(b"k"), [scrolled(Scroll::LineUp)]);
+
+        keys.stop_scrolling();
+        keys.browse();
+        keys.focus_lost();
+        assert!(!keys.scrolling());
     }
 }

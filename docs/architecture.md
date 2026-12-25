@@ -42,6 +42,14 @@ after it can be [configured](#configuration); the keys of scroll mode cannot.
 The host terminal marks pasted text, in which nothing is a key. It goes to the focused pane,
 and in scroll mode it is dropped ([ADR 0018](decisions/0018-host-modes.md)).
 
+## Mouse
+
+A left click focuses a pane, dragging selects and copies, and the wheel reads history.
+Programs that ask for the mouse get it, and on the alternate screen the wheel otherwise sends
+arrow keys. After the wheel, the next key returns to live output and is handled as usual.
+While the mouse is on, the host terminal's own selection needs Shift
+([ADR 0019](decisions/0019-mouse.md)).
+
 ## Configuration
 
 A server reads `$XDG_CONFIG_HOME/emaki/config.toml`, else `~/.config/emaki/config.toml`,
@@ -55,6 +63,7 @@ shell = ["bash", "-l"]      # program and arguments; default is your shell
 column-width = "two-thirds" # one-third, half (default), two-thirds, full, or cells
 resize-step = 10            # cells, 1 to 255; default 5
 animation = 0               # slide time in ms, at most 1000; default 150, 0 is off
+mouse = false               # default true
 
 [keys]                      # merged over the default keys
 n = "open"
@@ -108,15 +117,17 @@ Rules:
 - `PaneScreen`, for render: copies the visible screen into a `Snapshot`, resizes it, scrolls
   it through the history and selects and copies text in it, through the `Screen` trait.
 
-Pane events (`Dirty`, `Title`, `Bell`, `Copy`, `Exited`) go to a callback that must not block.
-Not supported yet: mouse modes, reading the clipboard, hyperlinks, underline
+Pane events (`Dirty`, `Title`, `Bell`, `Copy`, `Mouse`, `Exited`) go to a callback that must
+not block. `Mouse` carries what the program wants of the mouse, when that changes.
+Not supported yet: reading the clipboard, hyperlinks, underline
 colour, palette changes and replies to colour or pixel-size queries.
 
 ## Core
 
 `server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
 
-- Events are client input, a client attaching, a new view size and a pane's exit.
+- Events are client input, a client attaching, a new view size, a pane's exit and a change
+  of its mouse modes. Mouse reports arrive in the input.
 - Effects spawn, write to, paste into, resize, scroll and close panes, draw a `Scene`, detach and exit.
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
@@ -138,7 +149,8 @@ Composing and diffing in `server::render` are pure
   scrolled pane.
 - `diff` turns the previous and next frame into the bytes for the host terminal. A frame
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
-  ([ADR 0018](decisions/0018-host-modes.md)).
+  ([ADR 0018](decisions/0018-host-modes.md)), and whether the host should report the mouse
+  ([ADR 0019](decisions/0019-mouse.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
 and sends the client its frames. Copied text goes out with the next one, as OSC 52

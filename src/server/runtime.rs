@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::layout::PaneId;
 use crate::server::core::{Effect, Event, Settings, State, update};
 use crate::server::render::{self, ClientId, RenderMsg, ToClient};
-use crate::term::{self, PaneEvent, PaneInput, PaneOptions, Size};
+use crate::term::{self, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
 
 /// What the core thread is told.
 enum CoreMsg {
@@ -22,6 +22,7 @@ enum CoreMsg {
     Resize(ClientId, Size),
     Detach(ClientId),
     PaneExited(PaneId),
+    PaneMouse(PaneId, MouseModes),
     Shutdown,
 }
 
@@ -141,10 +142,10 @@ impl Drop for ClientInput {
 pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result<Server> {
     let (core, messages) = channel();
     let (render, render_messages) = channel();
-    let animation = settings.animation;
+    let (animation, mouse) = (settings.animation, settings.mouse);
     let render_thread = thread::Builder::new()
         .name("render".into())
-        .spawn(move || render::run(render_messages, animation))?;
+        .spawn(move || render::run(render_messages, animation, mouse))?;
     let (state, effects) = State::new(size, settings);
     let session = Core {
         options,
@@ -210,6 +211,7 @@ impl Core {
                 // No `Close` effect follows a pane that ended by itself.
                 self.close(pane)
             }
+            CoreMsg::PaneMouse(pane, modes) => self.apply(Event::PaneMouse(pane, modes)),
             CoreMsg::Shutdown => Err(Stop),
         }
     }
@@ -254,6 +256,7 @@ impl Core {
             PaneEvent::Dirty => _ = render.send(RenderMsg::Dirty(pane)),
             PaneEvent::Exited(_) => _ = core.send(CoreMsg::PaneExited(pane)),
             PaneEvent::Copy(text) => _ = render.send(RenderMsg::Copy(text)),
+            PaneEvent::Mouse(modes) => _ = core.send(CoreMsg::PaneMouse(pane, modes)),
             PaneEvent::Title(_) | PaneEvent::Bell => {}
         };
         match term::spawn(self.options.clone(), size, on_event) {

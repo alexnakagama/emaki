@@ -25,6 +25,8 @@ pub struct Painter {
     view: Scene,
     /// How long a slide takes; zero means none.
     animation: Duration,
+    /// Whether frames ask the client's terminal to report the mouse.
+    mouse: bool,
     slide: Option<Slide>,
     /// Where the strip is now, relative to where `scene` puts it.
     offset: i32,
@@ -36,9 +38,10 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(animation: Duration) -> Self {
+    pub fn new(animation: Duration, mouse: bool) -> Self {
         Self {
             animation,
+            mouse,
             ..Self::default()
         }
     }
@@ -135,6 +138,7 @@ impl Painter {
             .unwrap_or_default();
         self.spare.app_cursor = modes.app_cursor;
         self.spare.app_keypad = modes.app_keypad;
+        self.spare.mouse = self.mouse;
         diff(self.shown.as_ref(), &self.spare, out);
         let previous = self.shown.replace(mem::take(&mut self.spare));
         self.spare = previous.unwrap_or_default();
@@ -323,6 +327,17 @@ mod tests {
         fresh.feed(&out);
         let modes = fresh.snapshot().modes;
         assert!(modes.app_cursor && modes.app_keypad && modes.bracketed_paste);
+    }
+
+    #[test]
+    fn frames_ask_for_the_mouse_only_if_set() {
+        for mouse in [false, true] {
+            let mut painter = Painter::new(Duration::ZERO, mouse);
+            let mut out = Vec::new();
+            painter.paint(Instant::now(), &mut out);
+            let on = out.windows(8).any(|bytes| bytes == b"\x1b[?1002h");
+            assert_eq!(on, mouse);
+        }
     }
 
     #[test]

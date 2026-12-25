@@ -121,6 +121,7 @@ fn parse(text: &str) -> Result<Config, String> {
             animation: file
                 .animation
                 .map_or(defaults.settings.animation, |time| time.0),
+            mouse: file.mouse.unwrap_or(defaults.settings.mouse),
         },
         scrollback: file.scrollback.map_or(defaults.scrollback, |lines| lines.0),
         shell: file.shell.map(|shell| (shell.0, shell.1)),
@@ -138,6 +139,7 @@ struct File {
     column_width: Option<ColumnWidth>,
     resize_step: Option<Step>,
     animation: Option<Animation>,
+    mouse: Option<bool>,
     #[serde(default)]
     keys: BTreeMap<KeyName, Binding>,
 }
@@ -280,6 +282,7 @@ mod tests {
             column-width = "two-thirds"
             resize-step = 8
             animation = 0
+            mouse = false
             [keys]
             n = "open"
             c = "none"
@@ -297,6 +300,7 @@ mod tests {
             column_width: Width::TwoThirds,
             resize_step: 8,
             animation: Duration::ZERO,
+            mouse: false,
         };
         assert_eq!(config.settings, expected);
         assert_eq!(config.scrollback, 500);

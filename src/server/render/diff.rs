@@ -12,10 +12,12 @@ const END: &[u8] = b"\x1b[?2026l";
 const RESET: &[u8] = b"\x1b[0m";
 const CLEAR: &[u8] = b"\x1b[0m\x1b[2J";
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
-// Input modes of the host: the focused pane's, and pastes always marked.
+// Input modes of the host: the focused pane's, pastes always marked, and
+// presses, drags and releases of the mouse in SGR form if asked for.
 const APP_CURSOR: [&[u8]; 2] = [b"\x1b[?1l", b"\x1b[?1h"];
 const APP_KEYPAD: [&[u8]; 2] = [b"\x1b>", b"\x1b="];
 const BRACKETED_PASTE: &[u8] = b"\x1b[?2004h";
+const MOUSE: [&[u8]; 2] = [b"\x1b[?1006l\x1b[?1002l", b"\x1b[?1002h\x1b[?1006h"];
 
 /// Appends what turns a terminal showing `prev` into one showing `next`.
 /// Without a `prev` of the same size the screen is cleared first and every
@@ -55,6 +57,9 @@ fn write_modes(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
     }
     if prev.map(|prev| prev.app_keypad) != Some(next.app_keypad) {
         out.extend_from_slice(APP_KEYPAD[usize::from(next.app_keypad)]);
+    }
+    if prev.map(|prev| prev.mouse) != Some(next.mouse) {
+        out.extend_from_slice(MOUSE[usize::from(next.mouse)]);
     }
 }
 
@@ -152,6 +157,7 @@ mod tests {
             cursor: None,
             app_cursor: false,
             app_keypad: false,
+            mouse: false,
         }
     }
 
@@ -182,7 +188,7 @@ mod tests {
         let got = run(None, &frame(" a"));
         assert_eq!(
             got,
-            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\
+            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\x1b[?1006l\x1b[?1002l\
              \x1b[0m\x1b[2J\x1b[1;2H\x1b[0ma\x1b[0m\x1b[?2026l"
         );
     }
@@ -198,6 +204,10 @@ mod tests {
         next.app_keypad = true;
         assert_eq!(body(&plain, &next), "\x1b=");
         assert_eq!(body(&next, &plain), "\x1b>");
+        next.app_keypad = false;
+        next.mouse = true;
+        assert_eq!(body(&plain, &next), "\x1b[?1002h\x1b[?1006h");
+        assert_eq!(body(&next, &plain), "\x1b[?1006l\x1b[?1002l");
     }
 
     #[test]

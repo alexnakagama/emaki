@@ -1,3 +1,5 @@
+Status: done 2026-12-25
+
 # Mouse support
 **Goal:** Click focuses, the wheel scrolls history, dragging copies, and programs that ask for the mouse get it.   **ADR:** new 0019 in the last task; closes what [0014](../../decisions/0014-scrollback.md), [0017](../../decisions/0017-select-and-copy.md) and [0018](../../decisions/0018-host-modes.md) leave out.
 ## Decisions

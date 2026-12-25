@@ -42,4 +42,4 @@ Status: accepted (2026-12-24); line movement and the lack of copying superseded 
   the pane still scrolled.
 - There is no mouse wheel, search, selection or copying (the last two came with 0017), and
   neither the keys nor the history size can be configured (the size can since
-  [0015](0015-configuration.md)).
+  [0015](0015-configuration.md)). The wheel came with [0019](0019-mouse.md).

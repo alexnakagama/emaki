@@ -8,7 +8,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::term::ClipboardType;
 
-use super::PaneEvent;
+use super::{MouseModes, PaneEvent};
 
 /// The owner's callback. It runs under the same rule: it must not block.
 pub(super) type OnEvent = Arc<dyn Fn(PaneEvent) + Send + Sync>;
@@ -42,6 +42,12 @@ impl Listener {
     /// The flag a snapshot refreshes and a paste reads.
     pub(super) fn bracketed(&self) -> Arc<AtomicBool> {
         self.bracketed.clone()
+    }
+
+    /// Tells the owner the mouse modes changed. It must not be called with the
+    /// terminal locked.
+    pub(super) fn mouse(&self, modes: MouseModes) {
+        (self.on_event)(PaneEvent::Mouse(modes));
     }
 
     /// Where replies to the program are written.

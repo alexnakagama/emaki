@@ -10,12 +10,14 @@ use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::CursorShape;
 
 use super::listener::Listener;
-use super::{Cursor, Modes, Screen, Scroll, ScrollPosition, Size, Snapshot, cell};
+use super::{
+    Cursor, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition, Size, Snapshot, cell,
+};
 
 /// The handle that reads and resizes a pane's terminal. It locks the terminal,
 /// so it belongs on the render thread.
@@ -24,6 +26,8 @@ pub struct PaneScreen {
     listener: Listener,
     /// Whether the view may be away from the live screen.
     scrolling: bool,
+    /// The mouse modes the owner was last told of.
+    mouse: MouseModes,
 }
 
 impl PaneScreen {
@@ -38,6 +42,7 @@ impl PaneScreen {
             term: Arc::new(FairMutex::new(term)),
             listener,
             scrolling: false,
+            mouse: MouseModes::default(),
         }
     }
 
@@ -94,6 +99,53 @@ fn select(term: &mut Term<Listener>, ty: SelectionType) {
     };
 }
 
+/// The grid point shown at a cell of the view, or the nearest one.
+fn view_point(term: &Term<Listener>, col: i32, row: i32) -> Point {
+    // Both bounds came from `u16`s and are at least 1.
+    let col = col.clamp(0, term.columns() as i32 - 1) as usize;
+    let row = row.clamp(0, term.screen_lines() as i32 - 1) as usize;
+    let offset = term.grid().display_offset();
+    viewport_to_point(offset, Point::new(row, Column(col)))
+}
+
+fn select_from(term: &mut Term<Listener>, col: u16, row: u16) {
+    term.selection = None;
+    let point = view_point(term, col.into(), row.into());
+    term.vi_goto_point(point);
+    let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
+    // An empty selection is not moved with the cursor.
+    selection.include_all();
+    term.selection = Some(selection);
+}
+
+fn select_to(term: &mut Term<Listener>, col: i32, row: i32) {
+    if row < 0 {
+        page(term, 1);
+    } else if row >= term.screen_lines() as i32 {
+        page(term, -1);
+    }
+    let point = view_point(term, col, row);
+    term.vi_goto_point(point);
+}
+
+fn mouse_modes(mode: TermMode) -> MouseModes {
+    let reports = if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
+        Reports::Drags
+    } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        Reports::Clicks
+    } else {
+        Reports::Off
+    };
+    let wheel_keys = mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL);
+    MouseModes {
+        reports,
+        sgr: mode.contains(TermMode::SGR_MOUSE),
+        wheel_keys,
+        // Only the arrow keys depend on it.
+        app_cursor: wheel_keys && mode.contains(TermMode::APP_CURSOR),
+    }
+}
+
 fn term_size(size: Size) -> TermSize {
     TermSize::new(size.cols.into(), size.rows.into())
 }
@@ -146,6 +198,12 @@ impl Screen for PaneScreen {
             offset: content.display_offset,
             history: term.history_size(),
         });
+        let mouse = mouse_modes(content.mode);
+        drop(term);
+        if mouse != self.mouse {
+            self.mouse = mouse;
+            self.listener.mouse(mouse);
+        }
     }
 
     fn resize(&mut self, size: Size) {
@@ -164,9 +222,9 @@ impl Screen for PaneScreen {
         if term.mode().contains(TermMode::VI) != self.scrolling {
             term.toggle_vi_mode();
         }
-        if !self.scrolling {
+        if !self.scrolling || scroll == Scroll::Yank {
             let text = match scroll {
-                Scroll::Copy => term.selection_to_string(),
+                Scroll::Copy | Scroll::Yank => term.selection_to_string(),
                 _ => None,
             };
             term.selection = None;
@@ -183,7 +241,10 @@ impl Screen for PaneScreen {
         let full = term.screen_lines() as i32;
         let half = (full / 2).max(1);
         let motion = match scroll {
-            Scroll::Start | Scroll::Stop | Scroll::Copy => return,
+            Scroll::Start | Scroll::Stop | Scroll::Copy | Scroll::Yank => return,
+            Scroll::Lines(lines) => return page(&mut term, lines),
+            Scroll::SelectFrom { col, row } => return select_from(&mut term, col, row),
+            Scroll::SelectTo { col, row } => return select_to(&mut term, col, row),
             Scroll::Select => return select(&mut term, SelectionType::Simple),
             Scroll::SelectLines => return select(&mut term, SelectionType::Lines),
             Scroll::LineUp => ViMotion::Up,
@@ -224,7 +285,8 @@ mod tests {
 
     fn screen(cols: u16, rows: u16) -> (PaneScreen, Receiver<PaneEvent>) {
         let (tx, rx) = channel();
-        let listener = Listener::new(Arc::new(move |event| tx.send(event).unwrap()));
+        // Some tests drop the receiver, having no use for events.
+        let listener = Listener::new(Arc::new(move |event| _ = tx.send(event)));
         (PaneScreen::new(Size { cols, rows }, 100, listener), rx)
     }
 
@@ -626,6 +688,100 @@ mod tests {
         );
         steps(&mut screen, &[Scroll::Start, Scroll::Copy]);
         assert_eq!(copies(&rx), Vec::<String>::new());
+    }
+
+    #[test]
+    fn lines_move_the_view_and_are_clamped() {
+        let mut screen = filled();
+        for (lines, offset) in [(3, 3), (-1, 2), (100, 7), (-100, 0)] {
+            screen.scroll(Scroll::Lines(lines));
+            let position = snapshot(&mut screen).scroll.unwrap();
+            assert_eq!(position.offset, offset, "{lines}");
+        }
+    }
+
+    #[test]
+    fn select_between_cells_and_yank() {
+        let (mut screen, rx) = screen(10, 2);
+        feed(&screen, "one two\r\nthree");
+        screen.scroll(Scroll::SelectFrom { col: 4, row: 0 });
+        assert_eq!(highlighted(&mut screen), [vec![4], vec![]]);
+        screen.scroll(Scroll::SelectTo { col: 1, row: 1 });
+        screen.scroll(Scroll::Yank);
+        assert_eq!(copies(&rx), ["two\nth"]);
+        // Still scrolling, with nothing highlighted.
+        assert!(snapshot(&mut screen).scroll.is_some());
+        assert_eq!(highlighted(&mut screen), [vec![], Vec::<usize>::new()]);
+
+        // A new start drops the old selection, and coming back keeps one cell.
+        screen.scroll(Scroll::SelectFrom { col: 2, row: 0 });
+        screen.scroll(Scroll::SelectFrom { col: 4, row: 0 });
+        screen.scroll(Scroll::SelectTo { col: 0, row: 0 });
+        screen.scroll(Scroll::SelectTo { col: 4, row: 0 });
+        screen.scroll(Scroll::Yank);
+        assert_eq!(copies(&rx), ["t"]);
+    }
+
+    #[test]
+    fn selecting_past_an_edge_scrolls_a_line() {
+        let (mut screen, rx) = screen(10, 4);
+        for line in 0..10 {
+            feed(&screen, &format!("{line}\r\n"));
+        }
+        screen.scroll(Scroll::SelectFrom { col: 9, row: 1 });
+        screen.scroll(Scroll::SelectTo { col: -5, row: -3 });
+        assert_eq!(snapshot(&mut screen).scroll.unwrap().offset, 1);
+        screen.scroll(Scroll::Yank);
+        assert_eq!(copies(&rx), ["6\n7\n8"]);
+
+        screen.scroll(Scroll::SelectFrom { col: 0, row: 3 });
+        screen.scroll(Scroll::SelectTo { col: 99, row: 4 });
+        assert_eq!(snapshot(&mut screen).scroll.unwrap().offset, 0);
+        screen.scroll(Scroll::Yank);
+        assert_eq!(copies(&rx), ["9\n"]);
+    }
+
+    #[test]
+    fn mouse_modes_are_sent_when_they_change() {
+        let (mut screen, rx) = screen(10, 1);
+        let mut after = |bytes: &str| {
+            feed(&screen, bytes);
+            snapshot(&mut screen);
+            let modes = rx.try_iter().filter_map(|event| match event {
+                PaneEvent::Mouse(modes) => Some(modes),
+                _ => None,
+            });
+            modes.collect::<Vec<_>>()
+        };
+        let off = MouseModes::default();
+        let clicks = MouseModes {
+            reports: Reports::Clicks,
+            ..off
+        };
+        let sgr = MouseModes {
+            sgr: true,
+            ..clicks
+        };
+        let drags = MouseModes {
+            reports: Reports::Drags,
+            ..sgr
+        };
+        // The form of the arrow keys matters only where the wheel sends them.
+        assert_eq!(after("\x1b[?1h"), []);
+        assert_eq!(after("\x1b[?1000h"), [clicks]);
+        assert_eq!(after("x"), []);
+        assert_eq!(after("\x1b[?1006h"), [sgr]);
+        assert_eq!(after("\x1b[?1002h"), [drags]);
+        assert_eq!(after("\x1b[?1003h"), []);
+        assert_eq!(after("\x1b[?1003l\x1b[?1006l"), [off]);
+
+        let keys = MouseModes {
+            wheel_keys: true,
+            app_cursor: true,
+            ..off
+        };
+        assert_eq!(after("\x1b[?1049h"), [keys]);
+        assert_eq!(after("\x1b[?1007l"), [off]);
     }
 
     #[test]

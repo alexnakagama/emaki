@@ -156,9 +156,10 @@ impl Worker {
 
 /// Handles messages and draws until told to exit, or until no one can send.
 /// `animation` is how long the strip takes to slide; zero means it jumps.
-pub(in crate::server) fn run(messages: Receiver<RenderMsg>, animation: Duration) {
+/// `mouse` is whether the client's terminal is asked to report the mouse.
+pub(in crate::server) fn run(messages: Receiver<RenderMsg>, animation: Duration, mouse: bool) {
     let mut worker = Worker {
-        painter: Painter::new(animation),
+        painter: Painter::new(animation, mouse),
         ..Worker::default()
     };
     loop {
@@ -249,7 +250,7 @@ mod tests {
         fn sliding(animation: Duration) -> Self {
             let (render, messages) = channel();
             let (letters, fake) = channel();
-            let thread = thread::spawn(move || run(messages, animation));
+            let thread = thread::spawn(move || run(messages, animation, true));
             let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
             ws.open(PANE, Width::Half);
             let screen = Fake {

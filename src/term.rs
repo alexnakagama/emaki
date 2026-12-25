@@ -33,6 +33,8 @@ pub enum PaneEvent {
     Bell,
     /// Text to put on the clipboard.
     Copy(String),
+    /// What the program wants of the mouse changed since the last snapshot.
+    Mouse(MouseModes),
     /// The pane is gone. The status is `None` if the child's is unknown.
     Exited(Option<ExitStatus>),
 }
@@ -94,6 +96,21 @@ pub enum Scroll {
     Copy,
     /// Returns to live output.
     Stop,
+    /// Moves the view and the cursor, upwards if positive.
+    Lines(i32),
+    /// Starts selecting characters at a cell of the view, dropping any selection.
+    SelectFrom {
+        col: u16,
+        row: u16,
+    },
+    /// Takes the selection to a cell of the view. One outside is clamped, after
+    /// scrolling a line towards a row above or below.
+    SelectTo {
+        col: i32,
+        row: i32,
+    },
+    /// Copies the selection, if there is one, and clears it without leaving.
+    Yank,
 }
 
 /// A piece of pasted text, in order: `Start`, any number of `Text`, `End`.
@@ -127,6 +144,29 @@ pub struct Modes {
     pub app_keypad: bool,
     pub bracketed_paste: bool,
     pub focus_events: bool,
+}
+
+/// Terminal modes that decide what a mouse event does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MouseModes {
+    /// The events the program asked to be told of.
+    pub reports: Reports,
+    /// Reports are encoded as SGR (`?1006`).
+    pub sgr: bool,
+    /// The wheel is to be sent as arrow keys: on the alternate screen (`?1007`).
+    pub wheel_keys: bool,
+    /// The form of those arrow keys.
+    pub app_cursor: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Reports {
+    #[default]
+    Off,
+    /// Presses, releases and the wheel (`?1000`).
+    Clicks,
+    /// Motion with a button held too (`?1002`, `?1003`).
+    Drags,
 }
 
 /// One cell of the screen.

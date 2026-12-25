@@ -3,11 +3,15 @@
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use emaki::protocol::{ClientMsg, SOCKET, VERSION};
-use emaki::term::{Modes, PaneInput, PaneOptions, PaneScreen, Screen, Size, Snapshot, spawn};
+use emaki::term::{
+    Modes, MouseModes, PaneEvent, PaneInput, PaneOptions, PaneScreen, Reports, Screen, Size,
+    Snapshot, spawn,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 const SIZE: Size = Size { cols: 80, rows: 24 };
@@ -73,8 +77,19 @@ impl Runtime {
             env: env.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
             scrollback: 0,
         };
-        let (input, screen) = spawn(options, SIZE, |_| {}).unwrap();
-        Host { input, screen }
+        let mouse = Arc::new(Mutex::new(Vec::new()));
+        let seen = mouse.clone();
+        let on_event = move |event| {
+            if let PaneEvent::Mouse(modes) = event {
+                seen.lock().unwrap().push(modes);
+            }
+        };
+        let (input, screen) = spawn(options, SIZE, on_event).unwrap();
+        Host {
+            input,
+            screen,
+            mouse,
+        }
     }
 }
 
@@ -98,6 +113,8 @@ impl Drop for Runtime {
 struct Host {
     input: PaneInput,
     screen: PaneScreen,
+    /// Every change of its mouse modes, as of the last snapshot.
+    mouse: Arc<Mutex<Vec<MouseModes>>>,
 }
 
 impl Host {
@@ -128,6 +145,44 @@ impl Host {
         let mut snapshot = Snapshot::default();
         self.screen.snapshot(&mut snapshot);
         snapshot.modes
+    }
+
+    /// What the terminal was last asked to report of the mouse, and how.
+    fn mouse(&mut self) -> (Reports, bool) {
+        self.modes();
+        let seen = self.mouse.lock().unwrap();
+        let modes = seen.last().copied().unwrap_or_default();
+        (modes.reports, modes.sgr)
+    }
+
+    fn wait_for_mouse(&mut self, wanted: (Reports, bool)) {
+        let deadline = Instant::now() + WAIT;
+        while self.mouse() != wanted {
+            assert!(
+                Instant::now() < deadline,
+                "{:?}, not {wanted:?}, on screen:\n{}",
+                self.mouse(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The number at the start of the top row, as `seq` wrote it.
+    fn top_number(&mut self) -> Option<u32> {
+        self.text().split_whitespace().next()?.parse().ok()
+    }
+
+    fn wait_for_top(&mut self, wanted: u32) {
+        let deadline = Instant::now() + WAIT;
+        while self.top_number() != Some(wanted) {
+            assert!(
+                Instant::now() < deadline,
+                "no {wanted} at the top:\n{}",
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn wait_for_modes(&mut self, wanted: Modes) {
@@ -193,6 +248,7 @@ fn pastes_are_text_and_the_host_has_the_panes_modes_until_it_is_left() {
         ..Modes::default()
     };
     host.wait_for_modes(marked);
+    host.wait_for_mouse((Reports::Drags, true));
     // Typed, this would detach.
     host.type_in("\x1b[200~\x02d\x1b[201~");
     // Drops whatever the paste left on the line.
@@ -208,6 +264,39 @@ fn pastes_are_text_and_the_host_has_the_panes_modes_until_it_is_left() {
     host.type_in("\x02d");
     host.wait_for_end("[detached]");
     assert_eq!(host.modes(), Modes::default());
+    assert_eq!(host.mouse(), (Reports::Off, false));
+}
+
+#[test]
+fn the_mouse_is_left_to_the_host_if_so_configured() {
+    let runtime = Runtime::new("no-mouse");
+    runtime.configure("mouse = false\n");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
+    assert_eq!(host.mouse(), (Reports::Off, false));
+    let seen = host.mouse.lock().unwrap();
+    assert!(seen.iter().all(|modes| modes.reports == Reports::Off));
+}
+
+#[test]
+fn the_wheel_shows_history_until_a_key() {
+    let runtime = Runtime::new("wheel");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("seq 100\r");
+    host.wait_for("100\nready>");
+    let top = host.top_number().unwrap();
+    // The wheel turned up over the first cell.
+    host.type_in("\x1b[<64;1;1M");
+    host.wait_for_top(top - 3);
+    assert!(!host.text().contains("100"));
+    // Sent after the view moved, so that it is read while browsing.
+    host.type_in("x");
+    host.wait_for("100\nready>x");
+    host.type_in("\x15exit\r");
+    host.wait_for_end("[exited]");
 }
 
 #[test]

@@ -297,6 +297,20 @@ impl Workspace {
             .filter(move |placement| placement.overlaps(cols, rows))
     }
 
+    /// The pane holding the cell at `col` and `row` of the view. `None` on a
+    /// separator, a divider, or anywhere else without a pane.
+    pub fn pane_at(&self, col: u16, row: u16) -> Option<Placement> {
+        if col >= self.view_cols || row >= self.view_rows {
+            return None;
+        }
+        let (col, row) = (i64::from(col), i64::from(row));
+        self.panes().find(|placement| {
+            let (x, y) = (i64::from(placement.x), i64::from(placement.y));
+            (x..x + i64::from(placement.cols)).contains(&col)
+                && (y..y + i64::from(placement.rows)).contains(&row)
+        })
+    }
+
     /// The dividers on the view's rows, in the order of the panes above them,
     /// including those beyond its sides.
     pub fn dividers(&self) -> impl Iterator<Item = Divider> {
@@ -438,6 +452,24 @@ mod tests {
 
     fn shown(ws: &Workspace) -> Vec<PaneId> {
         ws.visible().map(|p| p.pane).collect()
+    }
+
+    #[test]
+    fn pane_at_finds_panes_but_not_the_lines_between_them() {
+        let mut ws = workspace(&[A, B]);
+        ws.open_below(C);
+        let at = |col, row| ws.pane_at(col, row).map(|placement| placement.pane);
+        assert_eq!(at(0, 0), Some(A));
+        assert_eq!(at(38, 23), Some(A));
+        // The separator and the divider.
+        assert_eq!(at(39, 0), None);
+        assert_eq!(at(40, 12), None);
+        assert_eq!(at(40, 0), Some(B));
+        assert_eq!(at(78, 23), Some(C));
+        // Past the last column, and past the view.
+        assert_eq!(at(79, 0), None);
+        assert_eq!(at(80, 0), None);
+        assert_eq!(at(0, 24), None);
     }
 
     #[test]

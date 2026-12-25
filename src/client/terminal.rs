@@ -15,7 +15,8 @@ const ENTER: &[u8] = b"\x1b[?1049h";
 /// Ends synchronized output, which would otherwise hide what follows, turns
 /// off the input modes a frame may set, resets the colours and the cursor's
 /// style, shows it and leaves the alternate screen.
-const LEAVE: &[u8] = b"\x1b[?2026l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l";
+const LEAVE: &[u8] =
+    b"\x1b[?2026l\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1049l";
 
 /// For a terminal that does not know its size.
 const FALLBACK: Size = Size { cols: 80, rows: 24 };

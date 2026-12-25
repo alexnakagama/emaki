@@ -84,6 +84,8 @@ pub struct Frame {
     pub app_cursor: bool,
     /// Whether it asked for an application keypad.
     pub app_keypad: bool,
+    /// Whether the client's terminal should report the mouse.
+    pub mouse: bool,
 }
 
 impl Frame {
@@ -96,6 +98,7 @@ impl Frame {
             cursor: None,
             app_cursor: false,
             app_keypad: false,
+            mouse: false,
         }
     }
 }
