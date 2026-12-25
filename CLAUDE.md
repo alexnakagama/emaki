@@ -28,7 +28,7 @@ and copied in scroll mode, and `config.toml` sets keys and defaults.
 - `layout` is pure: no I/O, no async, no clock, no terminal types.
 - Only `term` may import `alacritty_terminal`.
 - The server's core thread never locks a terminal; that work goes to the render thread.
-- Opening a pane resizes only the pane it splits, closing one only the other side of its split, and focusing none.
+- Opening a pane resizes only the pane it splits, closing one only the other side of its split, and focusing none, except that ending a zoom resizes the pane that was zoomed.
 - The client holds no session state; the server owns PTYs, layout and scrollback.
 
 ## Workflow

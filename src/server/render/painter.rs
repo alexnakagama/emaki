@@ -479,6 +479,7 @@ mod tests {
                 hints: Vec::new(),
                 mode: BarMode::Normal,
                 help_key: None,
+                zoomed: false,
             });
             self.painter.set_scene(scene);
         }

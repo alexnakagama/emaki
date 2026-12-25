@@ -1,6 +1,6 @@
 # 0024: Split tree layout
 
-Status: accepted (2026-12-25)
+Status: accepted (2026-12-25); amended by [0028](0028-pane-zoom.md)
 
 **Context.** A workspace was a strip of columns wider than the view, which scrolled to the
 focused one ([0006](0006-layout-behaviour.md), [0012](0012-stacked-panes.md)) and slid there
@@ -24,7 +24,7 @@ are removed, not kept as an option.
 - `{` and `}` move the focused pane alone to the workspace above or below, where it splits
   the focused pane as an open does.
 - Opening a pane resizes only the pane it splits, closing one only the other side of its
-  split, and focusing none.
+  split, and focusing none ([0028](0028-pane-zoom.md) adds an exception for zoom).
 - An open or a move that would leave a pane too small does nothing.
 - A terminal shrunk below what the tree needs keeps the minimum sizes. The layout overflows
   right and down and is clipped, without overlapping.
@@ -39,6 +39,6 @@ that hold the tree. In a smaller one, a close can give room to any pane held at 
 **Consequences.**
 
 - Opening a pane now resizes a running program.
-- Panes get small as they are added. There is no zoom, rotating a split, equalizing or
+- Panes get small as they are added. There is no rotating a split, equalizing or
   dragging a border, and the lines do not join at corners.
 - Only panes of hidden workspaces are off screen.

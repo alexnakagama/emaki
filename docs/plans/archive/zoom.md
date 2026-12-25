@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Pane zoom
 **Goal:** `prefix z` makes the focused pane fill its workspace, and `z` again brings the splits back unchanged.
 **ADR:** new 0028 (task 6); amends [0024](../../decisions/0024-split-tree.md).

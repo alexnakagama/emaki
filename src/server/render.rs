@@ -30,8 +30,9 @@ pub struct Scene {
     pub view: Size,
     /// The id of the workspace shown.
     pub workspace: u64,
-    /// Every pane of the workspace, left before right and top before bottom,
-    /// including those outside a view too small for them.
+    /// The panes on screen, left before right and top before bottom: the zoomed
+    /// one alone, or else every pane, including those outside a view too small
+    /// for them.
     pub panes: Vec<Placement>,
     /// The borders between panes, relative to the view; may be outside it.
     pub lines: Vec<Line>,
@@ -61,6 +62,8 @@ pub struct Bar {
     pub mode: BarMode,
     /// The keys that open the help, if any do.
     pub help_key: Option<String>,
+    /// Whether the focused pane fills the view, hiding the others.
+    pub zoomed: bool,
 }
 
 /// A pane, as the status bar names it.
@@ -86,7 +89,7 @@ impl From<&Workspace> for Scene {
         Self {
             view: Size { cols, rows },
             workspace: workspace.id(),
-            panes: workspace.panes().collect(),
+            panes: workspace.visible().collect(),
             lines: workspace.lines().collect(),
             bar: None,
             help: None,

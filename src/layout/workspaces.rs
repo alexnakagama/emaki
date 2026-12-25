@@ -312,6 +312,38 @@ mod tests {
         assert_eq!(workspaces.list[1].id(), 2);
     }
 
+    #[test]
+    fn moving_a_pane_ends_the_zoom_of_both_workspaces() {
+        for down in [false, true] {
+            let mut workspaces = two();
+            assert!(workspaces.switch_up());
+            open(&mut workspaces, C);
+            assert!(workspaces.change(Workspace::toggle_zoom));
+            assert!(workspaces.switch_down());
+            open(&mut workspaces, PaneId(4));
+            open(&mut workspaces, PaneId(5));
+            assert!(workspaces.change(Workspace::toggle_zoom));
+            if down {
+                assert!(workspaces.switch_up());
+                assert!(workspaces.move_pane_down());
+            } else {
+                assert!(workspaces.move_pane_up());
+            }
+            assert!(workspaces.list.iter().all(|ws| !ws.is_zoomed()));
+        }
+    }
+
+    #[test]
+    fn switching_away_and_back_keeps_the_zoom() {
+        let mut workspaces = two();
+        open(&mut workspaces, C);
+        assert!(workspaces.change(Workspace::toggle_zoom));
+        assert!(workspaces.switch_up());
+        assert!(!workspaces.active().is_zoomed());
+        assert!(workspaces.switch_down());
+        assert!(workspaces.active().is_zoomed());
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Open,

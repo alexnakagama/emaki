@@ -200,10 +200,10 @@ fn cut(name: &str, limit: usize) -> String {
     kept
 }
 
-/// The mode, or in none the keys for help.
+/// The mode, or in none the keys for help, after a badge while zoomed.
 fn right(bar: &Bar, theme: &Theme) -> Vec<Span> {
     let mode = |name: &str| badge(name, theme);
-    match bar.mode {
+    let mut spans: Vec<Span> = match bar.mode {
         BarMode::Normal => bar
             .help_key
             .iter()
@@ -216,7 +216,14 @@ fn right(bar: &Bar, theme: &Theme) -> Vec<Span> {
             mode("SCROLL"),
             plain("  v select  / search  y copy  q quit"),
         ],
+    };
+    if bar.zoomed && bar.mode != BarMode::Prefix {
+        if !spans.is_empty() {
+            spans.insert(0, plain(GAP));
+        }
+        spans.insert(0, badge("ZOOM", theme));
     }
+    spans
 }
 
 /// `text` in `fg`, on the default background.
@@ -328,6 +335,7 @@ mod tests {
             hints: Vec::new(),
             mode: BarMode::Normal,
             help_key: Some("ctrl-b ?".into()),
+            zoomed: false,
         }
     }
 
@@ -423,6 +431,45 @@ mod tests {
     }
 
     #[test]
+    fn a_zoom_shows_before_the_mode_or_help() {
+        let zoomed = Bar {
+            zoomed: true,
+            ..bar()
+        };
+        let got = text(&zoomed, 80);
+        assert!(got.ends_with("  ZOOM   ctrl-b ? help"), "{got}");
+        assert_eq!(filled(&draw(&zoomed, 80)), " 1  3 cargo test  ZOOM ");
+        for (mode, right) in [
+            (BarMode::Repeat, " ZOOM    REPEAT   no prefix needed"),
+            (BarMode::Scroll, " ZOOM    SCROLL   v select"),
+        ] {
+            let got = text(
+                &Bar {
+                    mode,
+                    ..zoomed.clone()
+                },
+                100,
+            );
+            assert!(got.contains(right), "{got}");
+        }
+        let unbound = Bar {
+            help_key: None,
+            panes: Vec::new(),
+            ..zoomed.clone()
+        };
+        assert!(text(&unbound, 30).ends_with("   ZOOM "));
+        // It goes with the rest of the right end.
+        assert_eq!(text(&zoomed, 20), " 1  2               ");
+
+        let prefix = Bar {
+            mode: BarMode::Prefix,
+            hints: Bindings::default().hints(),
+            ..zoomed
+        };
+        assert!(!text(&prefix, 80).contains("ZOOM"));
+    }
+
+    #[test]
     fn the_prefix_fills_the_row_with_hints() {
         let prefix = Bar {
             mode: BarMode::Prefix,
@@ -432,11 +479,11 @@ mod tests {
         let got = text(&prefix, 80);
         assert_eq!(
             got.trim_end(),
-            " PREFIX   c new  s v split  x close  h j k l focus  [ scroll  ? all keys"
+            " PREFIX   c new  s v split  x close  h j k l focus  z zoom  [ scroll  ? all keys"
         );
         let frame = draw(&prefix, 80);
         assert_eq!(filled(&frame), " PREFIX ");
-        assert_eq!(coloured(&frame, ACCENT), "cs vxh j k l[?");
+        assert_eq!(coloured(&frame, ACCENT), "cs vxh j k lz[?");
 
         let at = |cols| text(&prefix, cols).trim_end().to_string();
         assert_eq!(at(39), " PREFIX   c new  s v split  ? all keys");

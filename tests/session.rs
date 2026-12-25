@@ -525,3 +525,23 @@ fn splitting_keeps_both_panes_on_screen() {
     host.type_in("stty size\r");
     host.wait_for("23 40");
 }
+
+#[test]
+fn zoom_fills_the_screen_with_one_pane_and_gives_the_split_back() {
+    let runtime = Runtime::new("zoom");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("echo left-$((6 * 7))\r");
+    host.wait_for("left-42");
+    host.type_in("\x02s");
+    host.type_in("echo right-$((6 * 7))\r");
+    host.wait_for("right-42");
+    host.type_in("\x02z");
+    host.wait_for("ZOOM");
+    host.wait_until_gone("left-42");
+    host.type_in("stty size\r");
+    host.wait_for("23 80");
+    host.type_in("\x02z");
+    host.wait_for("left-42");
+    host.wait_until_gone("ZOOM");
+}

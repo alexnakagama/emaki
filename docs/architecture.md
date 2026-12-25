@@ -10,12 +10,14 @@
   empty one is removed once you leave it.
 - A workspace is a binary split tree. Each split puts two parts side by side or one above
   the other, with a line between them.
-- Every pane of the workspace on screen is visible. Only a terminal too small for the tree
-  clips it.
+- Every pane of the workspace on screen is visible, unless one is zoomed to fill it. Only a
+  terminal too small for the tree clips it.
+- Zoom leaves the tree as it is. Moving the focus, opening a pane or changing a size ends it
+  ([ADR 0028](decisions/0028-pane-zoom.md)).
 - A new pane takes half of the focused one, along its longer side unless told which.
 - A split keeps its sides' shares when the terminal resizes.
 - Opening a pane resizes only the pane it splits, closing one only the other side of its
-  split, and focusing none.
+  split, and focusing none, except that ending a zoom resizes the pane that was zoomed.
 
 [ADR 0024](decisions/0024-split-tree.md) has the reasons and the details.
 
@@ -36,6 +38,7 @@ Each session has a server process and a directory of its own.
 
 By default, after the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
 pane, `s` and `v` open one right of or below the focused one, `x` closes the focused pane,
+`z` zooms it or brings the splits back,
 `h`, `j`, `k` and `l` (or the arrows) move the focus, `-` and `=` change its width, `_` and
 `+` its height, and `d` detaches. `K` and `J` switch to the workspace above or below, `1` to
 `9` switch by position, and `{` and `}` move the focused pane up or down a workspace.
@@ -108,7 +111,7 @@ A colour is `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white
 is the older form of `theme.accent`, and setting both is an error
 ([ADR 0025](decisions/0025-theme.md)).
 
-The commands are `open`, `open-right`, `open-below`, `close`, `focus-left`, `focus-right`,
+The commands are `open`, `open-right`, `open-below`, `close`, `zoom`, `focus-left`, `focus-right`,
 `focus-up`, `focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
 `move-pane-up`, `move-pane-down`, `shrink`, `grow`, `shrink-height`, `grow-height`,
 `detach`, `scroll`, `scroll-page-up` and `help`.

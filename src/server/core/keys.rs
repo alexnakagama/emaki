@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn unbound_keys_are_swallowed_whole() {
         let keys: [&[u8]; 10] = [
-            b"z",
+            b"y",
             "é".as_bytes(),
             "漢".as_bytes(),
             b"\x1b",

@@ -472,6 +472,7 @@ mod tests {
                 hints: Vec::new(),
                 mode: BarMode::Normal,
                 help_key: None,
+                zoomed: false,
             }),
             ..Scene::default()
         };

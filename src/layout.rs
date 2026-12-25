@@ -61,6 +61,8 @@ pub struct Workspace {
     tree: Option<Tree>,
     /// The panes of the tree from the least recently focused to the focused one.
     recent: Vec<PaneId>,
+    /// Whether the focused pane fills the view. The tree stays as it was.
+    zoomed: bool,
     view_cols: u16,
     view_rows: u16,
 }
@@ -72,6 +74,7 @@ impl Workspace {
             id: 0,
             tree: None,
             recent: Vec::new(),
+            zoomed: false,
             view_cols: cols.max(1),
             view_rows: rows.max(1),
         }
@@ -125,17 +128,22 @@ impl Workspace {
             .is_some_and(|tree| tree.split(at, pane, side));
         if split {
             self.recent.push(pane);
+            self.zoomed = false;
         }
         split
     }
 
     /// Closes `pane`, its sibling taking its room. Closing the focused pane
-    /// focuses the one focused most recently before it. Returns `false` if
-    /// `pane` is unknown.
+    /// focuses the one focused most recently before it, and ends a zoom, as
+    /// does leaving only one pane. Returns `false` if `pane` is unknown.
     pub fn close(&mut self, pane: PaneId) -> bool {
         let Some(at) = self.recency(pane) else {
             return false;
         };
+        // The focused pane is the last one, and `recent` has not shrunk yet.
+        if at + 1 == self.recent.len() || self.recent.len() <= 2 {
+            self.zoomed = false;
+        }
         self.recent.remove(at);
         self.tree = self.tree.take().and_then(|tree| tree.remove(pane));
         true
@@ -147,6 +155,7 @@ impl Workspace {
             Some(at) if at + 1 < self.recent.len() => {
                 self.recent.remove(at);
                 self.recent.push(pane);
+                self.zoomed = false;
                 true
             }
             _ => false,
@@ -206,10 +215,29 @@ impl Workspace {
 
     fn adjust(&mut self, side: Side, delta: i16) -> bool {
         let (pane, view) = (self.focused(), self.view_area());
-        match (&mut self.tree, pane) {
+        let moved = match (&mut self.tree, pane) {
             (Some(tree), Some(pane)) => tree.resize(pane, side, delta, view),
             _ => false,
+        };
+        if moved {
+            self.zoomed = false;
         }
+        moved
+    }
+
+    /// Makes the focused pane fill the view, or gives the splits back. Returns
+    /// `false` with fewer than two panes, there being nothing to hide.
+    pub fn toggle_zoom(&mut self) -> bool {
+        if self.recent.len() < 2 {
+            return false;
+        }
+        self.zoomed = !self.zoomed;
+        true
+    }
+
+    /// Whether the focused pane fills the view.
+    pub fn is_zoomed(&self) -> bool {
+        self.zoomed
     }
 
     /// Changes the view size, raising 0 to 1.
@@ -224,35 +252,48 @@ impl Workspace {
     }
 
     /// The borders between panes, including those beyond a view too small for
-    /// them.
+    /// them. None while zoomed.
     pub fn lines(&self) -> impl Iterator<Item = Line> {
         let view = self.view_area();
-        let lines = self.tree.as_ref().map(|tree| tree.lines(view));
+        let tree = self.tree.as_ref().filter(|_| !self.zoomed);
+        let lines = tree.map(|tree| tree.lines(view));
         lines.into_iter().flatten()
     }
 
     /// Every pane, in the order of the splits: left before right and top before
-    /// bottom. A view too small for them leaves some outside it.
+    /// bottom. A view too small for them leaves some outside it. A zoomed pane
+    /// has the size of the view, the others that of their splits.
     pub fn panes(&self) -> impl Iterator<Item = Placement> {
         let focused = self.focused();
-        self.areas().into_iter().map(move |(pane, area)| Placement {
-            pane,
-            x: area.x,
-            y: area.y,
-            cols: area.cols,
-            rows: area.rows,
-            focused: Some(pane) == focused,
+        let (zoomed, view) = (self.zoomed, self.view_area());
+        self.areas().into_iter().map(move |(pane, area)| {
+            let focused = Some(pane) == focused;
+            let area = if zoomed && focused { view } else { area };
+            Placement {
+                pane,
+                x: area.x,
+                y: area.y,
+                cols: area.cols,
+                rows: area.rows,
+                focused,
+            }
         })
     }
 
-    /// The pane holding the cell at `col` and `row` of the view. `None` on a
+    /// The panes on screen: the zoomed one alone, or else every pane.
+    pub fn visible(&self) -> impl Iterator<Item = Placement> {
+        let zoomed = self.zoomed;
+        self.panes().filter(move |p| !zoomed || p.focused)
+    }
+
+    /// The visible pane holding the cell at `col` and `row` of the view. `None` on a
     /// line, or anywhere else without a pane.
     pub fn pane_at(&self, col: u16, row: u16) -> Option<Placement> {
         if col >= self.view_cols || row >= self.view_rows {
             return None;
         }
         let (col, row) = (i32::from(col), i32::from(row));
-        self.panes().find(|placement| {
+        self.visible().find(|placement| {
             (placement.x..placement.x + i32::from(placement.cols)).contains(&col)
                 && (placement.y..placement.y + i32::from(placement.rows)).contains(&row)
         })
@@ -471,6 +512,90 @@ mod tests {
         assert_eq!(areas(&ws), before);
     }
 
+    fn visible(ws: &Workspace) -> Vec<PaneId> {
+        ws.visible().map(|p| p.pane).collect()
+    }
+
+    #[test]
+    fn zoom_needs_two_panes() {
+        for panes in [&[][..], &[A]] {
+            let mut ws = workspace(panes);
+            assert!(!ws.toggle_zoom());
+            assert!(!ws.is_zoomed());
+        }
+    }
+
+    #[test]
+    fn zoom_gives_the_focused_pane_the_view_and_back() {
+        let mut ws = workspace(&[A, B, C]);
+        ws.focus(B);
+        let before = areas(&ws);
+        assert!(ws.toggle_zoom());
+        assert!(ws.is_zoomed());
+        assert_eq!(visible(&ws), [B]);
+        assert_eq!(
+            areas(&ws),
+            [(0, 0, 40, 24), (0, 0, 80, 24), (41, 13, 39, 11)]
+        );
+        assert_eq!(ws.lines().count(), 0);
+        assert_eq!(ws.pane_at(0, 0).map(|p| p.pane), Some(B));
+        assert_eq!(ws.pane_at(40, 23).map(|p| p.pane), Some(B));
+        assert!(ws.toggle_zoom());
+        assert!(!ws.is_zoomed());
+        assert_eq!(areas(&ws), before);
+        assert_eq!(visible(&ws), [A, B, C]);
+    }
+
+    #[test]
+    fn zoom_survives_what_changes_nothing() {
+        let mut ws = workspace(&[A, B]);
+        ws.toggle_zoom();
+        assert!(!ws.open(A));
+        assert!(!ws.focus(B));
+        assert!(!ws.focus_right());
+        assert!(!ws.adjust_height(1));
+        assert!(!ws.close(C));
+        ws.set_view(4, 2);
+        assert!(!ws.open(C));
+        assert!(ws.is_zoomed());
+    }
+
+    #[test]
+    fn zoom_ends_when_focus_panes_or_lines_move() {
+        let zoomed = || {
+            let mut ws = workspace(&[A, B, C]);
+            assert!(ws.toggle_zoom());
+            ws
+        };
+        // The neighbour and the room are those of the splits, not of the view.
+        let mut ws = zoomed();
+        assert!(ws.focus_left());
+        assert!(!ws.is_zoomed());
+        let mut ws = zoomed();
+        assert!(ws.open(D));
+        assert!(!ws.is_zoomed());
+        assert_eq!(areas(&ws)[2..], [(41, 13, 19, 11), (61, 13, 19, 11)]);
+        let mut ws = zoomed();
+        assert!(ws.adjust_width(1));
+        assert!(!ws.is_zoomed());
+    }
+
+    #[test]
+    fn zoom_ends_with_its_pane_or_the_last_other_one() {
+        let mut ws = workspace(&[A, B, C]);
+        ws.toggle_zoom();
+        assert!(ws.close(A));
+        assert!(ws.is_zoomed());
+        assert_eq!(visible(&ws), [C]);
+        assert!(ws.close(B));
+        assert!(!ws.is_zoomed());
+
+        let mut ws = workspace(&[A, B, C]);
+        ws.toggle_zoom();
+        assert!(ws.close(C));
+        assert!(!ws.is_zoomed());
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Open,
@@ -485,9 +610,10 @@ mod tests {
         AdjustWidth(i16),
         AdjustHeight(i16),
         SetView(u16, u16),
+        ToggleZoom,
     }
 
-    const OPS: [Op; 19] = [
+    const OPS: [Op; 20] = [
         Op::Open,
         Op::OpenRight,
         Op::OpenBelow,
@@ -507,6 +633,7 @@ mod tests {
         Op::SetView(1, 1),
         Op::SetView(20, 4),
         Op::SetView(81, 24),
+        Op::ToggleZoom,
     ];
 
     /// Applies `op`, numbering opened panes from `next`.
@@ -525,12 +652,15 @@ mod tests {
             Op::AdjustWidth(delta) => _ = ws.adjust_width(delta),
             Op::AdjustHeight(delta) => _ = ws.adjust_height(delta),
             Op::SetView(cols, rows) => ws.set_view(cols, rows),
+            Op::ToggleZoom => _ = ws.toggle_zoom(),
         }
     }
 
-    /// `(x, y, cols, rows)` of every pane and line.
+    /// `(x, y, cols, rows)` of every visible pane and line.
     fn rects(ws: &Workspace) -> Vec<(i32, i32, i32, i32)> {
-        let panes = ws.panes().map(|p| (p.x, p.y, p.cols.into(), p.rows.into()));
+        let panes = ws
+            .visible()
+            .map(|p| (p.x, p.y, p.cols.into(), p.rows.into()));
         let lines = ws.lines().map(|line| match line.side {
             Side::Right => (line.x, line.y, 1, line.len.into()),
             Side::Below => (line.x, line.y, line.len.into(), 1),
@@ -546,7 +676,7 @@ mod tests {
             .all(|&(x, y, w, h)| x + w <= cols && y + h <= rows)
     }
 
-    /// Panes and lines never overlap, and fill the view if it holds them all.
+    /// Visible panes and lines never overlap, and fill the view if it holds them all.
     fn check_cover(ws: &Workspace, history: &[Op]) {
         let rects = rects(ws);
         for (at, &(x, y, w, h)) in rects.iter().enumerate() {
@@ -563,12 +693,15 @@ mod tests {
     }
 
     /// Only the panes the last operation may resize have another size. In a
-    /// view too small for the tree, what one frees any other may take.
+    /// view too small for the tree, what one frees any other may take. A pane
+    /// zoomed before it may change size in any.
     fn check_sizes(before: &Workspace, after: &Workspace, history: &[Op]) {
         let Some(&op) = history.last() else {
             return;
         };
-        if !holds(before) {
+        let mut tree = before.clone();
+        tree.zoomed = false;
+        if !holds(&tree) {
             return;
         }
         for old in before.panes() {
@@ -590,7 +723,10 @@ mod tests {
                 Op::AdjustWidth(_) => same_rows,
                 Op::AdjustHeight(_) => same_cols,
                 Op::SetView(..) => true,
+                Op::ToggleZoom => (same_cols && same_rows) || before.focused() == Some(old.pane),
             };
+            let was_zoomed = before.zoomed && before.focused() == Some(old.pane);
+            let allowed = allowed || was_zoomed;
             assert!(allowed, "{:?} resized: {history:?}", old.pane);
         }
     }
@@ -600,6 +736,7 @@ mod tests {
         assert_eq!(panes.len(), after.recent.len(), "{history:?}");
         let focused = panes.iter().filter(|p| p.focused).count();
         assert_eq!(focused, usize::from(!panes.is_empty()), "{history:?}");
+        assert!(!after.zoomed || panes.len() >= 2, "{history:?}");
         check_cover(after, history);
         check_sizes(before, after, history);
     }

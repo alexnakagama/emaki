@@ -220,10 +220,12 @@ impl State {
                     self.close(effects, pane);
                 }
             }
-            Command::FocusLeft => _ = self.workspaces.change(Workspace::focus_left),
-            Command::FocusRight => _ = self.workspaces.change(Workspace::focus_right),
-            Command::FocusUp => _ = self.workspaces.change(Workspace::focus_up),
-            Command::FocusDown => _ = self.workspaces.change(Workspace::focus_down),
+            // Moving the focus ends a zoom, which gives that pane its size back.
+            Command::FocusLeft => self.change(effects, Workspace::focus_left),
+            Command::FocusRight => self.change(effects, Workspace::focus_right),
+            Command::FocusUp => self.change(effects, Workspace::focus_up),
+            Command::FocusDown => self.change(effects, Workspace::focus_down),
+            Command::Zoom => self.change(effects, Workspace::toggle_zoom),
             // Switching changes no pane's size.
             Command::WorkspaceUp => _ = self.workspaces.switch_up(),
             Command::WorkspaceDown => _ = self.workspaces.switch_down(),
@@ -253,6 +255,13 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Applies `change` to the active workspace and resizes as it asks.
+    fn change(&mut self, effects: &mut Vec<Effect>, change: fn(&mut Workspace) -> bool) {
+        self.resize(effects, |workspaces| {
+            workspaces.change(change);
+        });
     }
 
     /// Makes the focused pane `cells` larger with `adjust`, or smaller if
@@ -467,11 +476,11 @@ impl State {
         self.workspaces.active().pane_at(mouse.col, mouse.row)
     }
 
-    /// Where `pane` is, if it is in the active workspace.
+    /// Where `pane` is, if it is on screen.
     fn placement(&self, pane: PaneId) -> Option<Placement> {
         self.workspaces
             .active()
-            .panes()
+            .visible()
             .find(|placement| placement.pane == pane)
     }
 
@@ -529,6 +538,7 @@ impl State {
                 },
                 mode,
                 help_key: self.help_key.clone(),
+                zoomed: self.workspaces.active().is_zoomed(),
             }
         });
         scene.prompt = self.keys.prompt().map(String::from);
@@ -1109,6 +1119,78 @@ mod tests {
             let (state, effects) = after(b"\x02d");
             assert_eq!(effects, [Effect::Detach]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(0)));
+        }
+    }
+
+    mod zoom {
+        use super::*;
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        /// Two panes side by side, the right one focused.
+        fn split() -> State {
+            let (mut state, _) = State::new(VIEW, settings());
+            read(&mut state, b"\x02s");
+            state
+        }
+
+        fn resize(pane: u64, size: Size) -> Effect {
+            Effect::Resize {
+                pane: PaneId(pane),
+                size,
+            }
+        }
+
+        fn shown(state: &State) -> Vec<PaneId> {
+            state.scene.panes.iter().map(|at| at.pane).collect()
+        }
+
+        #[test]
+        fn zoom_resizes_only_the_focused_pane_and_back() {
+            let mut state = split();
+            let effects = read(&mut state, b"\x02z");
+            assert_eq!(
+                effects,
+                [resize(1, VIEW), Effect::Draw(state.scene.clone())]
+            );
+            assert_eq!(shown(&state), [PaneId(1)]);
+            let effects = read(&mut state, b"\x02z");
+            assert_eq!(
+                effects,
+                [resize(1, HALF), Effect::Draw(state.scene.clone())]
+            );
+            assert_eq!(shown(&state), [PaneId(0), PaneId(1)]);
+        }
+
+        #[test]
+        fn moving_the_focus_ends_the_zoom() {
+            let mut state = split();
+            read(&mut state, b"\x02z");
+            let effects = read(&mut state, b"\x02h");
+            assert_eq!(
+                effects,
+                [resize(1, HALF), Effect::Draw(state.scene.clone())]
+            );
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(0)));
+            assert_eq!(shown(&state), [PaneId(0), PaneId(1)]);
+        }
+
+        #[test]
+        fn one_pane_does_not_zoom() {
+            let (mut state, _) = State::new(VIEW, settings());
+            assert_eq!(read(&mut state, b"\x02z"), []);
+        }
+
+        #[test]
+        fn a_click_while_zoomed_keeps_the_focus() {
+            let mut state = split();
+            read(&mut state, b"\x02z");
+            // Where the left pane is when the splits show.
+            assert_eq!(read(&mut state, b"\x1b[<0;6;1M\x1b[<0;6;1m"), []);
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
+            assert!(state.workspaces.active().is_zoomed());
         }
     }
 

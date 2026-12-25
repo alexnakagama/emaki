@@ -9,11 +9,12 @@ use crate::term::Scroll;
 const ESC: u8 = 0x1b;
 
 /// Commands that are named without a number.
-const NAMES: [(&str, Command); 20] = [
+const NAMES: [(&str, Command); 21] = [
     ("open", Command::Open),
     ("open-right", Command::OpenRight),
     ("open-below", Command::OpenBelow),
     ("close", Command::Close),
+    ("zoom", Command::Zoom),
     ("focus-left", Command::FocusLeft),
     ("focus-right", Command::FocusRight),
     ("focus-up", Command::FocusUp),
@@ -52,6 +53,7 @@ const HELP: [Group; 3] = [
                 "open right / below",
             ),
             (&[Command::Close], "close"),
+            (&[Command::Zoom], "zoom"),
             (
                 &[Command::FocusLeft, Command::FocusRight],
                 "focus left / right",
@@ -92,7 +94,7 @@ const HELP: [Group; 3] = [
 ];
 
 /// The hints shown after the prefix: the commands whose keys each one names.
-const HINTS: [(&[Command], &str); 8] = [
+const HINTS: [(&[Command], &str); 9] = [
     (&[Command::Open], "new"),
     (&[Command::OpenRight, Command::OpenBelow], "split"),
     (&[Command::Close], "close"),
@@ -105,6 +107,7 @@ const HINTS: [(&[Command], &str); 8] = [
         ],
         "focus",
     ),
+    (&[Command::Zoom], "zoom"),
     (&[Command::Scroll(Scroll::Start)], "scroll"),
     (&[Command::WorkspaceUp, Command::WorkspaceDown], "workspace"),
     (&[Command::Detach], "detach"),
@@ -236,6 +239,8 @@ pub enum Command {
     OpenRight,
     OpenBelow,
     Close,
+    /// Makes the focused pane fill its workspace, or brings the splits back.
+    Zoom,
     FocusLeft,
     FocusRight,
     FocusUp,
@@ -267,6 +272,7 @@ impl Command {
                 | Command::OpenRight
                 | Command::OpenBelow
                 | Command::Close
+                | Command::Zoom
                 | Command::Workspace(_)
                 | Command::Detach
                 | Command::Scroll(_)
@@ -443,6 +449,7 @@ fn defaults() -> BTreeMap<Key, Command> {
         ('s', Command::OpenRight),
         ('v', Command::OpenBelow),
         ('x', Command::Close),
+        ('z', Command::Zoom),
         ('h', Command::FocusLeft),
         ('l', Command::FocusRight),
         ('k', Command::FocusUp),
@@ -633,6 +640,7 @@ mod tests {
                 "s v split",
                 "x close",
                 "h j k l focus",
+                "z zoom",
                 "[ scroll",
                 "K J workspace",
                 "d detach",
