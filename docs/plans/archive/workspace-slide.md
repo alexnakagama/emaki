@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Vertical workspace slide
 **Goal:** Switching workspaces slides the panes up or down, so "above / below" is what the user sees. Bar, help and prompt stay still.
 **ADR:** new 0027 (task 6). Reuses the timing of [0016](../../decisions/0016-animation.md); amends [0013](../../decisions/0013-workspaces.md).

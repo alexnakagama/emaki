@@ -1,6 +1,7 @@
 # 0016: Animation
 
-Status: superseded by [0024](0024-split-tree.md) (2026-12-25)
+Status: superseded by [0024](0024-split-tree.md) (2026-12-25); its timing is reused by
+[0027](0027-workspace-slide.md)
 
 **Context.** When the view moved along the strip, the screen jumped, which hides where the
 columns went. A slide must be optional, must not delay input, and must skip steps for a

@@ -14,10 +14,22 @@ use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Size, Snapshot
 const VERTICAL: char = '│';
 const HORIZONTAL: char = '─';
 
-/// Draws `scene` into `into`, reusing its buffers. A pane without a snapshot is
-/// blank, as is any part of a placement its snapshot does not reach. Panes
-/// without the focus are dimmed; `theme` colours what is drawn around them.
+/// Draws `scene` into `into`, reusing its buffers: the pane area, then what
+/// lies over it.
 pub fn compose<'a>(
+    scene: &Scene,
+    snapshot: impl Fn(PaneId) -> Option<&'a Snapshot>,
+    theme: &Theme,
+    into: &mut Frame,
+) {
+    draw_area(scene, snapshot, theme, into);
+    draw_overlays(scene, theme, into);
+}
+
+/// Draws the panes, borders and hint into a frame of the view's size. A pane
+/// without a snapshot is blank, as is any part of a placement its snapshot does
+/// not reach. Panes without the focus are dimmed; `theme` colours the borders.
+pub(super) fn draw_area<'a>(
     scene: &Scene,
     snapshot: impl Fn(PaneId) -> Option<&'a Snapshot>,
     theme: &Theme,
@@ -36,6 +48,11 @@ pub fn compose<'a>(
     }
     draw_lines(scene, theme, into);
     draw_hint(&scene.hint, into);
+}
+
+/// Draws the help, status bar and search prompt over the pane area. The bar
+/// adds a row to the frame.
+pub(super) fn draw_overlays(scene: &Scene, theme: &Theme, into: &mut Frame) {
     if let Some(help) = &scene.help {
         draw_help(help, theme.accent, into);
     }

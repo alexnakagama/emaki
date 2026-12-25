@@ -1,11 +1,14 @@
 //! Keeps what the next frame is drawn from, and draws it: the scene, the panes
 //! and what the client was last sent. Panes are copied only when in view and
-//! changed.
+//! changed. It slides the panes when the workspace changes.
 
 use std::collections::HashMap;
 use std::mem;
+use std::time::{Duration, Instant};
 
-use super::{Frame, Scene, Theme, compose, diff};
+use super::compose::{draw_area, draw_overlays};
+use super::slide::{Slide, blend};
+use super::{Frame, Scene, Theme, diff};
 use crate::layout::PaneId;
 use crate::term::{Screen, Scroll, Size, Snapshot};
 
@@ -22,18 +25,29 @@ pub struct Painter {
     /// Whether frames ask the client's terminal to report the mouse.
     mouse: bool,
     theme: Theme,
+    /// How long a slide takes; zero means none.
+    animation: Duration,
+    slide: Option<Slide>,
+    /// What the slide is leaving: the pane area as it was last on screen.
+    leaving: Frame,
+    /// The id of the workspace painted last, and its pane area as shown, without
+    /// what lies over it. `None` until the client has a frame.
+    painted: Option<u64>,
+    area: Frame,
     panes: HashMap<PaneId, Pane>,
     /// The frame the client's terminal shows.
     shown: Option<Frame>,
     /// Buffers for the next frame.
     spare: Frame,
+    blended: Frame,
 }
 
 impl Painter {
-    pub fn new(mouse: bool, theme: Theme) -> Self {
+    pub fn new(mouse: bool, theme: Theme, animation: Duration) -> Self {
         Self {
             mouse,
             theme,
+            animation,
             ..Self::default()
         }
     }
@@ -87,13 +101,20 @@ impl Painter {
         self.scene = scene;
     }
 
-    /// Makes the next frame a full one.
-    pub fn forget_frame(&mut self) {
-        self.shown = None;
+    /// Whether the next frame may differ with nothing else changing.
+    pub fn sliding(&self) -> bool {
+        self.slide.is_some()
     }
 
-    /// Appends what brings the client's terminal up to date.
-    pub fn paint(&mut self, out: &mut Vec<u8>) {
+    /// Makes the next frame a full one, with no slide left over.
+    pub fn forget_frame(&mut self) {
+        self.shown = None;
+        self.slide = None;
+        self.painted = None;
+    }
+
+    /// Appends what brings the client's terminal up to date at `now`.
+    pub fn paint(&mut self, now: Instant, out: &mut Vec<u8>) {
         let Size { cols, rows } = self.scene.view;
         let in_view = self.scene.panes.iter();
         for placed in in_view.filter(|placed| placed.overlaps(cols, rows)) {
@@ -104,12 +125,14 @@ impl Painter {
                 pane.stale = false;
             }
         }
-        compose(
+        draw_area(
             &self.scene,
             |pane| self.panes.get(&pane).map(|pane| &pane.snapshot),
             &self.theme,
             &mut self.spare,
         );
+        self.slide_area(now);
+        draw_overlays(&self.scene, &self.theme, &mut self.spare);
         let modes = self
             .scene
             .panes
@@ -125,6 +148,33 @@ impl Painter {
         let previous = self.shown.replace(mem::take(&mut self.spare));
         self.spare = previous.unwrap_or_default();
     }
+
+    /// Takes the new pane area in `spare` and turns it into what the slide shows
+    /// at `now`, starting one if the workspace changed.
+    fn slide_area(&mut self, now: Instant) {
+        let workspace = self.scene.workspace;
+        if let Some(painted) = self.painted.replace(workspace)
+            && painted != workspace
+        {
+            // Ids increase downwards, so a higher one arrives from below.
+            let rows = i32::from(self.spare.size.rows);
+            let from = if workspace > painted { rows } else { -rows };
+            mem::swap(&mut self.leaving, &mut self.area);
+            self.slide = Slide::new(from, now, self.animation);
+        }
+        if let Some(slide) = self.slide {
+            match slide.offset(now) {
+                // A view of another size ends it.
+                Some(offset) if self.leaving.size == self.spare.size => {
+                    blend(&self.leaving, &self.spare, offset, &mut self.blended);
+                    mem::swap(&mut self.spare, &mut self.blended);
+                }
+                _ => self.slide = None,
+            }
+        }
+        self.area.size = self.spare.size;
+        self.area.cells.clone_from(&self.spare.cells);
+    }
 }
 
 #[cfg(test)]
@@ -133,11 +183,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::layout::Workspace;
+    use crate::layout::{Workspace, Workspaces};
+    use crate::server::render::{Bar, BarMode};
     use crate::term::testing::Host;
     use crate::term::{Cell, Cursor};
 
     const VIEW: Size = Size { cols: 20, rows: 2 };
+    const MS: Duration = Duration::from_millis(1);
 
     /// Fills the screen with a letter and counts the copies. The letter is `x`
     /// in the first copy and `y` afterwards.
@@ -217,7 +269,7 @@ mod tests {
 
         fn paint(&mut self) -> Vec<u8> {
             let mut out = Vec::new();
-            self.painter.paint(&mut out);
+            self.painter.paint(Instant::now(), &mut out);
             out
         }
 
@@ -287,7 +339,7 @@ mod tests {
         let mut show = |painter: &mut Painter, ws: &Workspace| {
             painter.set_scene(Scene::from(ws));
             let mut out = Vec::new();
-            painter.paint(&mut out);
+            painter.paint(Instant::now(), &mut out);
             host.feed(&out);
             let modes = host.snapshot().modes;
             (modes.app_cursor, modes.app_keypad, modes.bracketed_paste)
@@ -307,7 +359,7 @@ mod tests {
         show(&mut painter, &ws);
         painter.forget_frame();
         let mut out = Vec::new();
-        painter.paint(&mut out);
+        painter.paint(Instant::now(), &mut out);
         let mut fresh = Host::new(VIEW);
         fresh.feed(&out);
         let modes = fresh.snapshot().modes;
@@ -317,9 +369,9 @@ mod tests {
     #[test]
     fn frames_ask_for_the_mouse_only_if_set() {
         for mouse in [false, true] {
-            let mut painter = Painter::new(mouse, Theme::default());
+            let mut painter = Painter::new(mouse, Theme::default(), Duration::ZERO);
             let mut out = Vec::new();
-            painter.paint(&mut out);
+            painter.paint(Instant::now(), &mut out);
             let on = out.windows(8).any(|bytes| bytes == b"\x1b[?1002h");
             assert_eq!(on, mouse);
         }
@@ -361,5 +413,213 @@ mod tests {
         assert!(!rig.painter.dirty(PaneId(1)));
         rig.paint();
         assert_eq!(rig.copies(), [1, 0, 0]);
+    }
+
+    /// Fills a pane of any size with one letter, and shows a cursor.
+    struct Letter(char);
+
+    impl Screen for Letter {
+        fn snapshot(&mut self, into: &mut Snapshot) {
+            let cell = Cell {
+                ch: self.0,
+                ..Cell::default()
+            };
+            into.size = VIEW4;
+            into.cells.clear();
+            into.cells.resize(20 * 4, cell);
+            into.cursor = Some(Cursor { col: 0, row: 0 });
+        }
+
+        fn resize(&mut self, _: Size) {}
+
+        fn scroll(&mut self, _: Scroll) {}
+
+        fn search(&mut self, _: &str) {}
+    }
+
+    const VIEW4: Size = Size { cols: 20, rows: 4 };
+
+    /// Workspaces of one pane each, full of `a`, `b` and `c` from the top, the
+    /// first shown, with a bar. Slides take 100 ms.
+    struct Stack {
+        painter: Painter,
+        all: Workspaces,
+        host: Host,
+    }
+
+    impl Stack {
+        fn new() -> Self {
+            let mut all = Workspaces::new(VIEW4.cols, VIEW4.rows);
+            let mut painter = Painter::new(false, Theme::default(), 100 * MS);
+            for (id, letter) in ['a', 'b', 'c'].into_iter().enumerate() {
+                if id > 0 {
+                    assert!(all.switch_down());
+                }
+                let pane = PaneId(id as _);
+                all.change(|ws| ws.open(pane));
+                painter.open(pane, Box::new(Letter(letter)));
+            }
+            assert!(all.switch_to(0));
+            let mut stack = Self {
+                painter,
+                all,
+                host: Host::new(Size { cols: 20, rows: 5 }),
+            };
+            stack.set_scene();
+            stack
+        }
+
+        fn set_scene(&mut self) {
+            let mut scene = Scene::from(self.all.active());
+            scene.bar = Some(Bar {
+                session: None,
+                workspaces: 3,
+                active: self.all.position().0,
+                panes: Vec::new(),
+                hints: Vec::new(),
+                mode: BarMode::Normal,
+                help_key: None,
+            });
+            self.painter.set_scene(scene);
+        }
+
+        fn switch_to(&mut self, at: usize) {
+            assert!(self.all.switch_to(at));
+            self.set_scene();
+        }
+
+        /// The first letter of each row of the pane area, after painting.
+        fn paint(&mut self, now: Instant) -> String {
+            let mut out = Vec::new();
+            self.painter.paint(now, &mut out);
+            self.host.feed(&out);
+            let cells = self.host.snapshot().cells;
+            cells.chunks(20).take(4).map(|row| row[0].ch).collect()
+        }
+
+        fn cursor(&mut self) -> Option<Cursor> {
+            self.host.snapshot().cursor
+        }
+
+        fn bar(&mut self) -> Vec<Cell> {
+            self.host.snapshot().cells.split_off(20 * 4)
+        }
+    }
+
+    #[test]
+    fn slides_down_to_a_lower_workspace_and_up_to_a_higher() {
+        let mut stack = Stack::new();
+        let start = Instant::now();
+        assert_eq!(stack.paint(start), "aaaa");
+        assert!(!stack.painter.sliding());
+
+        stack.switch_to(1);
+        assert_eq!(stack.paint(start), "aaaa");
+        assert!(stack.painter.sliding());
+        // An eighth of the way is left at half of the time.
+        assert_eq!(stack.paint(start + 50 * MS), "abbb");
+        assert_eq!(stack.paint(start + 100 * MS), "bbbb");
+        assert!(!stack.painter.sliding());
+
+        let start = start + 200 * MS;
+        stack.switch_to(0);
+        assert_eq!(stack.paint(start), "bbbb");
+        assert_eq!(stack.paint(start + 50 * MS), "aaab");
+        assert_eq!(stack.paint(start + 100 * MS), "aaaa");
+    }
+
+    #[test]
+    fn the_bar_stays_and_the_cursor_hides_until_the_end() {
+        let mut stack = Stack::new();
+        let start = Instant::now();
+        stack.paint(start);
+        assert!(stack.cursor().is_some());
+
+        stack.switch_to(1);
+        stack.paint(start);
+        assert_eq!(stack.cursor(), None);
+        let bar = stack.bar();
+        stack.paint(start + 50 * MS);
+        assert_eq!(stack.bar(), bar);
+        assert_eq!(stack.cursor(), None);
+
+        stack.paint(start + 100 * MS);
+        assert_eq!(stack.bar(), bar);
+        assert!(stack.cursor().is_some());
+    }
+
+    #[test]
+    fn a_switch_undone_before_a_paint_does_not_slide() {
+        let mut stack = Stack::new();
+        let start = Instant::now();
+        stack.paint(start);
+        stack.switch_to(1);
+        stack.switch_to(0);
+        assert_eq!(stack.paint(start), "aaaa");
+        assert!(!stack.painter.sliding());
+    }
+
+    #[test]
+    fn a_switch_midway_starts_from_what_is_shown() {
+        let mut stack = Stack::new();
+        let start = Instant::now();
+        stack.paint(start);
+        stack.switch_to(1);
+        stack.paint(start);
+        assert_eq!(stack.paint(start + 20 * MS), "aabb");
+
+        stack.switch_to(2);
+        assert_eq!(stack.paint(start + 20 * MS), "aabb");
+        assert_eq!(stack.paint(start + 70 * MS), "bccc");
+        assert_eq!(stack.paint(start + 120 * MS), "cccc");
+    }
+
+    #[test]
+    fn a_new_view_size_jumps() {
+        let mut stack = Stack::new();
+        let start = Instant::now();
+        stack.paint(start);
+        stack.switch_to(1);
+        stack.paint(start);
+
+        stack.all.set_view(20, 3);
+        stack.set_scene();
+        stack.paint(start + 10 * MS);
+        assert!(!stack.painter.sliding());
+
+        // Nor does a switch that comes with one.
+        stack.all.set_view(20, 4);
+        stack.switch_to(0);
+        assert_eq!(stack.paint(start + 20 * MS), "aaaa");
+        assert!(!stack.painter.sliding());
+    }
+
+    #[test]
+    fn a_forgotten_frame_jumps() {
+        let mut stack = Stack::new();
+        let start = Instant::now();
+        stack.paint(start);
+        stack.switch_to(1);
+        stack.paint(start);
+        stack.painter.forget_frame();
+        assert!(!stack.painter.sliding());
+        assert_eq!(stack.paint(start), "bbbb");
+
+        // A switch made with no frame to leave from does not slide either.
+        stack.painter.forget_frame();
+        stack.switch_to(2);
+        assert_eq!(stack.paint(start), "cccc");
+        assert!(!stack.painter.sliding());
+    }
+
+    #[test]
+    fn no_animation_jumps() {
+        let mut stack = Stack::new();
+        stack.painter.animation = Duration::ZERO;
+        let start = Instant::now();
+        stack.paint(start);
+        stack.switch_to(1);
+        assert_eq!(stack.paint(start), "bbbb");
+        assert!(!stack.painter.sliding());
     }
 }

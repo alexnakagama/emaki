@@ -2,7 +2,7 @@
 //! the client everything it gets.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -142,7 +142,7 @@ impl Worker {
             return;
         };
         let mut bytes = Vec::new();
-        self.painter.paint(&mut bytes);
+        self.painter.paint(now, &mut bytes);
         if let Some(text) = self.copied.take() {
             // OSC 52: set the clipboard of the client's terminal.
             bytes.extend_from_slice(b"\x1b]52;c;");
@@ -154,15 +154,24 @@ impl Worker {
             self.client = None;
         }
         self.pacer.drawn(now, sent);
+        if self.painter.sliding() {
+            self.pacer.request();
+        }
     }
 }
 
 /// Handles messages and draws until told to exit, or until no one can send.
 /// `mouse` is whether the client's terminal is asked to report the mouse, and
-/// `theme` colours what is drawn around the panes.
-pub(in crate::server) fn run(messages: Receiver<RenderMsg>, mouse: bool, theme: Theme) {
+/// `theme` colours what is drawn around the panes. `animation` is how long a
+/// switch of workspace takes to slide; zero means it jumps.
+pub(in crate::server) fn run(
+    messages: Receiver<RenderMsg>,
+    mouse: bool,
+    theme: Theme,
+    animation: Duration,
+) {
     let mut worker = Worker {
-        painter: Painter::new(mouse, theme),
+        painter: Painter::new(mouse, theme, animation),
         ..Worker::default()
     };
     loop {
@@ -200,10 +209,10 @@ pub(in crate::server) fn run(messages: Receiver<RenderMsg>, mouse: bool, theme: 
 mod tests {
     use std::sync::mpsc::channel;
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
 
     use super::*;
-    use crate::layout::Workspace;
+    use crate::layout::{Workspace, Workspaces};
+    use crate::term::testing::Host;
     use crate::term::{Cell, Snapshot};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -250,9 +259,13 @@ mod tests {
     impl Rig {
         /// A running thread with one pane in view.
         fn new() -> Self {
+            Self::sliding(Duration::ZERO)
+        }
+
+        fn sliding(animation: Duration) -> Self {
             let (render, messages) = channel();
             let (letters, fake) = channel();
-            let thread = thread::spawn(move || run(messages, true, Theme::default()));
+            let thread = thread::spawn(move || run(messages, true, Theme::default(), animation));
             let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
             ws.open(PANE);
             let screen = Fake {
@@ -417,5 +430,59 @@ mod tests {
         drop(rig.attach(1));
         let client = rig.attach(2);
         assert!(frame(&client).contains("aaaaaaaaa"));
+    }
+
+    /// Attaches, then switches up to a workspace whose pane has no screen, so
+    /// is blank. Returns the client and its terminal as it was before.
+    fn start_slide(rig: &Rig) -> (Receiver<ToClient>, Host) {
+        let view = Size { cols: 20, rows: 4 };
+        let mut all = Workspaces::new(view.cols, view.rows);
+        all.change(|ws| ws.open(PaneId(1)));
+        assert!(all.switch_down());
+        all.change(|ws| ws.open(PANE));
+        rig.send(RenderMsg::Scene(Box::new(Scene::from(all.active()))));
+        let client = rig.attach(1);
+        let mut host = Host::new(view);
+        host.feed(frame(&client).as_bytes());
+
+        assert!(all.switch_up());
+        rig.send(RenderMsg::Scene(Box::new(Scene::from(all.active()))));
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        (client, host)
+    }
+
+    /// Whether nothing of the pane slid away is left on screen.
+    fn is_blank(host: &mut Host) -> bool {
+        let cells = host.snapshot().cells;
+        cells.iter().all(|cell| cell.ch != 'a')
+    }
+
+    #[test]
+    fn draws_until_the_slide_ends_and_then_stops() {
+        let rig = Rig::sliding(Duration::from_millis(200));
+        let (client, mut host) = start_slide(&rig);
+        let mut frames = 0;
+        while let Ok(ToClient::Frame(bytes)) = client.recv_timeout(QUIET) {
+            host.feed(&bytes);
+            frames += 1;
+            rig.send(RenderMsg::Ack(ClientId(1)));
+        }
+        assert!(frames > 1, "{frames}");
+        assert!(is_blank(&mut host));
+    }
+
+    #[test]
+    fn a_late_ack_skips_to_the_end() {
+        let duration = Duration::from_millis(500);
+        let rig = Rig::sliding(duration);
+        let (client, mut host) = start_slide(&rig);
+        host.feed(frame(&client).as_bytes());
+        assert!(!is_blank(&mut host));
+        thread::sleep(2 * duration);
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        host.feed(frame(&client).as_bytes());
+        assert!(is_blank(&mut host));
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        assert_eq!(client.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
     }
 }

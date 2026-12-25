@@ -4,6 +4,7 @@ use super::{PaneId, Placement, Workspace};
 
 /// The last workspace is always empty, and no other one is unless it is the
 /// active one. Removing a workspace above the active one keeps it active.
+/// Ids increase strictly from top to bottom.
 #[derive(Debug, Clone)]
 pub struct Workspaces {
     /// From top to bottom; never empty.
@@ -377,6 +378,8 @@ mod tests {
         }
         let view = after.active().view();
         assert!(after.list.iter().all(|ws| ws.view() == view), "{history:?}");
+        let ascending = after.list.windows(2).all(|w| w[0].id() < w[1].id());
+        assert!(ascending, "{history:?}");
 
         let ids = |workspaces: &Workspaces| {
             sizes(workspaces)

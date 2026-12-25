@@ -9,6 +9,7 @@ mod hint;
 mod pacer;
 mod painter;
 mod prompt;
+mod slide;
 mod style;
 mod theme;
 mod worker;

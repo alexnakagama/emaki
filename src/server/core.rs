@@ -6,6 +6,7 @@ mod keys;
 mod mouse;
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint};
 use keys::{Action, Keys};
@@ -27,6 +28,8 @@ pub struct Settings {
     pub theme: Theme,
     /// Whether the bottom row shows the status bar.
     pub status_bar: bool,
+    /// How long switching workspaces slides. Zero jumps.
+    pub animation: Duration,
     /// The session's name, shown in the bar. `None` for the default one.
     pub session: Option<String>,
 }
@@ -39,6 +42,7 @@ impl Default for Settings {
             mouse: true,
             theme: Theme::default(),
             status_bar: true,
+            animation: Duration::from_millis(150),
             session: None,
         }
     }

@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
@@ -19,6 +20,9 @@ const SCROLLBACK: usize = 10_000;
 
 /// The most lines of history that can be asked for.
 const MAX_SCROLLBACK: usize = 1_000_000;
+
+/// The longest slide that can be asked for, in milliseconds.
+const MAX_ANIMATION: u64 = 1000;
 
 /// The terminal's first eight colours, by index. `bright-` names the next eight.
 const COLORS: [&str; 8] = [
@@ -124,6 +128,9 @@ fn parse(text: &str) -> Result<Config, String> {
             mouse: file.mouse.unwrap_or(defaults.settings.mouse),
             theme,
             status_bar: file.status_bar.unwrap_or(defaults.settings.status_bar),
+            animation: file
+                .animation
+                .map_or(defaults.settings.animation, |time| time.0),
             // Not the file's to choose: the server is started with it.
             session: None,
         },
@@ -172,6 +179,7 @@ struct File {
     mouse: Option<bool>,
     accent: Option<ThemeColor>,
     status_bar: Option<bool>,
+    animation: Option<Animation>,
     #[serde(default)]
     theme: ThemeTable,
     #[serde(default)]
@@ -238,6 +246,20 @@ impl<'de> Deserialize<'de> for Step {
         match u8::deserialize(deserializer)? {
             0 => Err(de::Error::custom("resize-step is 1 to 255")),
             step => Ok(Step(step)),
+        }
+    }
+}
+
+/// How long a slide takes, written in milliseconds.
+struct Animation(Duration);
+
+impl<'de> Deserialize<'de> for Animation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u64::deserialize(deserializer)? {
+            ms @ ..=MAX_ANIMATION => Ok(Animation(Duration::from_millis(ms))),
+            _ => Err(de::Error::custom(format!(
+                "animation is 0 to {MAX_ANIMATION} milliseconds"
+            ))),
         }
     }
 }
@@ -319,6 +341,7 @@ mod tests {
             mouse = false
             accent = "bright-blue"
             status-bar = false
+            animation = 0
             [keys]
             n = "open"
             c = "none"
@@ -340,6 +363,7 @@ mod tests {
                 ..Theme::default()
             },
             status_bar: false,
+            animation: Duration::ZERO,
             session: None,
         };
         assert_eq!(config.settings, expected);
@@ -428,7 +452,7 @@ mod tests {
             ("\nscrollback = 1000001", 2, "at most 1000000"),
             ("\nresize-step = 0", 2, "1 to 255"),
             ("\nresize-step = 256", 2, "256"),
-            ("\nanimation = 0", 2, "unknown field `animation`"),
+            ("\nanimation = 1001", 2, "0 to 1000 milliseconds"),
             ("\nshell = []", 2, "needs a program"),
             ("\naccent = \"orange\"", 2, "unknown colour `orange`"),
             ("\naccent = \"bright-\"", 2, "unknown colour `bright-`"),

@@ -78,6 +78,7 @@ shell = ["bash", "-l"]      # program and arguments; default is your shell
 resize-step = 10            # cells, 1 to 255; default 5
 mouse = false               # default true
 status-bar = false          # default true
+animation = 150             # ms a workspace switch slides, 0 to 1000; 0 jumps
 
 [keys]                      # merged over the default keys
 n = "open"
@@ -195,9 +196,11 @@ Composing and diffing in `server::render` are pure
   ([ADR 0019](decisions/0019-mouse.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
-and sends the client its frames. Copied text goes out with the next one, as OSC 52
-([ADR 0017](decisions/0017-select-and-copy.md)). The next frame waits for the client's ack
-([ADR 0010](decisions/0010-server-runtime.md)).
+and sends the client its frames. When the workspace changes, it slides the pane area up or
+down, leaving the bar, help and prompt still
+([ADR 0027](decisions/0027-workspace-slide.md)). Copied text goes out with the next frame,
+as OSC 52 ([ADR 0017](decisions/0017-select-and-copy.md)). The next frame waits for the
+client's ack ([ADR 0010](decisions/0010-server-runtime.md)).
 
 ## Modules
 
