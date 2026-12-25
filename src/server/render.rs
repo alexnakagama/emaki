@@ -80,6 +80,10 @@ pub struct Frame {
     pub cells: Vec<Cell>,
     /// `None` while the cursor is hidden.
     pub cursor: Option<Cursor>,
+    /// Whether the focused pane asked for application cursor keys.
+    pub app_cursor: bool,
+    /// Whether it asked for an application keypad.
+    pub app_keypad: bool,
 }
 
 impl Frame {
@@ -90,6 +94,8 @@ impl Frame {
             size,
             cells: vec![Cell::default(); len],
             cursor: None,
+            app_cursor: false,
+            app_keypad: false,
         }
     }
 }

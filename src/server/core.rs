@@ -11,7 +11,7 @@ use keys::{Action, Keys};
 
 use crate::layout::{PaneId, Width, Workspace, Workspaces};
 use crate::server::render::Scene;
-use crate::term::{Scroll, Size};
+use crate::term::{Paste, Scroll, Size};
 
 /// What the user can choose about a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +41,8 @@ impl Default for Settings {
 pub enum Event {
     /// Bytes read from the client's terminal.
     Input(Vec<u8>),
+    /// A client took over, with a terminal of this size.
+    Attach(Size),
     /// The client's terminal has this size now.
     Resize(Size),
     /// The pane's program ended, or could not be started.
@@ -57,6 +59,11 @@ pub enum Effect {
     Write {
         pane: PaneId,
         bytes: Vec<u8>,
+    },
+    /// Sends a piece of pasted text, which the pane may have to mark.
+    Paste {
+        pane: PaneId,
+        part: Paste,
     },
     Resize {
         pane: PaneId,
@@ -180,6 +187,13 @@ impl State {
         }
     }
 
+    /// Fits the session to a client of this size.
+    fn set_view(&mut self, effects: &mut Vec<Effect>, size: Size) {
+        self.resize(effects, |workspaces| {
+            workspaces.set_view(size.cols, size.rows);
+        });
+    }
+
     /// Applies `change` and resizes the panes it gave another size.
     fn resize(&mut self, effects: &mut Vec<Effect>, change: impl FnOnce(&mut Workspaces)) {
         let before: Vec<_> = sizes(&self.workspaces).collect();
@@ -232,6 +246,11 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                         }
                     }
                     Action::Run(command) => state.run(&mut effects, command),
+                    Action::Paste(part) => {
+                        if let Some(pane) = state.workspaces.active().focused() {
+                            effects.push(Effect::Paste { pane, part });
+                        }
+                    }
                 }
                 // Nothing is left to act on after `Exit`.
                 if state.workspaces.is_empty() {
@@ -239,15 +258,23 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                 }
             }
         }
-        Event::Resize(size) => state.resize(&mut effects, |workspaces| {
-            workspaces.set_view(size.cols, size.rows);
-        }),
+        Event::Attach(size) => {
+            // The client before may have left in the middle of a paste.
+            if state.keys.end_paste()
+                && let Some(pane) = state.workspaces.active().focused()
+            {
+                let part = Paste::End;
+                effects.push(Effect::Paste { pane, part });
+            }
+            state.set_view(&mut effects, size);
+        }
+        Event::Resize(size) => state.set_view(&mut effects, size),
         Event::PaneExited(pane) => {
             let focused = state.workspaces.active().focused();
             state.close(&mut effects, pane);
             // Or the pane focused next would ignore typing.
             if state.workspaces.active().focused() != focused {
-                state.keys.stop_scrolling();
+                state.keys.focus_lost();
             }
         }
     }
@@ -290,6 +317,46 @@ mod tests {
                 bytes: b"ls\r".to_vec(),
             };
             assert_eq!(effects, [write]);
+        }
+
+        #[test]
+        fn a_paste_goes_to_the_focused_pane() {
+            let (mut state, _) = State::new(VIEW, Settings::default());
+            let effects = update(&mut state, Event::Input(b"\x1b[200~a\x1b[201~".to_vec()));
+            let parts = [Paste::Start, Paste::Text(b"a".to_vec()), Paste::End];
+            let wanted = parts.map(|part| Effect::Paste {
+                pane: PaneId(0),
+                part,
+            });
+            assert_eq!(effects, wanted);
+        }
+
+        #[test]
+        fn attaching_ends_a_paste_before_resizing() {
+            let (mut state, _) = State::new(VIEW, Settings::default());
+            update(&mut state, Event::Input(b"\x1b[200~a".to_vec()));
+            let size = Size {
+                cols: 100,
+                rows: 24,
+            };
+            let effects = update(&mut state, Event::Attach(size));
+            let end = Effect::Paste {
+                pane: PaneId(0),
+                part: Paste::End,
+            };
+            assert_eq!(effects[0], end);
+            assert!(matches!(effects[1], Effect::Resize { .. }));
+            // Only once.
+            assert_eq!(update(&mut state, Event::Attach(size)), []);
+        }
+
+        #[test]
+        fn a_paste_is_not_carried_to_the_next_pane() {
+            let (mut state, _) = State::new(VIEW, Settings::default());
+            update(&mut state, Event::Input(b"\x02c\x1b[200~a".to_vec()));
+            update(&mut state, Event::PaneExited(PaneId(1)));
+            let effects = update(&mut state, Event::Input(b"b\x1b[201~".to_vec()));
+            assert_eq!(effects, []);
         }
 
         #[test]
@@ -635,7 +702,7 @@ mod tests {
                     Effect::Spawn { pane, size } => {
                         assert_eq!(self.panes.insert(pane.0, *size), None, "{history:?}");
                     }
-                    Effect::Write { pane, .. } => {
+                    Effect::Write { pane, .. } | Effect::Paste { pane, .. } => {
                         assert!(self.panes.contains_key(&pane.0), "{history:?}");
                     }
                     Effect::Resize { pane, size } => {

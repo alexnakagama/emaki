@@ -196,7 +196,7 @@ impl Core {
         match message {
             CoreMsg::Attach(id, size, sender) => {
                 // Resized first, so the client's first frame has its size.
-                self.apply(Event::Resize(size))?;
+                self.apply(Event::Attach(size))?;
                 self.client = Some(id);
                 self.render(RenderMsg::Attach(id, sender))
             }
@@ -226,6 +226,11 @@ impl Core {
                 Effect::Write { pane, bytes } => {
                     if let Some(input) = self.panes.get(&pane) {
                         input.write(bytes);
+                    }
+                }
+                Effect::Paste { pane, part } => {
+                    if let Some(input) = self.panes.get_mut(&pane) {
+                        input.paste(part);
                     }
                 }
                 Effect::Resize { pane, size } => self.render(RenderMsg::Resize(pane, size))?,

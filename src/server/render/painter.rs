@@ -124,6 +124,17 @@ impl Painter {
             |pane| self.panes.get(&pane).map(|pane| &pane.snapshot),
             &mut self.spare,
         );
+        // From `scene`: a slide may have the focused pane out of `view`.
+        let modes = self
+            .scene
+            .panes
+            .iter()
+            .find(|placed| placed.focused)
+            .and_then(|placed| self.panes.get(&placed.pane))
+            .map(|pane| pane.snapshot.modes)
+            .unwrap_or_default();
+        self.spare.app_cursor = modes.app_cursor;
+        self.spare.app_keypad = modes.app_keypad;
         diff(self.shown.as_ref(), &self.spare, out);
         let previous = self.shown.replace(mem::take(&mut self.spare));
         self.spare = previous.unwrap_or_default();
@@ -168,6 +179,19 @@ mod tests {
         fn resize(&mut self, size: Size) {
             self.size = size;
         }
+
+        fn scroll(&mut self, _: Scroll) {}
+    }
+
+    /// A pane showing what a program wrote.
+    struct Fed(Host);
+
+    impl Screen for Fed {
+        fn snapshot(&mut self, into: &mut Snapshot) {
+            *into = self.0.snapshot();
+        }
+
+        fn resize(&mut self, _: Size) {}
 
         fn scroll(&mut self, _: Scroll) {}
     }
@@ -256,6 +280,49 @@ mod tests {
         let first = rig.paint();
         rig.painter.forget_frame();
         assert_eq!(rig.paint(), first);
+    }
+
+    #[test]
+    fn modes_follow_the_focused_pane() {
+        let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
+        let mut painter = Painter::default();
+        let modes = [&b"\x1b[?1h\x1b="[..], &b""[..]];
+        for (id, modes) in modes.into_iter().enumerate() {
+            let pane = PaneId(id as _);
+            ws.open(pane, Width::Half);
+            let mut program = Host::new(Size { cols: 9, rows: 2 });
+            program.feed(modes);
+            painter.open(pane, Box::new(Fed(program)));
+        }
+        let mut host = Host::new(VIEW);
+        let mut show = |painter: &mut Painter, ws: &Workspace| {
+            painter.set_scene(Scene::from(ws), Instant::now());
+            let mut out = Vec::new();
+            painter.paint(Instant::now(), &mut out);
+            host.feed(&out);
+            let modes = host.snapshot().modes;
+            (modes.app_cursor, modes.app_keypad, modes.bracketed_paste)
+        };
+        assert_eq!(show(&mut painter, &ws), (false, false, true));
+        ws.focus_left();
+        assert_eq!(show(&mut painter, &ws), (true, true, true));
+        ws.focus_right();
+        assert_eq!(show(&mut painter, &ws), (false, false, true));
+
+        let empty = Workspace::new(VIEW.cols, VIEW.rows);
+        ws.focus_left();
+        show(&mut painter, &ws);
+        assert_eq!(show(&mut painter, &empty), (false, false, true));
+
+        // A new client's terminal has none of them on.
+        show(&mut painter, &ws);
+        painter.forget_frame();
+        let mut out = Vec::new();
+        painter.paint(Instant::now(), &mut out);
+        let mut fresh = Host::new(VIEW);
+        fresh.feed(&out);
+        let modes = fresh.snapshot().modes;
+        assert!(modes.app_cursor && modes.app_keypad && modes.bracketed_paste);
     }
 
     #[test]

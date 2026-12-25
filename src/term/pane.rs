@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::tty::{self, Options, Shell};
@@ -10,12 +11,37 @@ use alacritty_terminal::tty::{self, Options, Shell};
 use super::listener::{Listener, OnEvent};
 use super::pty::PanePty;
 use super::screen::{self, PaneScreen};
-use super::{PaneEvent, PaneOptions, Size};
+use super::{PaneEvent, PaneOptions, Paste, Size};
 
 /// The handle that sends a pane its input. It never locks the terminal, so it
 /// belongs on the core thread. Dropping it closes the pane.
 pub struct PaneInput {
     sender: EventLoopSender,
+    bracketed: Arc<AtomicBool>,
+    /// How the current paste is sent, chosen at its start.
+    pasting: Pasting,
+}
+
+#[derive(Default)]
+struct Pasting {
+    bracketed: bool,
+    /// The last text ended in `\r`, so a `\n` next belongs to it.
+    after_cr: bool,
+}
+
+impl Pasting {
+    /// Ends lines as typing would, with `\r`.
+    fn returns(&mut self, mut text: Vec<u8>) -> Vec<u8> {
+        text.retain_mut(|byte| {
+            let after_cr = std::mem::replace(&mut self.after_cr, *byte == b'\r');
+            if *byte != b'\n' {
+                return true;
+            }
+            *byte = b'\r';
+            !after_cr
+        });
+        text
+    }
 }
 
 impl PaneInput {
@@ -26,6 +52,32 @@ impl PaneInput {
         if !bytes.is_empty() {
             // Fails only once the pane is gone, when no one is reading.
             let _ = self.sender.send(Msg::Input(bytes.into()));
+        }
+    }
+
+    /// Queues a piece of a paste: between markers if the program asked for
+    /// them, and otherwise as if typed.
+    pub fn paste(&mut self, part: Paste) {
+        match part {
+            Paste::Start => {
+                self.pasting = Pasting {
+                    bracketed: self.bracketed.load(Ordering::Acquire),
+                    after_cr: false,
+                };
+                if self.pasting.bracketed {
+                    self.write(*b"\x1b[200~");
+                }
+            }
+            Paste::Text(text) if self.pasting.bracketed => self.write(text),
+            Paste::Text(text) => {
+                let text = self.pasting.returns(text);
+                self.write(text);
+            }
+            Paste::End => {
+                if std::mem::take(&mut self.pasting).bracketed {
+                    self.write(*b"\x1b[201~");
+                }
+            }
         }
     }
 }
@@ -80,7 +132,12 @@ pub fn spawn(
     // child, and that must not happen on our thread.
     drop(event_loop.spawn());
 
-    Ok((PaneInput { sender }, screen))
+    let input = PaneInput {
+        sender,
+        bracketed: listener.bracketed(),
+        pasting: Pasting::default(),
+    };
+    Ok((input, screen))
 }
 
 #[cfg(test)]
@@ -152,6 +209,44 @@ mod tests {
         input.write("");
         input.write("hi\n");
         wait_for(&mut screen, "hi:xterm-256color:truecolor");
+    }
+
+    /// What the program reads from a paste, in hex. `modes` is printed first.
+    fn pasted(modes: &str, count: usize, parts: &[Paste], wanted: &str) {
+        let script = format!(
+            "stty raw -echo; printf '{modes}ready '; head -c {count} | od -An -tx1; sleep 60"
+        );
+        let (mut input, mut screen, _events) = start(&script);
+        wait_for(&mut screen, "ready");
+        for part in parts {
+            input.paste(part.clone());
+        }
+        wait_for(&mut screen, wanted);
+    }
+
+    fn text_part(text: &str) -> Paste {
+        Paste::Text(text.into())
+    }
+
+    #[test]
+    fn a_paste_is_marked_for_a_program_that_asked() {
+        let parts = [Paste::Start, text_part("a\n"), Paste::End];
+        let wanted = "1b 5b 32 30 30 7e 61 0a 1b 5b 32 30 31 7e";
+        pasted("\\033[?2004h", 14, &parts, wanted);
+    }
+
+    #[test]
+    fn an_unmarked_paste_ends_lines_with_returns() {
+        let parts = [
+            Paste::Start,
+            text_part("a\r"),
+            text_part("\nb\n\nc\r\n"),
+            Paste::End,
+            // Shows that nothing else was sent.
+            Paste::Start,
+            text_part("z"),
+        ];
+        pasted("", 8, &parts, "61 0d 62 0d 0d 63 0d 7a");
     }
 
     #[test]

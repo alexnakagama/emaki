@@ -34,7 +34,8 @@ Status: accepted (2026-12-24); line movement and the lack of copying superseded 
 - An arrow or page key split across two reads looks like `Esc`: it leaves the mode and the
   rest reaches the program. The same limit as in [ADR 0009](0009-core-behaviour.md).
 - Pasted text is read as keys: a `q` in it leaves the mode and the remainder reaches the
-  program. Fixing it needs bracketed paste, which ADR 0009 defers.
+  program. Fixing it needs bracketed paste, which ADR 0009 defers
+  (fixed by [0018](0018-host-modes.md)).
 - Once the history is full, a view at the very top drifts as its lines are dropped.
 - The alternate screen has no history; the mode works there and shows `[0/0]`.
 - The mode outlives the client: one that attaches after another was lost mid-scroll finds

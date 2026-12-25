@@ -18,6 +18,8 @@ pub(super) struct Listener {
     on_event: OnEvent,
     /// Set from a `Dirty` until the next snapshot, so a flood queues only one.
     dirty: Arc<AtomicBool>,
+    /// Whether the program asked for bracketed paste, as of the last snapshot.
+    bracketed: Arc<AtomicBool>,
     /// Empty until the event loop exists, which needs the listener first.
     sender: Arc<OnceLock<EventLoopSender>>,
 }
@@ -27,6 +29,7 @@ impl Listener {
         Self {
             on_event,
             dirty: Arc::default(),
+            bracketed: Arc::default(),
             sender: Arc::default(),
         }
     }
@@ -34,6 +37,11 @@ impl Listener {
     /// The flag to clear before reading the screen.
     pub(super) fn dirty(&self) -> Arc<AtomicBool> {
         self.dirty.clone()
+    }
+
+    /// The flag a snapshot refreshes and a paste reads.
+    pub(super) fn bracketed(&self) -> Arc<AtomicBool> {
+        self.bracketed.clone()
     }
 
     /// Where replies to the program are written.

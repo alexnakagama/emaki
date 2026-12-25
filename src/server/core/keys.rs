@@ -1,16 +1,23 @@
-//! Splits client input into bytes for the pane and commands after the prefix.
+//! Splits client input into bytes for the pane, commands after the prefix, and
+//! pasted text, in which there are no keys.
 //!
 //! A key split across reads is not reassembled, so that `Esc` needs no timer.
+//! The same goes for the marker that starts a paste. The one that ends it is
+//! reassembled, as it always follows.
 
 use super::bindings::{Bindings, Command, Key};
-use crate::term::Scroll;
+use crate::term::{Paste, Scroll};
 
 const ESC: u8 = 0x1b;
+/// What the host terminal puts around pasted text.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
     Send(Vec<u8>),
     Run(Command),
+    Paste(Paste),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,24 +30,99 @@ enum Mode {
     Scroll,
 }
 
-/// The prefix state, which lasts from one read to the next.
+/// Where the text of the current paste goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pasting {
+    Pane,
+    Nowhere,
+}
+
+/// The prefix and paste state, which lasts from one read to the next.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Keys {
     bindings: Bindings,
     mode: Mode,
+    /// `Some` from the start of a paste to its end.
+    pasting: Option<Pasting>,
+    /// What may be the start of the marker that ends the paste.
+    held: Vec<u8>,
 }
 
 impl Keys {
     pub(super) fn new(bindings: Bindings) -> Keys {
         Keys {
             bindings,
-            mode: Mode::default(),
+            ..Keys::default()
         }
     }
 
     /// What `input` asks for, in order. Adjacent bytes to send are merged.
-    pub(super) fn feed(&mut self, mut input: &[u8]) -> Vec<Action> {
+    pub(super) fn feed(&mut self, input: &[u8]) -> Vec<Action> {
         let mut actions = Vec::new();
+        let mut joined = std::mem::take(&mut self.held);
+        joined.extend_from_slice(input);
+        let mut input = joined.as_slice();
+        while !input.is_empty() {
+            if let Some(pasting) = self.pasting {
+                input = self.paste(&mut actions, pasting, input);
+            } else if let Some(at) = find(input, PASTE_START) {
+                self.keys(&mut actions, &input[..at]);
+                self.start_paste(&mut actions);
+                input = &input[at + PASTE_START.len()..];
+            } else {
+                self.keys(&mut actions, input);
+                break;
+            }
+        }
+        actions
+    }
+
+    fn start_paste(&mut self, actions: &mut Vec<Action>) {
+        // In scroll mode, as for unbound keys, nothing reaches the pane.
+        self.pasting = Some(if matches!(self.mode, Mode::Scroll) {
+            Pasting::Nowhere
+        } else {
+            self.mode = Mode::Normal;
+            actions.push(Action::Paste(Paste::Start));
+            Pasting::Pane
+        });
+    }
+
+    /// Takes pasted text from `input` and returns what follows the paste.
+    fn paste<'a>(
+        &mut self,
+        actions: &mut Vec<Action>,
+        pasting: Pasting,
+        input: &'a [u8],
+    ) -> &'a [u8] {
+        let end = find(input, PASTE_END);
+        let (text, rest) = match end {
+            Some(at) => (&input[..at], &input[at + PASTE_END.len()..]),
+            None => {
+                let partial = (1..PASTE_END.len())
+                    .rev()
+                    .find(|&len| input.ends_with(&PASTE_END[..len]));
+                let (text, held) = input.split_at(input.len() - partial.unwrap_or(0));
+                self.held = held.to_vec();
+                (text, &input[input.len()..])
+            }
+        };
+        if end.is_some() {
+            self.pasting = None;
+        }
+        if pasting == Pasting::Pane {
+            if !text.is_empty() {
+                actions.push(Action::Paste(Paste::Text(text.to_vec())));
+            }
+            if end.is_some() {
+                actions.push(Action::Paste(Paste::End));
+            }
+        }
+        rest
+    }
+
+    /// Reads `input`, which holds no paste, as keys.
+    fn keys(&mut self, actions: &mut Vec<Action>, mut input: &[u8]) {
         let prefix = self.bindings.prefix();
         while let Some(&first) = input.first() {
             let used = match self.mode {
@@ -51,17 +133,17 @@ impl Keys {
                 Mode::Normal => {
                     let end = input.iter().position(|&byte| byte == prefix);
                     let end = end.unwrap_or(input.len());
-                    send(&mut actions, &input[..end]);
+                    send(actions, &input[..end]);
                     end
                 }
                 Mode::Prefix if first == prefix => {
                     self.mode = Mode::Normal;
-                    send(&mut actions, &[prefix]);
+                    send(actions, &[prefix]);
                     1
                 }
                 Mode::Prefix => match self.binding(input) {
                     Some((command, used)) => {
-                        self.run(&mut actions, command);
+                        self.run(actions, command);
                         used
                     }
                     None => {
@@ -71,7 +153,7 @@ impl Keys {
                 },
                 Mode::Repeat => match self.binding(input) {
                     Some((command, used)) if command.repeats() => {
-                        self.run(&mut actions, command);
+                        self.run(actions, command);
                         used
                     }
                     // Read again as ordinary input.
@@ -87,7 +169,7 @@ impl Keys {
                 }
                 Mode::Scroll => match scroll_binding(input) {
                     Some((scroll, used)) => {
-                        self.run(&mut actions, Command::Scroll(scroll));
+                        self.run(actions, Command::Scroll(scroll));
                         used
                     }
                     None => key_len(input),
@@ -95,13 +177,23 @@ impl Keys {
             };
             input = &input[used..];
         }
-        actions
     }
 
-    /// Leaves scroll mode, for when the pane being read is no longer focused.
-    pub(super) fn stop_scrolling(&mut self) {
+    /// Forgets the current paste, for when no more of it will come. True if
+    /// the pane is owed its end.
+    pub(super) fn end_paste(&mut self) -> bool {
+        self.held.clear();
+        self.pasting.take() == Some(Pasting::Pane)
+    }
+
+    /// Leaves scroll mode and drops the rest of a paste, for when the pane they
+    /// were for is no longer focused.
+    pub(super) fn focus_lost(&mut self) {
         if matches!(self.mode, Mode::Scroll) {
             self.mode = Mode::Normal;
+        }
+        if self.pasting.is_some() {
+            self.pasting = Some(Pasting::Nowhere);
         }
     }
 
@@ -127,6 +219,13 @@ fn send(actions: &mut Vec<Action>, bytes: &[u8]) {
         Some(Action::Send(sent)) => sent.extend_from_slice(bytes),
         _ => actions.push(Action::Send(bytes.to_vec())),
     }
+}
+
+/// Where `marker` first appears in `input`.
+fn find(input: &[u8], marker: &[u8]) -> Option<usize> {
+    input
+        .windows(marker.len())
+        .position(|bytes| bytes == marker)
 }
 
 /// The step bound in scroll mode to the key at the start of `input`, and the key's length.
@@ -493,14 +592,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_scrolling_leaves_only_scroll_mode() {
+    fn losing_focus_leaves_only_scroll_mode() {
         let mut keys = Keys::default();
         keys.feed(b"\x02[");
-        keys.stop_scrolling();
+        keys.focus_lost();
         assert_eq!(keys.feed(b"k"), [sent(b"k")]);
 
         keys.feed(b"\x02");
-        keys.stop_scrolling();
+        keys.focus_lost();
         assert_eq!(keys.feed(b"c"), [Action::Run(Open)]);
     }
 
@@ -545,5 +644,108 @@ mod tests {
     #[test]
     fn split_arrow_is_not_recognised() {
         assert_eq!(parse(&[b"\x02\x1b", b"[C"]), [sent(b"[C")]);
+    }
+
+    fn pasted(part: Paste) -> Action {
+        Action::Paste(part)
+    }
+
+    fn text(bytes: &[u8]) -> Action {
+        pasted(Paste::Text(bytes.to_vec()))
+    }
+
+    #[test]
+    fn nothing_in_a_paste_is_a_key() {
+        assert_eq!(
+            parse(&[b"a\x1b[200~\x02dq\x1b\x1b[200~\x1b[201~\x02c"]),
+            [
+                sent(b"a"),
+                pasted(Paste::Start),
+                text(b"\x02dq\x1b\x1b[200~"),
+                pasted(Paste::End),
+                Action::Run(Open),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_paste_lasts_across_reads() {
+        assert_eq!(
+            parse(&[b"\x1b[200~", b"\x02", b"q", b"\x1b", b"\x1b[201~k"]),
+            [
+                pasted(Paste::Start),
+                text(b"\x02"),
+                text(b"q"),
+                text(b"\x1b"),
+                pasted(Paste::End),
+                sent(b"k"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_split_end_marker_is_reassembled() {
+        let input = b"ab\x1b[201~c";
+        for at in 3..2 + PASTE_END.len() {
+            let mut keys = Keys::default();
+            keys.feed(PASTE_START);
+            assert_eq!(keys.feed(&input[..at]), [text(b"ab")], "{at}");
+            assert_eq!(
+                keys.feed(&input[at..]),
+                [pasted(Paste::End), sent(b"c")],
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partial_end_marker_that_goes_on_otherwise_is_text() {
+        assert_eq!(
+            parse(&[b"\x1b[200~\x1b[20", b"2~"]),
+            [pasted(Paste::Start), text(b"\x1b[202~")]
+        );
+    }
+
+    #[test]
+    fn a_paste_ends_the_prefix_and_a_repeat() {
+        let paste = b"\x1b[200~x\x1b[201~l";
+        let whole = [pasted(Paste::Start), text(b"x"), pasted(Paste::End)];
+        for keys in [b"\x02".as_slice(), b"\x02l"] {
+            let actions = parse(&[keys, paste]);
+            let rest = &actions[actions.len() - 4..];
+            assert_eq!(rest[..3], whole, "{keys:?}");
+            assert_eq!(rest[3], sent(b"l"), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_in_scroll_mode_is_swallowed() {
+        assert_eq!(
+            parse(&[b"\x02[\x1b[200~q\x02c", b"\x1b[201~k"]),
+            [scrolled(Scroll::Start), scrolled(Scroll::LineUp)]
+        );
+    }
+
+    #[test]
+    fn a_paste_can_be_ended_early() {
+        let mut keys = Keys::default();
+        assert!(!keys.end_paste());
+
+        keys.feed(b"\x1b[200~a\x1b[20");
+        assert!(keys.end_paste());
+        assert_eq!(keys.feed(b"1~"), [sent(b"1~")]);
+
+        // A swallowed paste owes the pane nothing.
+        keys.feed(b"\x02[\x1b[200~");
+        assert!(!keys.end_paste());
+        assert_eq!(keys.feed(b"k"), [scrolled(Scroll::LineUp)]);
+    }
+
+    #[test]
+    fn losing_focus_drops_the_rest_of_a_paste() {
+        let mut keys = Keys::default();
+        keys.feed(b"\x1b[200~a");
+        keys.focus_lost();
+        assert_eq!(keys.feed(b"\x02c\x1b[201~k"), [sent(b"k")]);
     }
 }

@@ -96,6 +96,14 @@ pub enum Scroll {
     Stop,
 }
 
+/// A piece of pasted text, in order: `Start`, any number of `Text`, `End`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Paste {
+    Start,
+    Text(Vec<u8>),
+    End,
+}
+
 /// Where the view is in the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollPosition {

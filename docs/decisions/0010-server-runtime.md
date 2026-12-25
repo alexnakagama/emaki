@@ -34,4 +34,5 @@ pane's handles, how a client attaches or how the session ends. There is no socke
 - A panic in render disconnects the client, but core only stops when it next has
   something to send to render.
 - Every pane uses the same `PaneOptions`. Titles and bells are dropped, and pane modes
-  are not yet mirrored to the host terminal.
+  are not yet mirrored to the host terminal
+  (cursor and keypad modes are since [0018](0018-host-modes.md)).

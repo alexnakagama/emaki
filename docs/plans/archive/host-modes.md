@@ -1,3 +1,5 @@
+Status: done 2026-12-25
+
 # Host modes: bracketed paste and application keys
 **Goal:** Pasted text reaches the focused pane as text, never as key bindings, and the host terminal encodes arrows and keypad keys the way the focused program asked for.
 **ADR:** closes what [0009](../../decisions/0009-core-behaviour.md) and [0014](../../decisions/0014-scrollback.md) defer; new 0018 in the last task.

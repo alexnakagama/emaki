@@ -12,16 +12,21 @@ const END: &[u8] = b"\x1b[?2026l";
 const RESET: &[u8] = b"\x1b[0m";
 const CLEAR: &[u8] = b"\x1b[0m\x1b[2J";
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+// Input modes of the host: the focused pane's, and pastes always marked.
+const APP_CURSOR: [&[u8]; 2] = [b"\x1b[?1l", b"\x1b[?1h"];
+const APP_KEYPAD: [&[u8]; 2] = [b"\x1b>", b"\x1b="];
+const BRACKETED_PASTE: &[u8] = b"\x1b[?2004h";
 
 /// Appends what turns a terminal showing `prev` into one showing `next`.
-/// Without a `prev` of the same size the screen is cleared first. Equal frames
-/// append nothing.
+/// Without a `prev` of the same size the screen is cleared first and every
+/// input mode is set. Equal frames append nothing.
 pub fn diff(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
     let prev = prev.filter(|prev| prev.size == next.size);
     if prev == Some(next) {
         return;
     }
     out.extend_from_slice(BEGIN);
+    write_modes(prev, next, out);
     let blank;
     let prev = match prev {
         Some(prev) => prev,
@@ -38,6 +43,19 @@ pub fn diff(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
         out.extend_from_slice(SHOW_CURSOR);
     }
     out.extend_from_slice(END);
+}
+
+/// Writes the input modes that changed, or all of them without a `prev`.
+fn write_modes(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
+    if prev.is_none() {
+        out.extend_from_slice(BRACKETED_PASTE);
+    }
+    if prev.map(|prev| prev.app_cursor) != Some(next.app_cursor) {
+        out.extend_from_slice(APP_CURSOR[usize::from(next.app_cursor)]);
+    }
+    if prev.map(|prev| prev.app_keypad) != Some(next.app_keypad) {
+        out.extend_from_slice(APP_KEYPAD[usize::from(next.app_keypad)]);
+    }
 }
 
 fn draw_changes(prev: &Frame, next: &Frame, out: &mut Vec<u8>) {
@@ -132,6 +150,8 @@ mod tests {
             },
             cells,
             cursor: None,
+            app_cursor: false,
+            app_keypad: false,
         }
     }
 
@@ -162,8 +182,22 @@ mod tests {
         let got = run(None, &frame(" a"));
         assert_eq!(
             got,
-            "\x1b[?2026h\x1b[?25l\x1b[0m\x1b[2J\x1b[1;2H\x1b[0ma\x1b[0m\x1b[?2026l"
+            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\
+             \x1b[0m\x1b[2J\x1b[1;2H\x1b[0ma\x1b[0m\x1b[?2026l"
         );
+    }
+
+    #[test]
+    fn a_change_of_mode_alone_is_sent() {
+        let plain = frame("ab");
+        let mut next = frame("ab");
+        next.app_cursor = true;
+        assert_eq!(body(&plain, &next), "\x1b[?1h");
+        assert_eq!(body(&next, &plain), "\x1b[?1l");
+        next.app_cursor = false;
+        next.app_keypad = true;
+        assert_eq!(body(&plain, &next), "\x1b=");
+        assert_eq!(body(&next, &plain), "\x1b>");
     }
 
     #[test]

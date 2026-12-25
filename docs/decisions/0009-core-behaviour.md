@@ -31,4 +31,5 @@ do what, how input is parsed or what happens when a pane ends.
   later mirror the focused pane's modes (application cursor, bracketed paste) to the
   host terminal.
 - Until then pasted text is parsed as keys, and a pasted `Ctrl-b` acts as the prefix.
+  [ADR 0018](0018-host-modes.md) does both.
 - Titles, bells and configurable keys are not handled yet.

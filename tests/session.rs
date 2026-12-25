@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use emaki::protocol::{ClientMsg, SOCKET, VERSION};
-use emaki::term::{PaneInput, PaneOptions, PaneScreen, Screen, Size, Snapshot, spawn};
+use emaki::term::{Modes, PaneInput, PaneOptions, PaneScreen, Screen, Size, Snapshot, spawn};
 
 const WAIT: Duration = Duration::from_secs(10);
 const SIZE: Size = Size { cols: 80, rows: 24 };
@@ -124,6 +124,25 @@ impl Host {
         }
     }
 
+    fn modes(&mut self) -> Modes {
+        let mut snapshot = Snapshot::default();
+        self.screen.snapshot(&mut snapshot);
+        snapshot.modes
+    }
+
+    fn wait_for_modes(&mut self, wanted: Modes) {
+        let deadline = Instant::now() + WAIT;
+        while self.modes() != wanted {
+            assert!(
+                Instant::now() < deadline,
+                "{:?}, not {wanted:?}, on screen:\n{}",
+                self.modes(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn type_in(&self, text: &str) {
         self.input.write(text.as_bytes().to_vec());
     }
@@ -161,6 +180,34 @@ fn a_session_survives_detaching_and_ends_with_its_shell() {
         assert!(Instant::now() < deadline, "the socket is still there");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn pastes_are_text_and_the_host_has_the_panes_modes_until_it_is_left() {
+    let runtime = Runtime::new("modes");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    // Pastes are marked whether or not the program asked for that.
+    let marked = Modes {
+        bracketed_paste: true,
+        ..Modes::default()
+    };
+    host.wait_for_modes(marked);
+    // Typed, this would detach.
+    host.type_in("\x1b[200~\x02d\x1b[201~");
+    // Drops whatever the paste left on the line.
+    host.type_in("\x05\x15echo $((6 * 7))\r");
+    host.wait_for("42");
+
+    host.type_in("printf '\\033[?1h\\033='\r");
+    host.wait_for_modes(Modes {
+        app_cursor: true,
+        app_keypad: true,
+        ..marked
+    });
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
+    assert_eq!(host.modes(), Modes::default());
 }
 
 #[test]

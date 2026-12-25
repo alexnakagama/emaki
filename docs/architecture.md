@@ -39,6 +39,9 @@ and `y` copies it to the host clipboard.
 [ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying. The prefix and the keys
 after it can be [configured](#configuration); the keys of scroll mode cannot.
 
+The host terminal marks pasted text, in which nothing is a key. It goes to the focused pane,
+and in scroll mode it is dropped ([ADR 0018](decisions/0018-host-modes.md)).
+
 ## Configuration
 
 A server reads `$XDG_CONFIG_HOME/emaki/config.toml`, else `~/.config/emaki/config.toml`,
@@ -99,7 +102,9 @@ Rules:
 `term::spawn` runs a program in a PTY and returns two handles
 ([ADR 0007](decisions/0007-term-handles.md)):
 
-- `PaneInput`, for the core: queues input without locking. Dropping it closes the pane.
+- `PaneInput`, for the core: queues input and pastes without locking. A paste keeps its
+  markers only for a program that asked for bracketed paste
+  ([ADR 0018](decisions/0018-host-modes.md)). Dropping it closes the pane.
 - `PaneScreen`, for render: copies the visible screen into a `Snapshot`, resizes it, scrolls
   it through the history and selects and copies text in it, through the `Screen` trait.
 
@@ -111,8 +116,8 @@ colour, palette changes and replies to colour or pixel-size queries.
 
 `server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
 
-- Events are client input, a new view size and a pane's exit.
-- Effects spawn, write to, resize, scroll and close panes, draw a `Scene`, detach and exit.
+- Events are client input, a client attaching, a new view size and a pane's exit.
+- Effects spawn, write to, paste into, resize, scroll and close panes, draw a `Scene`, detach and exit.
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
 
@@ -131,7 +136,9 @@ Composing and diffing in `server::render` are pure
   what is in view.
 - `compose` draws a scene and the panes' snapshots into a `Frame`, with the position of a
   scrolled pane.
-- `diff` turns the previous and next frame into the bytes for the host terminal.
+- `diff` turns the previous and next frame into the bytes for the host terminal. A frame
+  also carries the focused pane's cursor-key and keypad modes, which the host takes on
+  ([ADR 0018](decisions/0018-host-modes.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
 and sends the client its frames. Copied text goes out with the next one, as OSC 52
