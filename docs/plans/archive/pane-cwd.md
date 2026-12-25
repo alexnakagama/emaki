@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # New panes keep the focused pane's directory
 **Goal:** A pane opened with `open` or `open-below` starts in the directory of the pane that was focused, not in the server's.
 **ADR:** new `0022` (task 5); amends the consequence at `docs/decisions/0011-client-and-socket.md:44`.

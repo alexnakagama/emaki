@@ -41,8 +41,9 @@ and give the terminal back however it stops.
 **Consequences.**
 
 - There is one session per user, without a name, and a new client replaces the old one.
-- Later panes get the environment and directory of the client that started the server,
-  not of the one attached.
+- Later panes get the environment of the client that started the server, not of the one
+  attached. Their directory is that of the focused pane, or the server's if there is none
+  ([ADR 0022](0022-pane-directory.md)).
 - After an upgrade, an old server refuses the new client until its session ends.
 - A killed server leaves its socket behind, which the next one removes.
 - `server.log` is only appended to.

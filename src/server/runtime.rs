@@ -226,7 +226,7 @@ impl Core {
     fn carry_out(&mut self, effects: Vec<Effect>) -> Result<(), Stop> {
         for effect in effects {
             match effect {
-                Effect::Spawn { pane, size } => self.spawn(pane, size)?,
+                Effect::Spawn { pane, size, from } => self.spawn(pane, size, from)?,
                 Effect::Write { pane, bytes } => {
                     if let Some(input) = self.panes.get(&pane) {
                         input.write(bytes);
@@ -250,7 +250,7 @@ impl Core {
         Ok(())
     }
 
-    fn spawn(&mut self, pane: PaneId, size: Size) -> Result<(), Stop> {
+    fn spawn(&mut self, pane: PaneId, size: Size, from: Option<PaneId>) -> Result<(), Stop> {
         let core = self.core.clone();
         let render = self.render.clone();
         let on_event = move |event| match event {
@@ -262,7 +262,11 @@ impl Core {
             PaneEvent::Title(title) => _ = core.send(CoreMsg::PaneTitle(pane, title)),
             PaneEvent::Bell => {}
         };
-        match term::spawn(self.options.clone(), size, on_event) {
+        let mut options = self.options.clone();
+        if let Some(cwd) = from.and_then(|from| self.panes.get(&from)?.cwd()) {
+            options.cwd = Some(cwd);
+        }
+        match term::spawn(options, size, on_event) {
             Ok((input, screen)) => {
                 self.panes.insert(pane, input);
                 self.render(RenderMsg::Open(pane, Box::new(screen)))

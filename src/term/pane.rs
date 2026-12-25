@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::tty::{self, Options, Shell};
 
+use super::cwd;
 use super::listener::{Listener, OnEvent};
 use super::pty::PanePty;
 use super::screen::{self, PaneScreen};
@@ -20,6 +22,8 @@ pub struct PaneInput {
     bracketed: Arc<AtomicBool>,
     /// How the current paste is sent, chosen at its start.
     pasting: Pasting,
+    /// The child's process id.
+    pid: u32,
 }
 
 #[derive(Default)]
@@ -45,6 +49,12 @@ impl Pasting {
 }
 
 impl PaneInput {
+    /// The directory the pane's program is in: that of the foreground process,
+    /// or else of the pane's child. `None` if neither can be read.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        cwd::of(self.pid)
+    }
+
     /// Queues bytes for the program without blocking.
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
@@ -116,6 +126,8 @@ pub fn spawn(
     // The window id only fills variables meant for X11 clients.
     let pty = tty::new(&tty_options, screen::window_size(size), 0)?;
 
+    let pid = pty.child().id();
+
     let listener = Listener::new(on_event.clone());
     let screen = PaneScreen::new(size, options.scrollback, listener.clone());
     let event_loop = EventLoop::new(
@@ -136,6 +148,7 @@ pub fn spawn(
         sender,
         bracketed: listener.bracketed(),
         pasting: Pasting::default(),
+        pid,
     };
     Ok((input, screen))
 }
@@ -291,6 +304,27 @@ mod tests {
             assert!(Instant::now() < deadline, "the child is still running");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Where a pane running `script` is once it has printed `ready`.
+    fn directory_of(script: &str) -> Option<PathBuf> {
+        let (input, mut screen, _events) = start(script);
+        wait_for(&mut screen, "ready");
+        input.cwd()
+    }
+
+    #[test]
+    fn the_directory_is_that_of_the_foreground_job() {
+        let script = "set -m; cd /; (cd /usr && echo ready && exec sleep 60)";
+        let wanted = std::fs::canonicalize("/usr").unwrap();
+        assert_eq!(directory_of(script), Some(wanted));
+    }
+
+    #[test]
+    fn the_directory_follows_the_shell() {
+        let script = "cd /usr && echo ready && read line";
+        let wanted = std::fs::canonicalize("/usr").unwrap();
+        assert_eq!(directory_of(script), Some(wanted));
     }
 
     #[test]

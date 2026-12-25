@@ -3,6 +3,7 @@
 //! This is the only module that may import `alacritty_terminal`.
 
 mod cell;
+mod cwd;
 mod listener;
 mod pane;
 mod pty;

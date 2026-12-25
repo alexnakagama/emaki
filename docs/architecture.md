@@ -125,6 +125,10 @@ Rules:
 - `PaneScreen`, for render: copies the visible screen into a `Snapshot`, resizes it, scrolls
   it through the history and selects and copies text in it, through the `Screen` trait.
 
+`PaneInput` also tells which directory the pane's program is in, asked of the system by
+process id without locking. A new pane starts there when the pane was focused
+([ADR 0022](decisions/0022-pane-directory.md)).
+
 Pane events (`Dirty`, `Title`, `Bell`, `Copy`, `Mouse`, `Exited`) go to a callback that must
 not block. `Mouse` carries what the program wants of the mouse, when that changes.
 Not supported yet: reading the clipboard, hyperlinks, underline

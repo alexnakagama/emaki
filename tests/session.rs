@@ -427,3 +427,15 @@ fn without_the_status_bar_the_shell_has_every_row() {
     host.type_in("exit\r");
     host.wait_for_end("[exited]");
 }
+
+#[test]
+fn a_new_pane_starts_in_the_directory_of_the_focused_one() {
+    let runtime = Runtime::new("cwd");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("mkdir ~/here; cd ~/here; echo moved-$((6 * 7))\r");
+    host.wait_for("moved-42");
+    host.type_in("\x02c");
+    host.type_in("echo in-${PWD##*/}\r");
+    host.wait_for("in-here");
+}

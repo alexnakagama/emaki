@@ -71,6 +71,8 @@ pub enum Effect {
     Spawn {
         pane: PaneId,
         size: Size,
+        /// The pane that was focused, whose directory the new one starts in.
+        from: Option<PaneId>,
     },
     Write {
         pane: PaneId,
@@ -188,24 +190,26 @@ impl State {
         let pane = PaneId(self.next);
         self.next += 1;
         let width = self.column_width;
+        let from = self.workspaces.active().focused();
         self.workspaces
             .change(|workspace| workspace.open(pane, width));
         effects.extend(
             sizes(&self.workspaces)
                 .find(|&(id, _)| id == pane)
-                .map(|(pane, size)| Effect::Spawn { pane, size }),
+                .map(|(pane, size)| Effect::Spawn { pane, size, from }),
         );
     }
 
     /// Opens a pane below the focused one, if its column has room.
     fn open_below(&mut self, effects: &mut Vec<Effect>) {
         let pane = PaneId(self.next);
+        let from = self.workspaces.active().focused();
         self.resize(effects, |workspaces| {
             workspaces.change(|workspace| workspace.open_below(pane));
         });
         if let Some((pane, size)) = sizes(&self.workspaces).find(|&(id, _)| id == pane) {
             self.next += 1;
-            effects.push(Effect::Spawn { pane, size });
+            effects.push(Effect::Spawn { pane, size, from });
         }
     }
 
@@ -693,6 +697,7 @@ mod tests {
             let spawn = Effect::Spawn {
                 pane: PaneId(0),
                 size: HALF,
+                from: None,
             };
             assert_eq!(effects, [spawn, drawn(&state)]);
         }
@@ -864,9 +869,25 @@ mod tests {
             let spawn = Effect::Spawn {
                 pane: PaneId(1),
                 size: HALF,
+                from: Some(PaneId(0)),
             };
             assert_eq!(effects, [spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
+        }
+
+        #[test]
+        fn a_new_pane_comes_from_the_focused_one_if_any() {
+            let (mut state, _) = after(b"\x02c\x02h");
+            let effects = update(&mut state, Event::Input(b"\x02c".to_vec()));
+            let from = Some(PaneId(0));
+            assert!(matches!(effects[0], Effect::Spawn { from: f, .. } if f == from));
+
+            // Opening below does nothing there.
+            let (_, effects) = after(b"\x02J\x02c");
+            let spawned = effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Spawn { from: None, .. }));
+            assert!(spawned, "{effects:?}");
         }
 
         #[test]
@@ -892,6 +913,7 @@ mod tests {
             let spawn = Effect::Spawn {
                 pane: PaneId(2),
                 size: Size { rows: 11, ..HALF },
+                from: Some(PaneId(1)),
             };
             assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(2)));
@@ -1011,6 +1033,7 @@ mod tests {
             let spawn = Effect::Spawn {
                 pane: PaneId(0),
                 size: VIEW,
+                from: None,
             };
             assert_eq!(effects[0], spawn);
             let cases: [(&[u8], u16); 2] = [(b"\x01-", 70), (b"\x01=", 80)];
@@ -1432,7 +1455,7 @@ mod tests {
             for (at, effect) in effects.iter().enumerate() {
                 assert!(!self.exited, "after Exit: {history:?}");
                 match effect {
-                    Effect::Spawn { pane, size } => {
+                    Effect::Spawn { pane, size, .. } => {
                         assert_eq!(self.panes.insert(pane.0, *size), None, "{history:?}");
                     }
                     Effect::Write { pane, .. } | Effect::Paste { pane, .. } => {
@@ -1544,7 +1567,8 @@ mod tests {
             let (mut state, effects) = started(VIEW);
             let size = Size { rows: ROWS, ..HALF };
             let pane = PaneId(0);
-            assert_eq!(effects[0], Effect::Spawn { pane, size });
+            let from = None;
+            assert_eq!(effects[0], Effect::Spawn { pane, size, from });
             let scene = drawn(&effects);
             assert_eq!(scene.view, Size { rows: ROWS, ..VIEW });
             let bar = scene.bar.as_ref().unwrap();
@@ -1564,7 +1588,8 @@ mod tests {
             let (mut state, effects) = started(Size { rows: 1, ..VIEW });
             let size = Size { rows: 1, ..HALF };
             let pane = PaneId(0);
-            assert_eq!(effects[0], Effect::Spawn { pane, size });
+            let from = None;
+            assert_eq!(effects[0], Effect::Spawn { pane, size, from });
             assert_eq!(drawn(&effects).bar, None);
 
             // Two rows leave the panes as tall, and make room for the bar.
