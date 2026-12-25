@@ -124,6 +124,8 @@ fn parse(text: &str) -> Result<Config, String> {
             mouse: file.mouse.unwrap_or(defaults.settings.mouse),
             theme,
             status_bar: file.status_bar.unwrap_or(defaults.settings.status_bar),
+            // Not the file's to choose: the server is started with it.
+            session: None,
         },
         scrollback: file.scrollback.map_or(defaults.scrollback, |lines| lines.0),
         shell: file.shell.map(|shell| (shell.0, shell.1)),
@@ -338,6 +340,7 @@ mod tests {
                 ..Theme::default()
             },
             status_bar: false,
+            session: None,
         };
         assert_eq!(config.settings, expected);
         assert_eq!(config.scrollback, 500);

@@ -1,13 +1,15 @@
 //! Runs the real binary in a host terminal of its own, as a user would.
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use emaki::protocol::{ClientMsg, SOCKET, VERSION};
+use emaki::protocol::{ClientMsg, SOCKET};
 use emaki::term::{
     Modes, MouseModes, PaneEvent, PaneInput, PaneOptions, PaneScreen, Reports, Screen, Size,
     Snapshot, spawn,
@@ -23,7 +25,7 @@ const SCRIPT: &str = r#"
     echo before
     # Set here because a shell that is not interactive drops it.
     export PS1='ready>'
-    "$BIN"
+    "$BIN" $SESSION
     case $(stty -a) in
         *-icanon* | *-echo\ *) echo still-raw ;;
         *) echo cooked ;;
@@ -31,7 +33,7 @@ const SCRIPT: &str = r#"
     sleep 60
 "#;
 
-/// A runtime directory of its own, whose session is ended when dropped.
+/// A runtime directory of its own, whose sessions are ended when dropped.
 struct Runtime(PathBuf);
 
 impl Runtime {
@@ -41,8 +43,8 @@ impl Runtime {
         Self(dir)
     }
 
-    fn socket(&self) -> PathBuf {
-        self.0.join("emaki").join(SOCKET)
+    fn socket(&self, name: &str) -> PathBuf {
+        self.0.join("emaki").join(name).join(SOCKET)
     }
 
     fn config(&self) -> PathBuf {
@@ -56,11 +58,33 @@ impl Runtime {
         fs::write(path, text).unwrap();
     }
 
+    /// Runs `emaki` with `args`, without a terminal.
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_emaki"))
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &self.0)
+            .output()
+            .unwrap()
+    }
+
+    /// What `emaki ls` prints.
+    fn list(&self) -> String {
+        let output = self.run(&["ls"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     /// Starts `emaki` in a new terminal.
     fn attach(&self) -> Host {
+        self.attach_to("")
+    }
+
+    /// Starts `emaki <name>` in a new terminal, or `emaki` if `name` is empty.
+    fn attach_to(&self, name: &str) -> Host {
         let dir = self.0.to_str().unwrap();
         let env = [
             ("BIN", env!("CARGO_BIN_EXE_emaki")),
+            ("SESSION", name),
             ("XDG_RUNTIME_DIR", dir),
             // Set if the tests run inside emaki; empty counts as unset.
             ("EMAKI", ""),
@@ -96,15 +120,14 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // A failed test must not leave its server behind.
-        if let Ok(mut stream) = UnixStream::connect(self.socket()) {
-            let hello = ClientMsg::Hello {
-                version: VERSION,
-                size: SIZE,
-            };
-            let _ = hello.write(&mut stream);
-            let _ = ClientMsg::Input(b"\x15exit\r".to_vec()).write(&mut stream);
-            thread::sleep(Duration::from_millis(200));
+        // A failed test must not leave a server behind.
+        let sessions = fs::read_dir(self.0.join("emaki")).into_iter().flatten();
+        for session in sessions.flatten() {
+            if let Ok(mut stream) = UnixStream::connect(session.path().join(SOCKET)) {
+                let _ = ClientMsg::Kill.write(&mut stream);
+                // Closed once the server has read it.
+                let _ = stream.read_to_end(&mut Vec::new());
+            }
         }
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -244,10 +267,55 @@ fn a_session_survives_detaching_and_ends_with_its_shell() {
     second.type_in("exit\r");
     second.wait_for_end("[exited]");
     let deadline = Instant::now() + WAIT;
-    while runtime.socket().exists() {
+    while runtime.socket("main").exists() {
         assert!(Instant::now() < deadline, "the socket is still there");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn named_sessions_are_independent() {
+    let runtime = Runtime::new("named");
+    let mut main = runtime.attach();
+    main.wait_for(PROMPT);
+    main.type_in("echo in-$((1 + 1))\r");
+    main.wait_for("in-2");
+
+    let mut work = runtime.attach_to("work");
+    work.wait_for(PROMPT);
+    assert!(!work.text().contains("in-2"));
+    assert!(runtime.socket("main").exists());
+    assert!(runtime.socket("work").exists());
+    work.type_in("exit\r");
+    work.wait_for_end("[exited: work]");
+
+    // The other goes on, and its client was not replaced.
+    main.type_in("echo still-$((6 * 7))\r");
+    main.wait_for("still-42");
+    main.type_in("\x02d");
+    main.wait_for_end("[detached]");
+}
+
+#[test]
+fn sessions_are_listed_and_killed() {
+    let runtime = Runtime::new("list");
+    assert_eq!(runtime.list(), "");
+    let mut main = runtime.attach();
+    main.wait_for(PROMPT);
+    let mut work = runtime.attach_to("work");
+    work.wait_for(PROMPT);
+    assert_eq!(runtime.list(), "main\nwork\n");
+
+    let killed = runtime.run(&["kill", "work"]);
+    assert!(killed.status.success(), "{killed:?}");
+    // Already gone when `kill` returns.
+    assert_eq!(runtime.list(), "main\n");
+    work.wait_for_end("[exited: work]");
+
+    let again = runtime.run(&["kill", "work"]);
+    assert_eq!(again.status.code(), Some(1));
+    let error = String::from_utf8(again.stderr).unwrap();
+    assert!(error.contains("no session named work"), "{error}");
 }
 
 #[test]
@@ -356,7 +424,7 @@ fn a_bad_file_stops_the_server_from_starting() {
     let text = host.text().replace('\n', "");
     let path = runtime.config();
     assert!(text.contains(path.to_str().unwrap()), "{text}");
-    assert!(!runtime.socket().exists());
+    assert!(!runtime.socket("main").exists());
 }
 
 #[test]

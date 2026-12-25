@@ -1,4 +1,4 @@
-//! The directory holding the socket, which only its user may enter.
+//! The directories holding the sessions, which only their user may enter.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 
 use rustix::process::getuid;
 
+use crate::protocol::name::Name;
+
 /// Only the owner may read, write or enter.
 const MODE: u32 = 0o700;
 
-/// Returns the directory for the socket, created and secured.
+/// Returns the directory of all sessions, created and secured.
 pub fn runtime_dir() -> io::Result<PathBuf> {
     let dir = location(
         std::env::var_os("XDG_RUNTIME_DIR"),
@@ -20,6 +22,30 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
     );
     secure(&dir)?;
     Ok(dir)
+}
+
+/// Returns the directory of the session `name`, created and secured.
+pub fn session_dir(name: &Name) -> io::Result<PathBuf> {
+    let dir = runtime_dir()?.join(name.as_str());
+    secure(&dir)?;
+    Ok(dir)
+}
+
+/// The sessions with a directory in `dir`, sorted. They may have ended.
+pub fn sessions(dir: &Path) -> io::Result<Vec<Name>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // A symlink's type is its own, not its target's.
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str().and_then(|n| n.parse().ok()) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// `$XDG_RUNTIME_DIR/emaki`, else `emaki-<uid>` in `$TMPDIR` or `/tmp`.
@@ -117,6 +143,19 @@ mod tests {
             let error = secure(&path).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         }
+    }
+
+    #[test]
+    fn only_session_directories_are_listed() {
+        let scratch = Scratch::new("sessions");
+        for dir in ["work", "main", "ls", "not a name"] {
+            fs::create_dir(scratch.0.join(dir)).unwrap();
+        }
+        fs::write(scratch.0.join("file"), "").unwrap();
+        symlink(scratch.0.join("work"), scratch.0.join("link")).unwrap();
+        let names = sessions(&scratch.0).unwrap();
+        let names: Vec<&str> = names.iter().map(Name::as_str).collect();
+        assert_eq!(names, ["main", "work"]);
     }
 
     #[test]

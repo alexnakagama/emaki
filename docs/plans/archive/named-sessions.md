@@ -1,6 +1,8 @@
+Status: done 2026-12-25
+
 # Named sessions
 **Goal:** Run several independent sessions by name: `emaki [<name>]` attaches or creates, `emaki ls` lists, `emaki kill <name>` ends one.
-**ADR:** to write as `docs/decisions/0026-named-sessions.md`; extends [0011](../../decisions/0011-client-and-socket.md)
+**ADR:** [0026](../../decisions/0026-named-sessions.md); extends [0011](../../decisions/0011-client-and-socket.md)
 ## Decisions
 - One server process per session, each with its own directory `<runtime_dir>/<name>/` holding `socket`, `lock` and `server.log` — `daemon::run` and the core stay as they are, and a crash ends one session. Rejected: one server for all, which needs session routing in core, render and protocol.
 - Plain `emaki` means the session `main`; it is an ordinary name, also reachable as `emaki main`.

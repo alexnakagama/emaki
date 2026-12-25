@@ -1,5 +1,5 @@
-//! Draws the status bar: workspaces and named panes on the left, and the mode
-//! or how to get help on the right. After the prefix, key hints take the row.
+//! Draws the status bar: the session's name, workspaces and named panes on the
+//! left, and the mode or how to get help on the right. After the prefix, key hints take the row.
 
 use unicode_width::UnicodeWidthChar;
 
@@ -10,7 +10,7 @@ use crate::term::{Cell, CellWidth, Color};
 /// Cells between the two ends.
 const GAP: &str = "  ";
 
-/// What goes between the workspaces and the panes.
+/// What goes between the parts of the left end.
 const DIVIDER: &str = "│";
 
 /// Text and its colours.
@@ -30,14 +30,15 @@ enum Names {
     Left,
 }
 
-/// The left ends from the fullest to the barest: whether the workspaces are
-/// called so, and what is said of the panes.
-const LEFT: [(bool, Names); 5] = [
-    (true, Names::Named(24)),
-    (true, Names::Named(12)),
-    (true, Names::Numbered),
-    (true, Names::Left),
-    (false, Names::Left),
+/// The left ends from the fullest to the barest: whether the session is named,
+/// whether the workspaces are called so, and what is said of the panes.
+const LEFT: [(bool, bool, Names); 6] = [
+    (true, true, Names::Named(24)),
+    (true, true, Names::Named(12)),
+    (true, true, Names::Numbered),
+    (true, true, Names::Left),
+    (true, false, Names::Left),
+    (false, false, Names::Left),
 ];
 
 /// Appends the bar to `into` as one more row; its active items are filled with
@@ -76,8 +77,16 @@ fn draw_ends(bar: &Bar, theme: &Theme, row: &mut [Cell]) {
         end => GAP.len() + end,
     };
     let mut left = Vec::new();
-    for (word, names) in LEFT {
-        left = workspaces(bar, word, theme);
+    for (named, word, names) in LEFT {
+        left = match &bar.session {
+            Some(name) if named => session(name, theme),
+            _ => Vec::new(),
+        };
+        // The divider has no space of its own, and neither does the word.
+        if word && !left.is_empty() {
+            left.push(plain(" "));
+        }
+        left.extend(workspaces(bar, word, theme));
         left.extend(panes(bar, names, theme));
         if width(&left) + end <= cols {
             break;
@@ -128,6 +137,14 @@ fn hints(hints: &[KeyHint], theme: &Theme, cols: usize) -> Vec<Span> {
         .map(|kept| row(&others[..kept]))
         .find(|spans| width(spans) <= cols)
         .unwrap_or_else(|| vec![label.clone()])
+}
+
+/// The session's name, and what parts it from the workspaces.
+fn session(name: &str, theme: &Theme) -> Vec<Span> {
+    vec![
+        plain(&format!(" {name} ")),
+        colored(DIVIDER, theme.separator),
+    ]
 }
 
 /// The workspaces by number, from 1. With `word`, they are called so.
@@ -299,6 +316,7 @@ mod tests {
     /// Two workspaces and four panes, the third focused.
     fn bar() -> Bar {
         Bar {
+            session: None,
             workspaces: 2,
             active: 0,
             panes: vec![
@@ -479,6 +497,34 @@ mod tests {
         assert_eq!(at(20), " 1  2               ");
         assert_eq!(at(2), " 1");
         assert_eq!(at(0), "");
+    }
+
+    #[test]
+    fn the_session_comes_first_and_is_the_last_to_go() {
+        let work = Bar {
+            session: Some("work".into()),
+            ..bar()
+        };
+        let at = |cols| text(&work, cols);
+        assert_eq!(
+            at(80),
+            " work │ Workspace  1  2 │ 1 sh  2 nvim  3 cargo test  4 top        ctrl-b ? help"
+        );
+        assert_eq!(coloured(&draw(&work, 80), SEPARATOR), "││");
+        assert_eq!(at(39), " work │ Workspace  1  2   ctrl-b ? help");
+        assert_eq!(at(28), " work │ 1  2   ctrl-b ? help");
+        // The name goes before the help does.
+        let narrower = at(27);
+        assert!(narrower.starts_with(" 1  2 ") && narrower.ends_with("ctrl-b ? help"));
+        assert!(!narrower.contains("work"), "{narrower}");
+
+        let prefix = Bar {
+            mode: BarMode::Prefix,
+            hints: Bindings::default().hints(),
+            ..work
+        };
+        assert!(text(&prefix, 80).starts_with(" PREFIX "));
+        assert!(!text(&prefix, 80).contains("work"));
     }
 
     #[test]

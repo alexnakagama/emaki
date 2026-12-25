@@ -47,6 +47,8 @@ pub struct Scene {
 /// What the status bar says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bar {
+    /// The session's name, listed first, or `None` to leave it out.
+    pub session: Option<String>,
     /// How many workspaces are listed.
     pub workspaces: usize,
     /// The index of the one shown, from 0.

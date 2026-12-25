@@ -2,13 +2,14 @@
 //! little-endian payload length, a `u8` tag and the payload.
 
 pub mod dir;
+pub mod name;
 
 use std::io::{self, Read, Write};
 
 use crate::term::Size;
 
 /// The version of this protocol. Both ends must have the same one.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The name of the server's socket in [`dir::runtime_dir`].
 pub const SOCKET: &str = "socket";
@@ -27,6 +28,8 @@ pub enum ClientMsg {
     Resize(Size),
     /// The last frame was written, so the next one can be sent.
     Ack,
+    /// End the session. May be sent in place of [`Self::Hello`].
+    Kill,
 }
 
 /// What the server tells a client.
@@ -53,6 +56,7 @@ impl ClientMsg {
             Self::Input(bytes) => write_message(to, 1, bytes),
             Self::Resize(size) => write_message(to, 2, &encode_size(*size)),
             Self::Ack => write_message(to, 3, &[]),
+            Self::Kill => write_message(to, 4, &[]),
         }
     }
 
@@ -74,6 +78,10 @@ impl ClientMsg {
             3 => {
                 let [] = exact(&payload)?;
                 Self::Ack
+            }
+            4 => {
+                let [] = exact(&payload)?;
+                Self::Kill
             }
             _ => return Err(invalid("unknown message tag")),
         };
@@ -197,6 +205,7 @@ mod tests {
             ClientMsg::Input(b"hello\r".to_vec()),
             ClientMsg::Resize(SIZE),
             ClientMsg::Ack,
+            ClientMsg::Kill,
         ];
         let mut stream = Vec::new();
         for message in &messages {

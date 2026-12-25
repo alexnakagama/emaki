@@ -54,6 +54,12 @@ impl Server {
         }
     }
 
+    /// Ends the session. An attached client is told that it has exited.
+    pub fn end(&self) {
+        // Fails only if the session has ended.
+        let _ = self.core.send(CoreMsg::Shutdown);
+    }
+
     /// Blocks until the session ends.
     pub fn wait(&self) {
         // Held while joining, so that every caller blocks until the end.
@@ -67,8 +73,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Fails only if the session has ended.
-        let _ = self.core.send(CoreMsg::Shutdown);
+        self.end();
     }
 }
 

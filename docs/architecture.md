@@ -1,6 +1,6 @@
 # Architecture
 
-> Design, partly built. One session of workspaces, each a split tree of panes, runs and can
+> Design, partly built. Named sessions of workspaces, each a split tree of panes, run and can
 > be detached from and reattached to, pane history can be read and copied, and a file
 > configures it. Update this page as things land.
 
@@ -28,6 +28,9 @@ One binary, two roles, talking over a Unix domain socket:
 
 [ADR 0011](decisions/0011-client-and-socket.md) covers how the client finds or starts the
 server, where the socket is and how they talk.
+
+Each session has a server process and a directory of its own.
+[ADR 0026](decisions/0026-named-sessions.md) covers naming, listing and ending them.
 
 ## Keys
 

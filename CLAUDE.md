@@ -3,8 +3,8 @@
 A terminal multiplexer in Rust with split-tree tiling. It is meant as a
 daily tmux replacement for the author and for other people, used mostly locally.
 
-Status: early development. One session of workspaces, each a binary split tree of panes,
-runs behind a socket and survives detaching. Pane history can be read, selected
+Status: early development. Named sessions of workspaces, each a binary split tree of panes,
+run behind their own sockets and survive detaching. Pane history can be read, selected
 and copied in scroll mode, and `config.toml` sets keys and defaults.
 `docs/architecture.md` describes the design.
 

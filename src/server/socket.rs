@@ -72,7 +72,7 @@ pub fn serve(listener: UnixListener, server: Arc<Server>) -> io::Result<()> {
 }
 
 /// Greets a client, attaches it and writes what the session sends it.
-fn connect(stream: UnixStream, server: &Server) -> io::Result<()> {
+fn connect(stream: UnixStream, server: &Arc<Server>) -> io::Result<()> {
     // Inherited from the listener on some systems.
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -80,6 +80,10 @@ fn connect(stream: UnixStream, server: &Server) -> io::Result<()> {
     ServerMsg::Version(VERSION).write(&mut &stream)?;
     let size = match ClientMsg::read(&mut &stream)? {
         Some(ClientMsg::Hello { version, size }) if version == VERSION => size,
+        Some(ClientMsg::Kill) => {
+            server.end();
+            return Ok(());
+        }
         // The client has our version and reports the mismatch itself.
         _ => return Ok(()),
     };
@@ -87,9 +91,10 @@ fn connect(stream: UnixStream, server: &Server) -> io::Result<()> {
 
     let from = stream.try_clone()?;
     let (input, messages) = server.attach(size).split();
+    let session = Arc::clone(server);
     thread::Builder::new()
         .name("client reader".into())
-        .spawn(move || read(from, input))?;
+        .spawn(move || read(from, input, &session))?;
     for message in messages {
         let (message, last) = match message {
             ToClient::Frame(bytes) => (ServerMsg::Frame(bytes), false),
@@ -106,12 +111,14 @@ fn connect(stream: UnixStream, server: &Server) -> io::Result<()> {
 
 /// Passes on what the client says until it disconnects or says something wrong.
 /// Returning drops `input`, which detaches.
-fn read(mut from: UnixStream, input: ClientInput) {
+fn read(mut from: UnixStream, input: ClientInput, server: &Server) {
     while let Ok(Some(message)) = ClientMsg::read(&mut from) {
         match message {
             ClientMsg::Input(bytes) => input.input(bytes),
             ClientMsg::Resize(size) => input.resize(size),
             ClientMsg::Ack => input.ack(),
+            // Returning here would detach before the client is told of the end.
+            ClientMsg::Kill => server.end(),
             ClientMsg::Hello { .. } => return,
         }
     }
@@ -284,6 +291,29 @@ mod tests {
         };
         hello.write(&mut stream).unwrap();
         assert_eq!(receive(&stream), None);
+    }
+
+    #[test]
+    fn kill_in_place_of_hello_ends_the_session() {
+        let served = Served::new("kill");
+        let mut attached = served.attach();
+        attached.wait_for("ready");
+        let mut stream = served.connect();
+        assert_eq!(receive(&stream), Some(ServerMsg::Version(VERSION)));
+        ClientMsg::Kill.write(&mut stream).unwrap();
+        // The attached client was not replaced, so it hears of the end.
+        assert_eq!(attached.last_message(), ServerMsg::Exited);
+        served.returned.recv_timeout(WAIT).unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_attached_client_can_end_the_session() {
+        let served = Served::new("killed");
+        let mut term = served.attach();
+        term.wait_for("ready");
+        term.send(ClientMsg::Kill);
+        assert_eq!(term.last_message(), ServerMsg::Exited);
+        served.returned.recv_timeout(WAIT).unwrap().unwrap();
     }
 
     #[test]

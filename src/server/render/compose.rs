@@ -448,6 +448,7 @@ mod tests {
             view: Size { cols: 3, rows: 1 },
             panes: vec![placement(0, 3, 1)],
             bar: Some(Bar {
+                session: None,
                 workspaces: 1,
                 active: 0,
                 panes: Vec::new(),

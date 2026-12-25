@@ -1,6 +1,7 @@
 //! The process in front of the user. It holds no session state.
 
 pub mod connect;
+pub mod control;
 pub mod terminal;
 
 use std::ffi::OsStr;
@@ -17,6 +18,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
 use crate::client::terminal::Terminal;
+use crate::protocol::name::Name;
 use crate::protocol::{ClientMsg, ServerMsg, VERSION};
 use crate::term::Size;
 
@@ -34,9 +36,10 @@ pub enum End {
     Lost,
 }
 
-/// Attaches the terminal on stdin and stdout to the session whose socket is in
-/// `dir`, starting its server if needed. The terminal is restored on return.
-pub fn run(dir: &Path) -> io::Result<End> {
+/// Attaches the terminal on stdin and stdout to the session `name`, whose socket
+/// is in `dir`, starting its server if needed. The terminal is restored on
+/// return.
+pub fn run(dir: &Path, name: &Name) -> io::Result<End> {
     check(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         std::env::var_os("EMAKI").as_deref(),
@@ -44,7 +47,7 @@ pub fn run(dir: &Path) -> io::Result<End> {
     // Caught from here on, so no change of size is missed.
     let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT])?;
     let size = terminal::size_of(io::stdout())?;
-    let stream = connect::connect(dir, size)?;
+    let stream = connect::connect(dir, name, size)?;
     greet(&stream, size)?;
 
     // Restores the terminal when dropped, on every way out of here.
@@ -92,6 +95,16 @@ fn check(is_terminal: bool, socket: Option<&OsStr>) -> io::Result<()> {
 
 /// Checks the server's version and tells it ours.
 fn greet(mut stream: &UnixStream, size: Size) -> io::Result<()> {
+    check_version(stream)?;
+    let hello = ClientMsg::Hello {
+        version: VERSION,
+        size,
+    };
+    hello.write(&mut stream)
+}
+
+/// Reads the server's greeting, which must name our version.
+fn check_version(mut stream: &UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(GREETING))?;
     let version = match ServerMsg::read(&mut stream)? {
         Some(ServerMsg::Version(version)) => version,
@@ -103,12 +116,7 @@ fn greet(mut stream: &UnixStream, size: Size) -> io::Result<()> {
              end its session first"
         )));
     }
-    stream.set_read_timeout(None)?;
-    let hello = ClientMsg::Hello {
-        version: VERSION,
-        size,
-    };
-    hello.write(&mut stream)
+    stream.set_read_timeout(None)
 }
 
 /// Writes one whole message, whichever thread it comes from. A failure means the

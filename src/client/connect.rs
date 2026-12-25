@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::config;
 use crate::protocol::SOCKET;
+use crate::protocol::name::Name;
 use crate::term::Size;
 
 /// Where a server's errors go, beside its socket.
@@ -21,13 +22,13 @@ const RESTART: Duration = Duration::from_millis(200);
 /// The pause between two attempts to connect.
 const RETRY: Duration = Duration::from_millis(10);
 
-/// Connects to the server listening in `dir`. Without one, starts this program
-/// as a server with a view of `size`.
-pub fn connect(dir: &Path, size: Size) -> io::Result<UnixStream> {
-    connect_or(dir, TIMEOUT, || start_server(dir, size))
+/// Connects to the server of the session `name`, listening in `dir`. Without
+/// one, starts this program as that server with a view of `size`.
+pub fn connect(dir: &Path, name: &Name, size: Size) -> io::Result<UnixStream> {
+    connect_or(dir, TIMEOUT, || start_server(dir, name, size))
 }
 
-fn start_server(dir: &Path, size: Size) -> io::Result<Child> {
+fn start_server(dir: &Path, name: &Name, size: Size) -> io::Result<Child> {
     // The server reads it again, but only here can an error reach the terminal.
     config::load()?;
     let log = File::options()
@@ -35,7 +36,7 @@ fn start_server(dir: &Path, size: Size) -> io::Result<Child> {
         .create(true)
         .open(dir.join(LOG))?;
     Command::new(std::env::current_exe()?)
-        .arg("server")
+        .args(["server", name.as_str()])
         .args([size.cols.to_string(), size.rows.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

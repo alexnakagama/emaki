@@ -1,44 +1,91 @@
-use std::io;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
-use emaki::client::{self, End};
+use emaki::client::{self, End, control};
 use emaki::config;
-use emaki::protocol::dir::runtime_dir;
+use emaki::protocol::dir::{runtime_dir, session_dir};
+use emaki::protocol::name::Name;
 use emaki::server::daemon;
 use emaki::term::{PaneOptions, Size};
 
-const USAGE: &str = "usage: emaki [--version]";
+const USAGE: &str = "usage: emaki [<session> | ls | kill <session> | --version]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|arg| arg.to_str()).collect();
     match args[..] {
-        [] => attach(),
+        [] => attach(&Name::default()),
         [Some("--version")] => {
             println!("emaki {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         // Not in the usage: the client runs it.
-        [Some("server"), Some(cols), Some(rows)] => match (cols.parse(), rows.parse()) {
-            (Ok(cols), Ok(rows)) => serve(Size { cols, rows }),
-            _ => usage(),
-        },
+        [Some("server"), Some(name), Some(cols), Some(rows)] => {
+            match (name.parse(), cols.parse(), rows.parse()) {
+                (Ok(name), Ok(cols), Ok(rows)) => serve(&name, Size { cols, rows }),
+                _ => usage(),
+            }
+        }
+        [Some("ls")] => list(),
+        [Some("kill"), Some(name)] => named(name, kill),
+        [Some("kill")] => usage(),
+        [Some(name)] => named(name, attach),
         _ => usage(),
     }
 }
 
-fn attach() -> ExitCode {
+/// Runs `command` on the session called `name`, if that is a valid name.
+fn named(name: &str, command: impl FnOnce(&Name) -> ExitCode) -> ExitCode {
+    match name.parse() {
+        Ok(name) => command(&name),
+        Err(error) => {
+            eprintln!("emaki: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn list() -> ExitCode {
+    let listed = runtime_dir().and_then(|dir| {
+        let mut out = io::stdout().lock();
+        control::list(&dir)?
+            .iter()
+            .try_for_each(|name| writeln!(out, "{name}"))
+    });
+    match listed {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(error),
+    }
+}
+
+fn kill(name: &Name) -> ExitCode {
+    match runtime_dir().and_then(|dir| control::kill(&dir, name)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(error),
+    }
+}
+
+fn attach(name: &Name) -> ExitCode {
     // The terminal is restored by the time this returns.
-    match runtime_dir().and_then(|dir| client::run(&dir)) {
-        Ok(End::Detached) => println!("[detached]"),
-        Ok(End::Exited) => println!("[exited]"),
+    match session_dir(name).and_then(|dir| client::run(&dir, name)) {
+        Ok(End::Detached) => println!("{}", ending("detached", name)),
+        Ok(End::Exited) => println!("{}", ending("exited", name)),
         Ok(End::Lost) => return fail(io::Error::other("lost the connection to the server")),
         Err(error) => return fail(error),
     }
     ExitCode::SUCCESS
 }
 
-fn serve(size: Size) -> ExitCode {
+/// What is printed once the client leaves. It names any session but the default.
+fn ending(how: &str, name: &Name) -> String {
+    if name.is_default() {
+        format!("[{how}]")
+    } else {
+        format!("[{how}: {name}]")
+    }
+}
+
+fn serve(name: &Name, size: Size) -> ExitCode {
     // Leaves the client's terminal, so closing it does not end the session. It
     // fails only for a process group leader, which was not started by a client.
     let _ = rustix::process::setsid();
@@ -50,7 +97,9 @@ fn serve(size: Size) -> ExitCode {
             scrollback: config.scrollback,
             highlight: config.highlight,
         };
-        daemon::run(&runtime_dir()?, options, config.settings, size)
+        let mut settings = config.settings;
+        settings.session = (!name.is_default()).then(|| name.to_string());
+        daemon::run(&session_dir(name)?, options, settings, size)
     });
     match served {
         Ok(()) => ExitCode::SUCCESS,

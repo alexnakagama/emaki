@@ -27,6 +27,8 @@ pub struct Settings {
     pub theme: Theme,
     /// Whether the bottom row shows the status bar.
     pub status_bar: bool,
+    /// The session's name, shown in the bar. `None` for the default one.
+    pub session: Option<String>,
 }
 
 impl Default for Settings {
@@ -37,6 +39,7 @@ impl Default for Settings {
             mouse: true,
             theme: Theme::default(),
             status_bar: true,
+            session: None,
         }
     }
 }
@@ -60,6 +63,10 @@ pub enum Event {
 
 /// Something to be done, in the order returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "effects are few and soon carried out, so a scene is not boxed"
+)]
 pub enum Effect {
     Spawn {
         pane: PaneId,
@@ -112,6 +119,8 @@ pub struct State {
     titles: HashMap<PaneId, String>,
     /// What the button now held down is doing.
     grab: Option<Grab>,
+    /// The session's name, if the bar is to show it.
+    session: Option<String>,
     /// Whether the status bar was asked for.
     status_bar: bool,
     /// Whether the client's view has a row for it.
@@ -161,6 +170,7 @@ impl State {
         let area = pane_area(size, barred);
         let mut state = Self {
             workspaces: Workspaces::new(area.cols, area.rows),
+            session: settings.session,
             status_bar: settings.status_bar,
             barred,
             help: settings.bindings.help(),
@@ -505,6 +515,7 @@ impl State {
             });
             let mode = self.keys.bar_mode();
             Bar {
+                session: self.session.clone(),
                 workspaces,
                 active,
                 panes: panes.collect(),
@@ -1599,6 +1610,18 @@ mod tests {
             match effects.last() {
                 Some(Effect::Draw(scene)) => scene,
                 other => panic!("{other:?}"),
+            }
+        }
+
+        #[test]
+        fn the_bar_names_the_session_of_the_settings() {
+            for session in [None, Some("work".to_string())] {
+                let settings = Settings {
+                    session: session.clone(),
+                    ..Settings::default()
+                };
+                let (_, effects) = State::new(VIEW, settings);
+                assert_eq!(drawn(&effects).bar.as_ref().unwrap().session, session);
             }
         }
 

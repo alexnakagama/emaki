@@ -1,6 +1,7 @@
 # 0011: The client, the socket and the protocol
 
-Status: accepted (2026-12-24)
+Status: accepted (2026-12-24). [ADR 0026](0026-named-sessions.md) adds named sessions, each
+with its own directory and server.
 
 **Context.** [ADR 0010](0010-server-runtime.md) attaches a client in memory. A real one
 is another process, which has to find the server or start it, speak to it over a socket
