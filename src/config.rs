@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
 use crate::server::core::{Bindings, Command, Key, Settings};
-use crate::term::Color;
+use crate::server::render::Theme;
+use crate::term::{Color, Highlight};
 
 /// Lines of history kept for each pane unless the file says otherwise.
 const SCROLLBACK: usize = 10_000;
@@ -32,6 +33,7 @@ pub struct Config {
     pub scrollback: usize,
     /// Program and arguments for new panes; `None` runs the user's shell.
     pub shell: Option<(String, Vec<String>)>,
+    pub highlight: Highlight,
 }
 
 impl Default for Config {
@@ -40,6 +42,7 @@ impl Default for Config {
             settings: Settings::default(),
             scrollback: SCROLLBACK,
             shell: None,
+            highlight: Highlight::default(),
         }
     }
 }
@@ -108,6 +111,8 @@ fn check_program(program: &str, search: Option<&OsStr>) -> Result<(), String> {
 fn parse(text: &str) -> Result<Config, String> {
     let file: File = toml::from_str(text).map_err(|error| error.to_string())?;
     let defaults = Config::default();
+    let highlight = highlight(&file.theme, defaults.highlight);
+    let theme = theme(file.accent, file.theme, defaults.settings.theme)?;
     let prefix = file.prefix.map_or(Key::Char('\x02'), |key| key.0);
     let changes = file.keys.into_iter().map(|(key, bound)| (key.0, bound.0));
     Ok(Config {
@@ -117,14 +122,40 @@ fn parse(text: &str) -> Result<Config, String> {
                 .resize_step
                 .map_or(defaults.settings.resize_step, |step| step.0),
             mouse: file.mouse.unwrap_or(defaults.settings.mouse),
-            accent: file
-                .accent
-                .map_or(defaults.settings.accent, |accent| accent.0),
+            theme,
             status_bar: file.status_bar.unwrap_or(defaults.settings.status_bar),
         },
         scrollback: file.scrollback.map_or(defaults.scrollback, |lines| lines.0),
         shell: file.shell.map(|shell| (shell.0, shell.1)),
+        highlight,
     })
+}
+
+/// The `[theme]` table over `defaults`. The older top-level `accent` still
+/// sets the accent, but only one of the two may.
+fn theme(accent: Option<ThemeColor>, table: ThemeTable, defaults: Theme) -> Result<Theme, String> {
+    if accent.is_some() && table.accent.is_some() {
+        return Err("both `accent` and `theme.accent` are set: keep one".into());
+    }
+    let pick = |chosen: Option<ThemeColor>, default| chosen.map_or(default, |color| color.0);
+    Ok(Theme {
+        accent: pick(accent.or(table.accent), defaults.accent),
+        on_accent: pick(table.on_accent, defaults.on_accent),
+        separator: pick(table.separator, defaults.separator),
+        muted: pick(table.muted, defaults.muted),
+        bar_text: pick(table.bar_text, defaults.bar_text),
+        bar_background: pick(table.bar_background, defaults.bar_background),
+    })
+}
+
+/// The `[theme]` keys for scroll mode, over `defaults`.
+fn highlight(table: &ThemeTable, defaults: Highlight) -> Highlight {
+    let pick = |chosen: &Option<ThemeColor>, default| chosen.as_ref().map_or(default, |c| c.0);
+    Highlight {
+        text: pick(&table.match_text, defaults.text),
+        background: pick(&table.match_background, defaults.background),
+        selection: table.selection.as_ref().map(|c| c.0).or(defaults.selection),
+    }
 }
 
 /// The file as it is written. Each value checks itself, so that its error
@@ -137,10 +168,26 @@ struct File {
     shell: Option<Shell>,
     resize_step: Option<Step>,
     mouse: Option<bool>,
-    accent: Option<Accent>,
+    accent: Option<ThemeColor>,
     status_bar: Option<bool>,
     #[serde(default)]
+    theme: ThemeTable,
+    #[serde(default)]
     keys: BTreeMap<KeyName, Binding>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ThemeTable {
+    accent: Option<ThemeColor>,
+    on_accent: Option<ThemeColor>,
+    separator: Option<ThemeColor>,
+    muted: Option<ThemeColor>,
+    bar_text: Option<ThemeColor>,
+    bar_background: Option<ThemeColor>,
+    match_text: Option<ThemeColor>,
+    match_background: Option<ThemeColor>,
+    selection: Option<ThemeColor>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -206,27 +253,41 @@ impl<'de> Deserialize<'de> for Shell {
     }
 }
 
-/// One of the terminal's 16 colours, by name.
-struct Accent(Color);
+/// One of the terminal's 16 colours by name, its `default`, or `#rrggbb`.
+struct ThemeColor(Color);
 
-impl<'de> Deserialize<'de> for Accent {
+impl<'de> Deserialize<'de> for ThemeColor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        let (name, first) = match text.strip_prefix("bright-") {
-            Some(name) => (name, 8),
-            None => (text.as_str(), 0),
-        };
-        (first..)
-            .zip(COLORS)
-            .find(|&(_, color)| color == name)
-            .map(|(index, _)| Accent(Color::Indexed(index)))
-            .ok_or_else(|| {
-                de::Error::custom(format!(
-                    "unknown colour `{text}`: use {} or their `bright-` forms",
-                    COLORS.join(", ")
-                ))
-            })
+        color(&text).map(ThemeColor).ok_or_else(|| {
+            de::Error::custom(format!(
+                "unknown colour `{text}`: use {} or their `bright-` forms, `default` or `#rrggbb`",
+                COLORS.join(", ")
+            ))
+        })
     }
+}
+
+fn color(text: &str) -> Option<Color> {
+    if text == "default" {
+        return Some(Color::Default);
+    }
+    if let Some(hex) = text.strip_prefix('#') {
+        // `from_str_radix` alone would take a sign.
+        if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let [_, red, green, blue] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+        return Some(Color::Rgb(red, green, blue));
+    }
+    let (name, first) = match text.strip_prefix("bright-") {
+        Some(name) => (name, 8),
+        None => (text, 0),
+    };
+    (first..)
+        .zip(COLORS)
+        .find(|&(_, color)| color == name)
+        .map(|(index, _)| Color::Indexed(index))
 }
 
 #[cfg(test)]
@@ -272,7 +333,10 @@ mod tests {
             bindings: Bindings::new(Key::Char('\x01'), changes).unwrap(),
             resize_step: 8,
             mouse: false,
-            accent: Color::Indexed(12),
+            theme: Theme {
+                accent: Color::Indexed(12),
+                ..Theme::default()
+            },
             status_bar: false,
         };
         assert_eq!(config.settings, expected);
@@ -281,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn an_accent_is_one_of_sixteen_names() {
+    fn an_accent_is_a_name_default_or_hex() {
         let cases = [
             ("black", 0),
             ("green", 2),
@@ -290,8 +354,65 @@ mod tests {
         ];
         for (name, index) in cases.into_iter().chain([("bright-white", 15)]) {
             let config = parse(&format!("accent = \"{name}\"")).unwrap();
-            assert_eq!(config.settings.accent, Color::Indexed(index), "{name}");
+            assert_eq!(
+                config.settings.theme.accent,
+                Color::Indexed(index),
+                "{name}"
+            );
         }
+        let cases = [
+            ("default", Color::Default),
+            ("#1a2B3c", Color::Rgb(0x1a, 0x2b, 0x3c)),
+        ];
+        for (text, color) in cases {
+            let config = parse(&format!("accent = \"{text}\"")).unwrap();
+            assert_eq!(config.settings.theme.accent, color, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_theme_key_is_read() {
+        let config = parse(
+            r##"
+            [theme]
+            accent = "red"
+            on-accent = "white"
+            separator = "#102030"
+            muted = "bright-black"
+            bar-text = "default"
+            bar-background = "blue"
+            "##,
+        )
+        .unwrap();
+        let expected = Theme {
+            accent: Color::Indexed(1),
+            on_accent: Color::Indexed(7),
+            separator: Color::Rgb(0x10, 0x20, 0x30),
+            muted: Color::Indexed(8),
+            bar_text: Color::Default,
+            bar_background: Color::Indexed(4),
+        };
+        assert_eq!(config.settings.theme, expected);
+    }
+
+    #[test]
+    fn scroll_mode_colors_come_from_the_theme() {
+        assert_eq!(parse("").unwrap().highlight, Highlight::default());
+        let text =
+            "[theme]\nmatch-text = \"white\"\nmatch-background = \"blue\"\nselection = \"#010203\"";
+        let expected = Highlight {
+            text: Color::Indexed(7),
+            background: Color::Indexed(4),
+            selection: Some(Color::Rgb(1, 2, 3)),
+        };
+        assert_eq!(parse(text).unwrap().highlight, expected);
+    }
+
+    #[test]
+    fn the_accent_is_set_once() {
+        let error = error("accent = \"red\"\n[theme]\naccent = \"red\"");
+        assert!(error.contains("`accent`"), "{error}");
+        assert!(error.contains("`theme.accent`"), "{error}");
     }
 
     #[test]
@@ -308,6 +429,11 @@ mod tests {
             ("\nshell = []", 2, "needs a program"),
             ("\naccent = \"orange\"", 2, "unknown colour `orange`"),
             ("\naccent = \"bright-\"", 2, "unknown colour `bright-`"),
+            ("\naccent = \"#12345\"", 2, "unknown colour `#12345`"),
+            ("\naccent = \"#+12345\"", 2, "unknown colour `#+12345`"),
+            ("\naccent = \"#gggggg\"", 2, "unknown colour `#gggggg`"),
+            ("\n[theme]\nmuted = \"grey\"", 3, "unknown colour `grey`"),
+            ("\n[theme]\nborder = \"red\"", 3, "unknown field `border`"),
             ("\ncolumn-width = 40", 2, "unknown field `column-width`"),
             ("\n[keys]\nn = \"open\"\nn = \"close\"", 4, "duplicate"),
         ];

@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 use std::mem;
 
-use super::{Frame, Scene, compose, diff};
+use super::{Frame, Scene, Theme, compose, diff};
 use crate::layout::PaneId;
-use crate::term::{Color, Screen, Scroll, Size, Snapshot};
+use crate::term::{Screen, Scroll, Size, Snapshot};
 
 struct Pane {
     screen: Box<dyn Screen>,
@@ -21,8 +21,7 @@ pub struct Painter {
     scene: Scene,
     /// Whether frames ask the client's terminal to report the mouse.
     mouse: bool,
-    /// Marks what has the focus.
-    accent: Color,
+    theme: Theme,
     panes: HashMap<PaneId, Pane>,
     /// The frame the client's terminal shows.
     shown: Option<Frame>,
@@ -31,10 +30,10 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(mouse: bool, accent: Color) -> Self {
+    pub fn new(mouse: bool, theme: Theme) -> Self {
         Self {
             mouse,
-            accent,
+            theme,
             ..Self::default()
         }
     }
@@ -108,7 +107,7 @@ impl Painter {
         compose(
             &self.scene,
             |pane| self.panes.get(&pane).map(|pane| &pane.snapshot),
-            self.accent,
+            &self.theme,
             &mut self.spare,
         );
         let modes = self
@@ -318,7 +317,7 @@ mod tests {
     #[test]
     fn frames_ask_for_the_mouse_only_if_set() {
         for mouse in [false, true] {
-            let mut painter = Painter::new(mouse, Color::Default);
+            let mut painter = Painter::new(mouse, Theme::default());
             let mut out = Vec::new();
             painter.paint(&mut out);
             let on = out.windows(8).any(|bytes| bytes == b"\x1b[?1002h");

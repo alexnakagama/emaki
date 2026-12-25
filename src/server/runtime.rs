@@ -143,10 +143,10 @@ impl Drop for ClientInput {
 pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result<Server> {
     let (core, messages) = channel();
     let (render, render_messages) = channel();
-    let (mouse, accent) = (settings.mouse, settings.accent);
+    let (mouse, theme) = (settings.mouse, settings.theme);
     let render_thread = thread::Builder::new()
         .name("render".into())
-        .spawn(move || render::run(render_messages, mouse, accent))?;
+        .spawn(move || render::run(render_messages, mouse, theme))?;
     let (state, effects) = State::new(size, settings);
     let session = Core {
         options,
@@ -334,6 +334,7 @@ mod tests {
             cwd: None,
             env: Vec::new(),
             scrollback: 100,
+            highlight: Default::default(),
         }
     }
 

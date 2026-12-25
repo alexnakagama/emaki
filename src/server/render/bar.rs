@@ -3,18 +3,23 @@
 
 use unicode_width::UnicodeWidthChar;
 
-use super::{Bar, BarMode, Frame};
+use super::{Bar, BarMode, Frame, Theme};
 use crate::server::core::KeyHint;
 use crate::term::{Cell, CellWidth, Color};
 
 /// Cells between the two ends.
 const GAP: &str = "  ";
 
-/// What goes before each pane.
-const DIVIDER: &str = " │ ";
+/// What goes between the workspaces and the panes.
+const DIVIDER: &str = "│";
 
-/// Text and its colour.
-type Span = (String, Color);
+/// Text and its colours.
+#[derive(Clone)]
+pub(super) struct Span {
+    text: String,
+    fg: Color,
+    bg: Color,
+}
 
 /// How much the left end says of the panes.
 #[derive(Clone, Copy)]
@@ -35,10 +40,11 @@ const LEFT: [(bool, Names); 5] = [
     (false, Names::Left),
 ];
 
-/// Appends the bar to `into` as one more row; its active items are in `accent`.
-/// After the prefix it holds the hints. Otherwise, a bar too wide for the frame says less on the left, then goes without the
-/// right end, and is cut if it still does not fit.
-pub(super) fn draw_bar(bar: &Bar, accent: Color, into: &mut Frame) {
+/// Appends the bar to `into` as one more row; its active items are filled with
+/// the accent. After the prefix it holds the hints. Otherwise, a bar too wide
+/// for the frame says less on the left, then goes without the right end, and is
+/// cut if it still does not fit.
+pub(super) fn draw_bar(bar: &Bar, theme: &Theme, into: &mut Frame) {
     let cols = usize::from(into.size.cols);
     let start = into.cells.len();
     into.cells.resize(start + cols, Cell::default());
@@ -46,18 +52,33 @@ pub(super) fn draw_bar(bar: &Bar, accent: Color, into: &mut Frame) {
     let row = &mut into.cells[start..];
 
     if bar.mode == BarMode::Prefix {
-        write(&hints(&bar.hints, accent, cols), 0, row);
-        return;
+        write(&hints(&bar.hints, theme, cols), 0, row);
+    } else {
+        draw_ends(bar, theme, row);
     }
-    let mut right = right(bar, accent);
+    // What has no colour of its own takes the bar's.
+    for cell in row {
+        if cell.fg == Color::Default {
+            cell.fg = theme.bar_text;
+        }
+        if cell.bg == Color::Default {
+            cell.bg = theme.bar_background;
+        }
+    }
+}
+
+/// The workspaces and panes on the left of `row`, the mode or help on the right.
+fn draw_ends(bar: &Bar, theme: &Theme, row: &mut [Cell]) {
+    let cols = row.len();
+    let mut right = right(bar, theme);
     let end = match width(&right) {
         0 => 0,
         end => GAP.len() + end,
     };
     let mut left = Vec::new();
     for (word, names) in LEFT {
-        left = workspaces(bar, word, accent);
-        left.extend(panes(bar, names, accent));
+        left = workspaces(bar, word, theme);
+        left.extend(panes(bar, names, theme));
         if width(&left) + end <= cols {
             break;
         }
@@ -69,10 +90,27 @@ pub(super) fn draw_bar(bar: &Bar, accent: Color, into: &mut Frame) {
     write(&right, cols - width(&right).min(cols), row);
 }
 
+/// An active item, filled with the accent.
+fn badge(text: &str, theme: &Theme) -> Span {
+    Span {
+        bg: theme.accent,
+        ..colored(&format!(" {text} "), theme.on_accent)
+    }
+}
+
+/// A workspace or pane, filled if it is the active one.
+fn item(text: &str, active: bool, theme: &Theme) -> Span {
+    if active {
+        badge(text, theme)
+    } else {
+        colored(&format!(" {text} "), theme.muted)
+    }
+}
+
 /// `PREFIX` and as many hints as fit in `cols` cells. They are left out from
 /// the end, except that the last one, how to see all keys, goes last.
-fn hints(hints: &[KeyHint], accent: Color, cols: usize) -> Vec<Span> {
-    let label = ("PREFIX".to_string(), accent);
+fn hints(hints: &[KeyHint], theme: &Theme, cols: usize) -> Vec<Span> {
+    let label = badge("PREFIX", theme);
     let Some((last, others)) = hints.split_last() else {
         return vec![label];
     };
@@ -80,7 +118,7 @@ fn hints(hints: &[KeyHint], accent: Color, cols: usize) -> Vec<Span> {
         let mut spans = vec![label.clone()];
         for hint in others.iter().chain([last]) {
             spans.push(plain(GAP));
-            spans.push((hint.keys.clone(), accent));
+            spans.push(colored(&hint.keys, theme.accent));
             spans.push(plain(&format!(" {}", hint.what)));
         }
         spans
@@ -92,29 +130,21 @@ fn hints(hints: &[KeyHint], accent: Color, cols: usize) -> Vec<Span> {
         .unwrap_or_else(|| vec![label.clone()])
 }
 
-/// The workspaces by number, from 1. With `word`, they are called so and the
-/// active one is between brackets.
-fn workspaces(bar: &Bar, word: bool, accent: Color) -> Vec<Span> {
+/// The workspaces by number, from 1. With `word`, they are called so.
+fn workspaces(bar: &Bar, word: bool, theme: &Theme) -> Vec<Span> {
     let mut spans = Vec::new();
     if word {
         spans.push(plain("Workspace "));
     }
     for index in 0..bar.workspaces {
-        if index > 0 {
-            spans.push(plain(" "));
-        }
-        let number = index + 1;
-        spans.push(match index == bar.active {
-            true if word => (format!("[{number}]"), accent),
-            true => (number.to_string(), accent),
-            false => plain(&number.to_string()),
-        });
+        let number = (index + 1).to_string();
+        spans.push(item(&number, index == bar.active, theme));
     }
     spans
 }
 
 /// The panes by number, from 1.
-fn panes(bar: &Bar, names: Names, accent: Color) -> Vec<Span> {
+fn panes(bar: &Bar, names: Names, theme: &Theme) -> Vec<Span> {
     let limit = match names {
         Names::Named(limit) => Some(limit),
         Names::Numbered => None,
@@ -127,9 +157,10 @@ fn panes(bar: &Bar, names: Names, accent: Color) -> Vec<Span> {
             label.push(' ');
             label.push_str(&cut(&pane.name, limit));
         }
-        let color = if pane.focused { accent } else { Color::Default };
-        spans.push(plain(DIVIDER));
-        spans.push((label, color));
+        if index == 0 {
+            spans.push(colored(DIVIDER, theme.separator));
+        }
+        spans.push(item(&label, pane.focused, theme));
     }
     spans
 }
@@ -153,8 +184,8 @@ fn cut(name: &str, limit: usize) -> String {
 }
 
 /// The mode, or in none the keys for help.
-fn right(bar: &Bar, accent: Color) -> Vec<Span> {
-    let mode = |name: &str| (name.to_string(), accent);
+fn right(bar: &Bar, theme: &Theme) -> Vec<Span> {
+    let mode = |name: &str| badge(name, theme);
     match bar.mode {
         BarMode::Normal => bar
             .help_key
@@ -171,14 +202,23 @@ fn right(bar: &Bar, accent: Color) -> Vec<Span> {
     }
 }
 
+/// `text` in `fg`, on the default background.
+pub(super) fn colored(text: &str, fg: Color) -> Span {
+    Span {
+        text: text.to_string(),
+        fg,
+        bg: Color::Default,
+    }
+}
+
 pub(super) fn plain(text: &str) -> Span {
-    (text.to_string(), Color::Default)
+    colored(text, Color::Default)
 }
 
 pub(super) fn width(spans: &[Span]) -> usize {
     spans
         .iter()
-        .flat_map(|(text, _)| text.chars())
+        .flat_map(|span| span.text.chars())
         .filter_map(UnicodeWidthChar::width)
         .sum()
 }
@@ -187,7 +227,7 @@ pub(super) fn width(spans: &[Span]) -> usize {
 pub(super) fn write(spans: &[Span], mut at: usize, row: &mut [Cell]) {
     // Where the last character went, for the marks that combine with it.
     let mut last = None;
-    for (text, fg) in spans {
+    for Span { text, fg, bg } in spans {
         for ch in text.chars() {
             // Control characters have no width and are left out.
             let Some(width) = ch.width() else {
@@ -207,6 +247,7 @@ pub(super) fn write(spans: &[Span], mut at: usize, row: &mut [Cell]) {
             row[at] = Cell {
                 ch,
                 fg: *fg,
+                bg: *bg,
                 width: if width == 2 {
                     CellWidth::Wide
                 } else {
@@ -217,6 +258,7 @@ pub(super) fn write(spans: &[Span], mut at: usize, row: &mut [Cell]) {
             if width == 2 {
                 row[at + 1] = Cell {
                     fg: *fg,
+                    bg: *bg,
                     width: CellWidth::Spacer,
                     ..Cell::default()
                 };
@@ -235,6 +277,17 @@ mod tests {
     use crate::term::Size;
 
     const ACCENT: Color = Color::Indexed(5);
+    const MUTED: Color = Color::Indexed(6);
+    const SEPARATOR: Color = Color::Indexed(7);
+
+    fn theme() -> Theme {
+        Theme {
+            accent: ACCENT,
+            muted: MUTED,
+            separator: SEPARATOR,
+            ..Theme::default()
+        }
+    }
 
     fn pane(name: &str, focused: bool) -> BarPane {
         BarPane {
@@ -262,8 +315,12 @@ mod tests {
 
     /// The bar's row below one blank row.
     fn draw(bar: &Bar, cols: u16) -> Frame {
+        draw_in(&theme(), bar, cols)
+    }
+
+    fn draw_in(theme: &Theme, bar: &Bar, cols: u16) -> Frame {
         let mut frame = Frame::blank(Size { cols, rows: 1 });
-        draw_bar(bar, ACCENT, &mut frame);
+        draw_bar(bar, theme, &mut frame);
         assert_eq!(frame.size, Size { cols, rows: 2 });
         assert_eq!(frame.cells.len(), 2 * usize::from(cols));
         frame.cells.drain(..usize::from(cols));
@@ -285,23 +342,55 @@ mod tests {
         cells.map(|cell| cell.ch).collect()
     }
 
+    /// The characters of the row filled with the accent.
+    fn filled(frame: &Frame) -> String {
+        let cells = frame.cells.iter().filter(|cell| cell.bg == ACCENT);
+        cells.map(|cell| cell.ch).collect()
+    }
+
     #[test]
     fn names_the_workspaces_the_panes_and_the_help() {
         assert_eq!(
             text(&bar(), 80),
-            "Workspace [1] 2 │ 1 sh │ 2 nvim │ 3 cargo test │ 4 top             ctrl-b ? help"
+            "Workspace  1  2 │ 1 sh  2 nvim  3 cargo test  4 top                ctrl-b ? help"
         );
         let frame = draw(&bar(), 80);
-        assert_eq!(coloured(&frame, ACCENT), "[1]3 cargo test");
+        assert_eq!(filled(&frame), " 1  3 cargo test ");
+        assert_eq!(coloured(&frame, theme().on_accent), filled(&frame));
+        assert_eq!(coloured(&frame, MUTED), " 2  1 sh  2 nvim  4 top ");
+        assert_eq!(coloured(&frame, SEPARATOR), "│");
+    }
+
+    #[test]
+    fn the_bar_colours_reach_every_cell_without_its_own() {
+        let theme = Theme {
+            bar_text: Color::Indexed(3),
+            bar_background: Color::Indexed(4),
+            ..theme()
+        };
+        let prefix = Bar {
+            mode: BarMode::Prefix,
+            hints: Bindings::default().hints(),
+            ..bar()
+        };
+        for bar in [bar(), prefix] {
+            let cells = draw_in(&theme, &bar, 80).cells;
+            assert!(cells.iter().all(|cell| cell.fg != Color::Default));
+            let filled = |bg| cells.iter().any(|cell| cell.bg == bg);
+            assert!(filled(theme.bar_background) && filled(ACCENT));
+            assert!(!filled(Color::Default));
+            let last = &cells[79];
+            assert_eq!(last.bg, theme.bar_background);
+        }
     }
 
     #[test]
     fn names_the_mode() {
         for (mode, right) in [
-            (BarMode::Repeat, "REPEAT  no prefix needed"),
+            (BarMode::Repeat, " REPEAT   no prefix needed"),
             (
                 BarMode::Scroll,
-                "SCROLL  v select  / search  y copy  q quit",
+                " SCROLL   v select  / search  y copy  q quit",
             ),
         ] {
             let got = text(&Bar { mode, ..bar() }, 100);
@@ -312,7 +401,7 @@ mod tests {
             panes: Vec::new(),
             ..bar()
         };
-        assert_eq!(text(&unbound, 20), "Workspace [1] 2     ");
+        assert_eq!(text(&unbound, 20), "Workspace  1  2     ");
     }
 
     #[test]
@@ -325,23 +414,24 @@ mod tests {
         let got = text(&prefix, 80);
         assert_eq!(
             got.trim_end(),
-            "PREFIX  c new  s v split  x close  h j k l focus  [ scroll  ? all keys"
+            " PREFIX   c new  s v split  x close  h j k l focus  [ scroll  ? all keys"
         );
         let frame = draw(&prefix, 80);
-        assert_eq!(coloured(&frame, ACCENT), "PREFIXcs vxh j k l[?");
+        assert_eq!(filled(&frame), " PREFIX ");
+        assert_eq!(coloured(&frame, ACCENT), "cs vxh j k l[?");
 
         let at = |cols| text(&prefix, cols).trim_end().to_string();
-        assert_eq!(at(37), "PREFIX  c new  s v split  ? all keys");
-        assert_eq!(at(20), "PREFIX  ? all keys");
-        assert_eq!(at(17), "PREFIX");
-        assert_eq!(at(3), "PRE");
+        assert_eq!(at(39), " PREFIX   c new  s v split  ? all keys");
+        assert_eq!(at(20), " PREFIX   ? all keys");
+        assert_eq!(at(19), " PREFIX");
+        assert_eq!(at(3), " PR");
         assert_eq!(at(0), "");
 
         let unbound = Bar {
             hints: Vec::new(),
             ..prefix
         };
-        assert_eq!(text(&unbound, 8), "PREFIX  ");
+        assert_eq!(text(&unbound, 8), " PREFIX ");
     }
 
     #[test]
@@ -360,12 +450,12 @@ mod tests {
         let got = text(&long, 60);
         assert_eq!(
             got.trim_end(),
-            format!("Workspace [1] │ 1 {}…", "x".repeat(23))
+            format!("Workspace  1 │ 1 {}…", "x".repeat(23))
         );
         let got = text(&long, 40);
         assert_eq!(
             got.trim_end(),
-            format!("Workspace [1] │ 1 {}…", "x".repeat(11))
+            format!("Workspace  1 │ 1 {}…", "x".repeat(11))
         );
     }
 
@@ -373,21 +463,34 @@ mod tests {
     fn a_narrow_bar_says_less_and_then_drops_the_right_end() {
         let at = |cols| text(&bar(), cols);
         assert_eq!(
-            at(69),
-            "Workspace [1] 2 │ 1 sh │ 2 nvim │ 3 cargo test │ 4 top  ctrl-b ? help"
+            at(67),
+            "Workspace  1  2 │ 1 sh  2 nvim  3 cargo test  4 top   ctrl-b ? help"
         );
         // These names are under twelve cells, so they go all at once.
         assert_eq!(
-            at(68),
-            "Workspace [1] 2 │ 1 │ 2 │ 3 │ 4                        ctrl-b ? help"
+            at(66),
+            "Workspace  1  2 │ 1  2  3  4                         ctrl-b ? help"
         );
-        assert_eq!(at(46), "Workspace [1] 2 │ 1 │ 2 │ 3 │ 4  ctrl-b ? help");
-        assert_eq!(at(45), "Workspace [1] 2                 ctrl-b ? help");
-        assert_eq!(at(30), "Workspace [1] 2  ctrl-b ? help");
-        assert_eq!(at(29), "1 2             ctrl-b ? help");
-        assert_eq!(at(17), "1 2              ");
-        assert_eq!(at(2), "1 ");
+        assert_eq!(at(44), "Workspace  1  2 │ 1  2  3  4   ctrl-b ? help");
+        assert_eq!(at(43), "Workspace  1  2               ctrl-b ? help");
+        assert_eq!(at(31), "Workspace  1  2   ctrl-b ? help");
+        assert_eq!(at(30), " 1  2            ctrl-b ? help");
+        assert_eq!(at(21), " 1  2   ctrl-b ? help");
+        assert_eq!(at(20), " 1  2               ");
+        assert_eq!(at(2), " 1");
         assert_eq!(at(0), "");
+    }
+
+    #[test]
+    fn a_background_covers_both_cells_of_a_wide_character() {
+        let span = Span {
+            bg: ACCENT,
+            ..plain("漢")
+        };
+        let mut row = vec![Cell::default(); 3];
+        write(&[span], 0, &mut row);
+        let filled: Vec<bool> = row.iter().map(|cell| cell.bg == ACCENT).collect();
+        assert_eq!(filled, [true, true, false]);
     }
 
     #[test]
@@ -399,9 +502,9 @@ mod tests {
             ..bar()
         };
         let frame = draw(&wide, 22);
-        assert_eq!(text(&wide, 22), "Workspace [1] │ 1 漢e ");
-        assert_eq!(frame.cells[18].width, CellWidth::Wide);
-        assert_eq!(frame.cells[19].width, CellWidth::Spacer);
-        assert_eq!(frame.cells[20].zerowidth.as_deref(), Some(&['\u{301}'][..]));
+        assert_eq!(text(&wide, 22), "Workspace  1 │ 1 漢e  ");
+        assert_eq!(frame.cells[17].width, CellWidth::Wide);
+        assert_eq!(frame.cells[18].width, CellWidth::Spacer);
+        assert_eq!(frame.cells[19].zerowidth.as_deref(), Some(&['\u{301}'][..]));
     }
 }

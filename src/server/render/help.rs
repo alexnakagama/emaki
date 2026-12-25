@@ -1,7 +1,7 @@
 //! Draws the help: the bound keys, in a box over the middle of the panes.
 
 use super::Frame;
-use super::bar::{plain, width, write};
+use super::bar::{colored, plain, width, write};
 use super::compose::half;
 use crate::server::core::HelpLine;
 use crate::term::{Cell, CellWidth, Color};
@@ -72,7 +72,7 @@ pub(super) fn draw_help(lines: &[HelpLine], accent: Color, into: &mut Frame) {
             match line {
                 HelpLine::Heading { name, what } => {
                     let text = format!("{name}{:GAP$}{what}", "");
-                    write(&[(text, accent)], left + 2, row);
+                    write(&[colored(&text, accent)], left + 2, row);
                 }
                 HelpLine::Keys { keys: bound, what } => {
                     write(&[plain(bound)], left + 2, row);

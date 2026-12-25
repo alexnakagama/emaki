@@ -5,7 +5,7 @@ use std::sync::Arc;
 use alacritty_terminal::vte::ansi::Processor;
 
 use super::listener::Listener;
-use super::{PaneScreen, Screen, Size, Snapshot};
+use super::{Highlight, PaneScreen, Screen, Size, Snapshot};
 
 pub(crate) struct Host {
     screen: PaneScreen,
@@ -16,7 +16,7 @@ impl Host {
     pub(crate) fn new(size: Size) -> Self {
         let listener = Listener::new(Arc::new(|_| {}));
         Self {
-            screen: PaneScreen::new(size, 0, listener),
+            screen: PaneScreen::new(size, 0, Highlight::default(), listener),
             parser: Processor::new(),
         }
     }

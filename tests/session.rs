@@ -76,6 +76,7 @@ impl Runtime {
             cwd: None,
             env: env.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
             scrollback: 0,
+            highlight: Default::default(),
         };
         let mouse = Arc::new(Mutex::new(Vec::new()));
         let seen = mouse.clone();

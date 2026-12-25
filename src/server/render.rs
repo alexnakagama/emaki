@@ -10,10 +10,12 @@ mod pacer;
 mod painter;
 mod prompt;
 mod style;
+mod theme;
 mod worker;
 
 pub use compose::compose;
 pub use diff::diff;
+pub use theme::Theme;
 pub use worker::{ClientId, ToClient};
 pub(super) use worker::{RenderMsg, run};
 
@@ -126,7 +128,6 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::layout::PaneId;
-    use crate::term::Color;
     use crate::term::testing::Host;
 
     #[test]
@@ -196,7 +197,7 @@ mod tests {
             compose(
                 &Scene::from(&self.ws),
                 |pane| snapshots.get(pane.0 as usize),
-                Color::Indexed(2),
+                &Theme::default(),
                 &mut frame,
             );
             let mut bytes = Vec::new();

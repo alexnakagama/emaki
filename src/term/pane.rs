@@ -129,7 +129,12 @@ pub fn spawn(
     let pid = pty.child().id();
 
     let listener = Listener::new(on_event.clone());
-    let screen = PaneScreen::new(size, options.scrollback, listener.clone());
+    let screen = PaneScreen::new(
+        size,
+        options.scrollback,
+        options.highlight,
+        listener.clone(),
+    );
     let event_loop = EventLoop::new(
         screen.term(),
         listener.clone(),
@@ -171,6 +176,7 @@ mod tests {
             cwd: None,
             env: Vec::new(),
             scrollback: 100,
+            highlight: Default::default(),
         }
     }
 

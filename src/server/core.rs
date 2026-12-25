@@ -12,8 +12,8 @@ use keys::{Action, Keys};
 use mouse::{Kind, Mouse};
 
 use crate::layout::{PaneId, Placement, Workspace, Workspaces};
-use crate::server::render::{Bar, BarMode, BarPane, Scene};
-use crate::term::{Color, MouseModes, Paste, Reports, Scroll, Size};
+use crate::server::render::{Bar, BarMode, BarPane, Scene, Theme};
+use crate::term::{MouseModes, Paste, Reports, Scroll, Size};
 
 /// What the user can choose about a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,8 +23,8 @@ pub struct Settings {
     pub resize_step: u8,
     /// Whether the client's terminal reports the mouse to us.
     pub mouse: bool,
-    /// The colour of what marks the focus, one of the terminal's 16.
-    pub accent: Color,
+    /// The colours of what is drawn around the panes.
+    pub theme: Theme,
     /// Whether the bottom row shows the status bar.
     pub status_bar: bool,
 }
@@ -35,7 +35,7 @@ impl Default for Settings {
             bindings: Bindings::default(),
             resize_step: 5,
             mouse: true,
-            accent: Color::Indexed(2),
+            theme: Theme::default(),
             status_bar: true,
         }
     }

@@ -74,7 +74,6 @@ scrollback = 20000          # lines per pane, at most 1000000; default 10000
 shell = ["bash", "-l"]      # program and arguments; default is your shell
 resize-step = 10            # cells, 1 to 255; default 5
 mouse = false               # default true
-accent = "blue"             # marks the focus; default "green"
 status-bar = false          # default true
 
 [keys]                      # merged over the default keys
@@ -83,14 +82,27 @@ c = "none"                  # unbinds
 H = "shrink"
 L = "grow"
 "|" = "open-right"
+
+[theme]                     # colours; the values shown are the defaults
+accent = "green"            # marks the focus
+on-accent = "black"         # text on the accent
+separator = "bright-black"  # lines between panes, and the bar's divider
+muted = "bright-black"      # inactive names in the bar
+bar-text = "default"
+bar-background = "default"
+match-text = "black"        # a search match
+match-background = "yellow"
+# selection = "blue"        # behind the selection; unset, it is in inverse
 ```
 
 A key is a printable character, `space`, `enter`, `tab`, `up`, `down`, `left`, `right`,
 `page-up`, `page-down`, `ctrl-a` to `ctrl-z` (`tab` and `enter` stand for `ctrl-i` and
 `ctrl-m`) or `ctrl-space`.
 
-`accent` is `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white` or the
-`bright-` form of one.
+A colour is `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, the
+`bright-` form of one, `default` for the terminal's own, or `#rrggbb`. A top-level `accent`
+is the older form of `theme.accent`, and setting both is an error
+([ADR 0025](decisions/0025-theme.md)).
 
 The commands are `open`, `open-right`, `open-below`, `close`, `focus-left`, `focus-right`,
 `focus-up`, `focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
@@ -171,7 +183,9 @@ Composing and diffing in `server::render` are pure
   scrolled pane. It dims the panes without the focus, then draws the hint of an empty
   workspace and the help over the panes, and the status bar in a row below it
   ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the panes, and after the prefix
-  holds key hints instead ([ADR 0021](decisions/0021-readable-ui.md)).
+  holds key hints instead ([ADR 0021](decisions/0021-readable-ui.md)). It joins the lines
+  where they meet, fills the bar's active items and colours all of this from the theme
+  ([ADR 0025](decisions/0025-theme.md)).
 - `diff` turns the previous and next frame into the bytes for the host terminal. A frame
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
   ([ADR 0018](decisions/0018-host-modes.md)), and whether the host should report the mouse

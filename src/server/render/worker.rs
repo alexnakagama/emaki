@@ -7,11 +7,11 @@ use std::time::Instant;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use super::Scene;
 use super::pacer::Pacer;
 use super::painter::Painter;
+use super::{Scene, Theme};
 use crate::layout::PaneId;
-use crate::term::{Color, Screen, Scroll, Size};
+use crate::term::{Screen, Scroll, Size};
 
 /// The longest text forwarded to a clipboard. One much longer would not fit in
 /// a frame the client accepts.
@@ -159,10 +159,10 @@ impl Worker {
 
 /// Handles messages and draws until told to exit, or until no one can send.
 /// `mouse` is whether the client's terminal is asked to report the mouse, and
-/// `accent` marks what has the focus.
-pub(in crate::server) fn run(messages: Receiver<RenderMsg>, mouse: bool, accent: Color) {
+/// `theme` colours what is drawn around the panes.
+pub(in crate::server) fn run(messages: Receiver<RenderMsg>, mouse: bool, theme: Theme) {
     let mut worker = Worker {
-        painter: Painter::new(mouse, accent),
+        painter: Painter::new(mouse, theme),
         ..Worker::default()
     };
     loop {
@@ -252,7 +252,7 @@ mod tests {
         fn new() -> Self {
             let (render, messages) = channel();
             let (letters, fake) = channel();
-            let thread = thread::spawn(move || run(messages, true, Color::Default));
+            let thread = thread::spawn(move || run(messages, true, Theme::default()));
             let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
             ws.open(PANE);
             let screen = Fake {

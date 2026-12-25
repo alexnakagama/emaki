@@ -148,6 +148,7 @@ mod tests {
                 cwd: None,
                 env: Vec::new(),
                 scrollback: 100,
+                highlight: Default::default(),
             };
             let server = Arc::new(start(options, Settings::default(), VIEW).unwrap());
             let (done, returned) = channel();

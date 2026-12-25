@@ -17,7 +17,8 @@ use alacritty_terminal::vte::ansi::CursorShape;
 
 use super::listener::Listener;
 use super::{
-    Color, Cursor, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition, Size, Snapshot, cell,
+    Cursor, Highlight, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition, Size, Snapshot,
+    cell,
 };
 
 /// How far outside the view a wrapped line is followed to find its matches.
@@ -36,10 +37,16 @@ pub struct PaneScreen {
     pattern: Option<RegexSearch>,
     /// Whether the last step was a search that matched nothing.
     missed: bool,
+    highlight: Highlight,
 }
 
 impl PaneScreen {
-    pub(super) fn new(size: Size, scrollback: usize, listener: Listener) -> Self {
+    pub(super) fn new(
+        size: Size,
+        scrollback: usize,
+        highlight: Highlight,
+        listener: Listener,
+    ) -> Self {
         let size = clamp(size);
         let config = Config {
             scrolling_history: scrollback,
@@ -53,6 +60,7 @@ impl PaneScreen {
             mouse: MouseModes::default(),
             pattern: None,
             missed: false,
+            highlight,
         }
     }
 
@@ -227,6 +235,7 @@ impl Screen for PaneScreen {
         into.cells.clear();
         let selection = content.selection;
         let at = content.cursor.point;
+        let highlight = self.highlight;
         into.cells.extend(content.display_iter.map(|item| {
             let mut cell = cell::convert(item.cell);
             let next = matches.partition_point(|found| *found.end() < item.point);
@@ -234,11 +243,14 @@ impl Screen for PaneScreen {
                 .get(next)
                 .is_some_and(|found| found.contains(&item.point))
             {
-                (cell.fg, cell.bg) = (Color::Indexed(0), Color::Indexed(3));
+                (cell.fg, cell.bg) = (highlight.text, highlight.background);
             }
             // A hidden cursor, so that the ends of the selection are included.
             if selection.is_some_and(|range| range.contains_cell(&item, at, CursorShape::Hidden)) {
-                cell.attrs.inverse = !cell.attrs.inverse;
+                match highlight.selection {
+                    Some(color) => (cell.bg, cell.attrs.inverse) = (color, false),
+                    None => cell.attrs.inverse = !cell.attrs.inverse,
+                }
             }
             cell
         }));
@@ -372,7 +384,9 @@ mod tests {
         let (tx, rx) = channel();
         // Some tests drop the receiver, having no use for events.
         let listener = Listener::new(Arc::new(move |event| _ = tx.send(event)));
-        (PaneScreen::new(Size { cols, rows }, 100, listener), rx)
+        let size = Size { cols, rows };
+        let screen = PaneScreen::new(size, 100, Highlight::default(), listener);
+        (screen, rx)
     }
 
     fn feed(screen: &PaneScreen, bytes: &str) {
@@ -1001,6 +1015,26 @@ mod tests {
         assert_eq!(highlighted(&mut screen)[1], [0]);
         screen.scroll(Scroll::Stop);
         assert_eq!(matched(&mut screen), vec![Vec::<usize>::new(); 3]);
+    }
+
+    #[test]
+    fn highlights_take_the_chosen_colors() {
+        let (mut screen, _rx) = screen(4, 1);
+        screen.highlight = Highlight {
+            text: Color::Indexed(7),
+            background: Color::Indexed(4),
+            selection: Some(Color::Rgb(1, 2, 3)),
+        };
+        feed(&screen, "\x1b[7mab\x1b[0mab");
+        screen.search("ab");
+        let got = snapshot(&mut screen);
+        let colors = (got.cells[0].fg, got.cells[0].bg);
+        assert_eq!(colors, (Color::Indexed(7), Color::Indexed(4)));
+        screen.scroll(Scroll::Top);
+        screen.scroll(Scroll::Select);
+        let selected = &snapshot(&mut screen).cells[0];
+        assert_eq!(selected.bg, Color::Rgb(1, 2, 3));
+        assert!(!selected.attrs.inverse);
     }
 
     #[test]

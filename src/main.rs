@@ -48,6 +48,7 @@ fn serve(size: Size) -> ExitCode {
             cwd: None,
             env: Vec::new(),
             scrollback: config.scrollback,
+            highlight: config.highlight,
         };
         daemon::run(&runtime_dir()?, options, config.settings, size)
     });

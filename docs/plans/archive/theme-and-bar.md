@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Theme, styled bar and joined separators
 **Goal:** Make emaki look finished: configurable colours, a status bar with filled active items, and separators that join. No pane loses a cell.
 **ADR:** new 0025 (task 9). Keeps [0006](../../decisions/0006-layout-behaviour.md) (no title rows or outer border); replaces the bar look of [0021](../../decisions/0021-readable-ui.md).

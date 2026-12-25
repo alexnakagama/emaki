@@ -7,21 +7,20 @@ use super::bar::draw_bar;
 use super::help::draw_help;
 use super::hint::draw_hint;
 use super::prompt::draw_prompt;
-use super::{Frame, Scene};
+use super::{Frame, Scene, Theme};
 use crate::layout::{Line, PaneId, Placement, Side};
 use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Size, Snapshot};
 
 const VERTICAL: char = '│';
 const HORIZONTAL: char = '─';
-const UNFOCUSED: Color = Color::Indexed(8);
 
 /// Draws `scene` into `into`, reusing its buffers. A pane without a snapshot is
 /// blank, as is any part of a placement its snapshot does not reach. Panes
-/// without the focus are dimmed; `accent` marks what has it.
+/// without the focus are dimmed; `theme` colours what is drawn around them.
 pub fn compose<'a>(
     scene: &Scene,
     snapshot: impl Fn(PaneId) -> Option<&'a Snapshot>,
-    accent: Color,
+    theme: &Theme,
     into: &mut Frame,
 ) {
     into.size = scene.view;
@@ -32,21 +31,21 @@ pub fn compose<'a>(
 
     for placement in &scene.panes {
         if let Some(snapshot) = snapshot(placement.pane) {
-            draw_pane(placement, snapshot, accent, into);
+            draw_pane(placement, snapshot, theme.accent, into);
         }
     }
-    draw_lines(scene, accent, into);
+    draw_lines(scene, theme, into);
     draw_hint(&scene.hint, into);
     if let Some(help) = &scene.help {
-        draw_help(help, accent, into);
+        draw_help(help, theme.accent, into);
     }
     // Last: it is a row below the view.
     if let Some(bar) = &scene.bar {
-        draw_bar(bar, accent, into);
+        draw_bar(bar, theme, into);
     }
     // Over the bar, or over the panes' last row without one.
     if let Some(query) = &scene.prompt {
-        draw_prompt(query, accent, into);
+        draw_prompt(query, theme.accent, into);
     }
 }
 
@@ -132,7 +131,7 @@ fn draw_position(
         }
     }
     for (col, ch) in (start..).zip(label.chars()) {
-        let mut cell = line(ch, Some(accent));
+        let mut cell = line(ch, accent);
         cell.attrs.dim = !placement.focused;
         into.cells[at(col)] = cell;
     }
@@ -157,7 +156,7 @@ pub(super) fn half(cell: &Cell) -> Cell {
     }
 }
 
-fn draw_lines(scene: &Scene, accent: Color, into: &mut Frame) {
+fn draw_lines(scene: &Scene, theme: &Theme, into: &mut Frame) {
     let focused = scene.panes.iter().find(|placement| placement.focused);
     let width = usize::from(into.size.cols);
     let Size { cols, rows } = into.size;
@@ -175,9 +174,46 @@ fn draw_lines(scene: &Scene, accent: Color, into: &mut Frame) {
                 // In the accent only where the line touches the focused pane.
                 let beside = focused.is_some_and(|pane| touches(pane, side, col, row));
                 let to = row as usize * width + col as usize;
-                into.cells[to] = line(ch, beside.then_some(accent));
+                let color = if beside {
+                    theme.accent
+                } else {
+                    theme.separator
+                };
+                into.cells[to] = line(ch, color);
             }
         }
+        // The line ends against the ones drawn before it, or outside the view.
+        let ends = match side {
+            Side::Right => [(x, y - 1, Arm::Down), (x, y + i64::from(len), Arm::Up)],
+            Side::Below => [(x - 1, y, Arm::Right), (x + i64::from(len), y, Arm::Left)],
+        };
+        for (col, row, arm) in ends {
+            if (0..i64::from(cols)).contains(&col) && (0..i64::from(rows)).contains(&row) {
+                let cell = &mut into.cells[row as usize * width + col as usize];
+                cell.ch = join(cell.ch, arm);
+            }
+        }
+    }
+}
+
+/// The side of a junction that another line comes in from.
+#[derive(Clone, Copy)]
+enum Arm {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// The separator `ch` with one more `arm`; any other `ch` is unchanged.
+fn join(ch: char, arm: Arm) -> char {
+    match (ch, arm) {
+        (VERTICAL, Arm::Right) => '├',
+        (VERTICAL, Arm::Left) => '┤',
+        (HORIZONTAL, Arm::Down) => '┬',
+        (HORIZONTAL, Arm::Up) => '┴',
+        ('├', Arm::Left) | ('┤', Arm::Right) | ('┬', Arm::Up) | ('┴', Arm::Down) => '┼',
+        _ => ch,
     }
 }
 
@@ -191,11 +227,11 @@ fn touches(pane: &Placement, side: Side, col: i64, row: i64) -> bool {
     }
 }
 
-/// A cell of a border or position label, in the accent if it has one.
-fn line(ch: char, accent: Option<Color>) -> Cell {
+/// A cell of a border or position label.
+fn line(ch: char, color: Color) -> Cell {
     Cell {
         ch,
-        fg: accent.unwrap_or(UNFOCUSED),
+        fg: color,
         ..Cell::default()
     }
 }
@@ -209,6 +245,15 @@ mod tests {
     const PANE: PaneId = PaneId(1);
     const RED: Color = Color::Indexed(1);
     const ACCENT: Color = Color::Indexed(5);
+    const SEPARATOR: Color = Color::Indexed(6);
+
+    fn theme() -> Theme {
+        Theme {
+            accent: ACCENT,
+            separator: SEPARATOR,
+            ..Theme::default()
+        }
+    }
 
     /// A snapshot of `rows`, where `漢` takes two columns and every cell has a
     /// red background.
@@ -265,7 +310,7 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| Some(snapshot), ACCENT, &mut frame);
+        compose(&scene, |_| Some(snapshot), &theme(), &mut frame);
         frame
     }
 
@@ -384,7 +429,7 @@ mod tests {
             panes: vec![placement(0, 3, 1)],
             ..Scene::default()
         };
-        compose(&scene, |_| None, ACCENT, &mut frame);
+        compose(&scene, |_| None, &theme(), &mut frame);
         assert_eq!(frame, Frame::blank(scene.view));
     }
 
@@ -414,9 +459,9 @@ mod tests {
         };
         let shot = snapshot(&["abc"]);
         let mut frame = Frame::default();
-        compose(&scene, |_| Some(&shot), ACCENT, &mut frame);
+        compose(&scene, |_| Some(&shot), &theme(), &mut frame);
         assert_eq!(frame.size, Size { cols: 3, rows: 2 });
-        assert_eq!(text(&frame), ["abc", "1  "]);
+        assert_eq!(text(&frame), ["abc", " 1 "]);
         assert_eq!(frame.cursor, Some(Cursor { col: 0, row: 0 }));
     }
 
@@ -428,7 +473,7 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, ACCENT, &mut frame);
+        compose(&scene, |_| None, &theme(), &mut frame);
         assert_eq!(text(&frame), ["         ", "  Empty  ", "         "]);
 
         let helped = Scene {
@@ -438,7 +483,7 @@ mod tests {
             }]),
             ..scene
         };
-        compose(&helped, |_| None, ACCENT, &mut frame);
+        compose(&helped, |_| None, &theme(), &mut frame);
         assert!(text(&frame)[1].starts_with('│'), "{:?}", text(&frame));
     }
 
@@ -466,10 +511,10 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, ACCENT, &mut frame);
+        compose(&scene, |_| None, &theme(), &mut frame);
         assert_eq!(text(&frame), [" │  │  │", " │  │  │"]);
         let colors = [1, 4, 7].map(|col| frame.cells[col].fg);
-        assert_eq!(colors, [ACCENT, ACCENT, UNFOCUSED]);
+        assert_eq!(colors, [ACCENT, ACCENT, SEPARATOR]);
     }
 
     fn vertical(x: i32, len: u16) -> Line {
@@ -495,7 +540,7 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, ACCENT, &mut frame);
+        compose(&scene, |_| None, &theme(), &mut frame);
         assert_eq!(text(&frame), ["──────", "      "]);
         let accented: Vec<_> = (0..6).filter(|&at| frame.cells[at].fg == ACCENT).collect();
         assert_eq!(accented, [2, 3]);
@@ -548,16 +593,16 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, ACCENT, &mut frame);
+        compose(&scene, |_| None, &theme(), &mut frame);
         assert_eq!(
             text(&frame),
             [
                 "  │  ",
-                "──│──",
+                "──┼──",
                 "  │  ",
-                "──│  ",
+                "──┤  ",
                 "  │  ",
-                "──│  ",
+                "──┤  ",
                 "  │  "
             ]
         );
@@ -628,6 +673,66 @@ mod tests {
         );
     }
 
+    /// The rows of a frame with nothing but `lines`.
+    fn joined(cols: u16, rows: u16, lines: Vec<Line>) -> Vec<String> {
+        let scene = Scene {
+            view: Size { cols, rows },
+            lines,
+            ..Scene::default()
+        };
+        let mut frame = Frame::default();
+        compose(&scene, |_| None, &theme(), &mut frame);
+        text(&frame)
+    }
+
+    #[test]
+    fn a_line_ending_on_another_makes_a_t() {
+        let right = joined(5, 3, vec![vertical(2, 3), horizontal(3, 1, 2)]);
+        assert_eq!(right, ["  │  ", "  ├──", "  │  "]);
+        let left = joined(5, 3, vec![vertical(2, 3), horizontal(0, 1, 2)]);
+        assert_eq!(left, ["  │  ", "──┤  ", "  │  "]);
+        let below = Line {
+            y: 2,
+            ..vertical(1, 1)
+        };
+        let down = joined(3, 3, vec![horizontal(0, 1, 3), below]);
+        assert_eq!(down, ["   ", "─┬─", " │ "]);
+        let up = joined(3, 3, vec![horizontal(0, 1, 3), vertical(1, 1)]);
+        assert_eq!(up, [" │ ", "─┴─", "   "]);
+    }
+
+    #[test]
+    fn lines_ending_on_both_sides_make_a_cross() {
+        let sides = [horizontal(0, 1, 2), horizontal(3, 1, 2)];
+        for [first, second] in [sides, [sides[1], sides[0]]] {
+            let got = joined(5, 3, vec![vertical(2, 3), first, second]);
+            assert_eq!(got, ["  │  ", "──┼──", "  │  "]);
+        }
+        let below = Line {
+            y: 2,
+            ..vertical(1, 1)
+        };
+        let ends = [vertical(1, 1), below];
+        for [first, second] in [ends, [ends[1], ends[0]]] {
+            let got = joined(3, 3, vec![horizontal(0, 1, 3), first, second]);
+            assert_eq!(got, [" │ ", "─┼─", " │ "]);
+        }
+    }
+
+    #[test]
+    fn only_the_ends_in_view_are_joined() {
+        // The second and third end outside the view on their far side, and the
+        // last on both. The first starts just outside it, and still meets the
+        // junction in view.
+        let lines = vec![
+            vertical(2, 9),
+            horizontal(3, 1, 9),
+            horizontal(-9, 1, 11),
+            horizontal(3, 7, 2),
+        ];
+        assert_eq!(joined(3, 3, lines), ["  │", "──┼", "  │"]);
+    }
+
     #[test]
     fn lines_are_clipped() {
         let scene = Scene {
@@ -646,7 +751,7 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, ACCENT, &mut frame);
+        compose(&scene, |_| None, &theme(), &mut frame);
         assert_eq!(text(&frame), ["──  ", "   ─", "  │ "]);
     }
 }

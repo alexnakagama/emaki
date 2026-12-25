@@ -3,7 +3,7 @@
 use unicode_width::UnicodeWidthChar;
 
 use super::Frame;
-use super::bar::{plain, write};
+use super::bar::{colored, plain, write};
 use crate::term::{Cell, Color, Cursor};
 
 /// Writes `/query` over the last row of `into` and puts the cursor after it. A
@@ -27,7 +27,7 @@ pub(super) fn draw_prompt(query: &str, accent: Color, into: &mut Frame) {
         (room, start) = (left, at);
     }
     let shown = &query[start..];
-    write(&[("/".to_string(), accent), plain(shown)], 0, row);
+    write(&[colored("/", accent), plain(shown)], 0, row);
     let col = cols.saturating_sub(2) - room + 1;
     into.cursor = Some(Cursor {
         // Both are within the frame, whose sides are `u16`.

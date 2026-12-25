@@ -64,6 +64,7 @@ mod tests {
             cwd: None,
             env: Vec::new(),
             scrollback: 100,
+            highlight: Default::default(),
         }
     }
 

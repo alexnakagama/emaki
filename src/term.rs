@@ -51,6 +51,28 @@ pub struct PaneOptions {
     pub env: Vec<(String, String)>,
     /// Lines of history kept above the screen.
     pub scrollback: usize,
+    pub highlight: Highlight,
+}
+
+/// How scroll mode marks text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Highlight {
+    /// The text of a search match.
+    pub text: Color,
+    /// Behind a search match.
+    pub background: Color,
+    /// Behind the selection; `None` draws it in inverse.
+    pub selection: Option<Color>,
+}
+
+impl Default for Highlight {
+    fn default() -> Self {
+        Self {
+            text: Color::Indexed(0),
+            background: Color::Indexed(3),
+            selection: None,
+        }
+    }
 }
 
 /// A copy of the visible screen.
