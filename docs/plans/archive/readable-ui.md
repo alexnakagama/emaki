@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Readable UI: named columns, key hints, grouped help
 **Goal:** Someone who has never read the docs can tell what the bar shows, which columns are hidden, and which key to press next.   **ADR:** new 0021 (task 8); amends [0020](../../decisions/0020-visible-ui.md)
 ## Decisions

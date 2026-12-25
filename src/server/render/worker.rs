@@ -40,7 +40,7 @@ pub(in crate::server) enum RenderMsg {
     Dirty(PaneId),
     /// Text for the client's clipboard.
     Copy(String),
-    Scene(Scene),
+    Scene(Box<Scene>),
     Attach(ClientId, Sender<ToClient>),
     Detach(ClientId),
     Ack(ClientId),
@@ -88,7 +88,7 @@ impl Worker {
                 }
             }
             RenderMsg::Scene(scene) => {
-                self.painter.set_scene(scene, Instant::now());
+                self.painter.set_scene(*scene, Instant::now());
                 self.pacer.request();
             }
             RenderMsg::Attach(id, sender) => {
@@ -269,7 +269,7 @@ mod tests {
                 thread,
             };
             rig.send(RenderMsg::Open(PANE, Box::new(screen)));
-            rig.send(RenderMsg::Scene(Scene::from(&ws)));
+            rig.send(RenderMsg::Scene(Box::new(Scene::from(&ws))));
             rig
         }
 
@@ -421,7 +421,7 @@ mod tests {
         for pane in [PANE, PaneId(1), PaneId(2)] {
             ws.open(pane, Width::Half);
         }
-        rig.send(RenderMsg::Scene(Scene::from(&ws)));
+        rig.send(RenderMsg::Scene(Box::new(Scene::from(&ws))));
         let client = rig.attach(1);
         let mut host = Host::new(VIEW);
         host.feed(frame(&client).as_bytes());
@@ -442,7 +442,7 @@ mod tests {
         let mut want = Host::new(VIEW);
         want.feed(&bytes);
 
-        rig.send(RenderMsg::Scene(end));
+        rig.send(RenderMsg::Scene(Box::new(end)));
         rig.send(RenderMsg::Ack(ClientId(1)));
         (client, host, want.snapshot())
     }

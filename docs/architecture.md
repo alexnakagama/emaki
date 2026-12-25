@@ -140,8 +140,9 @@ colour, palette changes and replies to colour or pixel-size queries.
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
 - With a status bar, panes are laid out in one row less than the view. The scene carries
-  what the bar and the help say, with titles stripped of control characters
-  ([ADR 0020](decisions/0020-visible-ui.md)).
+  what the bar, the help and an empty workspace say: the columns' names, from titles stripped
+  of control characters, and hints made from the bound keys
+  ([ADR 0020](decisions/0020-visible-ui.md), [ADR 0021](decisions/0021-readable-ui.md)).
 
 `server::runtime` runs the core thread, which receives the events and carries out the
 effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
@@ -157,8 +158,10 @@ Composing and diffing in `server::render` are pure
   separators and dividers of the whole strip. `Scene::shifted` moves it sideways and keeps
   what is in view.
 - `compose` draws a scene and the panes' snapshots into a `Frame`, with the position of a
-  scrolled pane. It dims the panes without the focus, then draws the help over the strip and
-  the status bar in a row below it ([ADR 0020](decisions/0020-visible-ui.md)).
+  scrolled pane. It dims the panes without the focus, then draws the hint of an empty
+  workspace and the help over the strip, and the status bar in a row below it
+  ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the columns, and after the prefix
+  holds key hints instead ([ADR 0021](decisions/0021-readable-ui.md)).
 - `diff` turns the previous and next frame into the bytes for the host terminal. A frame
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
   ([ADR 0018](decisions/0018-host-modes.md)), and whether the host should report the mouse

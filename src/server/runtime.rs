@@ -242,7 +242,7 @@ impl Core {
                 Effect::Scroll { pane, scroll } => {
                     self.render(RenderMsg::Scroll(pane, scroll))?;
                 }
-                Effect::Draw(scene) => self.render(RenderMsg::Scene(scene))?,
+                Effect::Draw(scene) => self.render(RenderMsg::Scene(Box::new(scene)))?,
                 Effect::Detach => self.detach()?,
                 Effect::Exit => return Err(Stop),
             }
@@ -450,7 +450,7 @@ mod tests {
         term.wait_for("got:above");
 
         term.client.input(b"\x02J".to_vec());
-        term.wait_until(|text| text.trim().is_empty());
+        term.wait_until(|text| text.contains("Empty workspace") && !text.contains("got:above"));
         term.client.input(b"\x02c".to_vec());
         term.wait_for("ready");
         term.client.input(b"below\r".to_vec());

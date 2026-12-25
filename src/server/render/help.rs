@@ -17,10 +17,16 @@ const EDGES: usize = 4;
 pub(super) fn draw_help(lines: &[HelpLine], accent: Color, into: &mut Frame) {
     into.cursor = None;
     let (cols, rows) = (usize::from(into.size.cols), usize::from(into.size.rows));
-    let keys = lines.iter().map(|line| width(&[plain(&line.keys)])).max();
-    let keys = keys.unwrap_or(0);
-    let what = lines.iter().map(|line| width(&[plain(line.what)])).max();
-    let wide = (keys + GAP + what.unwrap_or(0) + EDGES).min(cols);
+    let keys = lines.iter().filter_map(|line| match line {
+        HelpLine::Keys { keys, .. } => Some(width(&[plain(keys)])),
+        HelpLine::Heading { .. } => None,
+    });
+    let keys = keys.max().unwrap_or(0);
+    let longest = lines.iter().map(|line| match line {
+        HelpLine::Heading { name, what } => width(&[plain(name)]) + GAP + width(&[plain(what)]),
+        HelpLine::Keys { what, .. } => keys + GAP + width(&[plain(what)]),
+    });
+    let wide = (longest.max().unwrap_or(0) + EDGES).min(cols);
     let high = (lines.len() + 2).min(rows);
     if wide < 2 || high < 2 {
         return;
@@ -63,8 +69,16 @@ pub(super) fn draw_help(lines: &[HelpLine], accent: Color, into: &mut Frame) {
         if at + 1 == inner && lines.len() > inner {
             write(&[plain("…")], left + 2, row);
         } else {
-            write(&[plain(&line.keys)], left + 2, row);
-            write(&[plain(line.what)], left + 2 + keys + GAP, row);
+            match line {
+                HelpLine::Heading { name, what } => {
+                    let text = format!("{name}{:GAP$}{what}", "");
+                    write(&[(text, accent)], left + 2, row);
+                }
+                HelpLine::Keys { keys: bound, what } => {
+                    write(&[plain(bound)], left + 2, row);
+                    write(&[plain(what)], left + 2 + keys + GAP, row);
+                }
+            }
         }
     }
 }
@@ -77,12 +91,15 @@ mod tests {
     const ACCENT: Color = Color::Indexed(5);
 
     fn lines() -> Vec<HelpLine> {
-        [("c", "open"), ("h left", "focus left"), ("?", "help")]
-            .map(|(keys, what)| HelpLine {
-                keys: keys.into(),
-                what,
-            })
-            .into()
+        let keys = |keys: &str, what| HelpLine::Keys {
+            keys: keys.into(),
+            what,
+        };
+        vec![
+            keys("c", "open"),
+            keys("h left", "focus left"),
+            keys("?", "help"),
+        ]
     }
 
     /// The help drawn over a frame full of `x`.
@@ -120,6 +137,19 @@ mod tests {
         );
         assert_eq!(frame.cells[26 + 2].fg, ACCENT);
         assert_eq!(frame.cells[2 * 26 + 4].fg, Color::Default);
+    }
+
+    #[test]
+    fn draws_headings_in_the_accent() {
+        let mut frame = Frame::blank(Size { cols: 26, rows: 4 });
+        let heading = HelpLine::Heading {
+            name: "Panes",
+            what: "stacked in a column",
+        };
+        draw_help(&[heading], ACCENT, &mut frame);
+        // The heading is cut like any other line.
+        assert_eq!(text(&frame)[1], "│ Panes  stacked in a co │");
+        assert_eq!(frame.cells[26 + 2].fg, ACCENT);
     }
 
     #[test]

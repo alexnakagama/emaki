@@ -1,10 +1,11 @@
-//! Draws a scene's panes, separators, dividers, help and status
-//! bar into a frame.
+//! Draws a scene's panes, separators, dividers, hint, help and
+//! status bar into a frame.
 
 use std::ops::Range;
 
 use super::bar::draw_bar;
 use super::help::draw_help;
+use super::hint::draw_hint;
 use super::{Frame, Scene};
 use crate::layout::{Divider, PaneId, Placement};
 use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Snapshot};
@@ -35,6 +36,7 @@ pub fn compose<'a>(
     }
     draw_separators(scene, accent, into);
     draw_dividers(scene, accent, into);
+    draw_hint(&scene.hint, into);
     if let Some(help) = &scene.help {
         draw_help(help, accent, into);
     }
@@ -195,6 +197,7 @@ fn line(ch: char, accent: Option<Color>) -> Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::core::HelpLine;
     use crate::server::render::{Bar, BarMode};
     use crate::term::Size;
 
@@ -398,7 +401,7 @@ mod tests {
                 workspaces: 1,
                 active: 0,
                 columns: Vec::new(),
-                title: None,
+                hints: Vec::new(),
                 mode: BarMode::Normal,
                 help_key: None,
             }),
@@ -410,6 +413,28 @@ mod tests {
         assert_eq!(frame.size, Size { cols: 3, rows: 2 });
         assert_eq!(text(&frame), ["abc", "1  "]);
         assert_eq!(frame.cursor, Some(Cursor { col: 0, row: 0 }));
+    }
+
+    #[test]
+    fn the_hint_is_over_the_strip_and_under_the_help() {
+        let scene = Scene {
+            view: Size { cols: 9, rows: 3 },
+            hint: vec!["Empty".into()],
+            ..Scene::default()
+        };
+        let mut frame = Frame::default();
+        compose(&scene, |_| None, ACCENT, &mut frame);
+        assert_eq!(text(&frame), ["         ", "  Empty  ", "         "]);
+
+        let helped = Scene {
+            help: Some(vec![HelpLine::Keys {
+                keys: "c".into(),
+                what: "open",
+            }]),
+            ..scene
+        };
+        compose(&helped, |_| None, ACCENT, &mut frame);
+        assert!(text(&frame)[1].starts_with('│'), "{:?}", text(&frame));
     }
 
     #[test]

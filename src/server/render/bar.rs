@@ -1,20 +1,46 @@
-//! Draws the status bar: workspaces, columns and title on the left, and the
-//! mode or how to get help on the right.
+//! Draws the status bar: workspaces and named columns on the left, and the mode
+//! or how to get help on the right. After the prefix, key hints take the row.
 
 use unicode_width::UnicodeWidthChar;
 
 use super::{Bar, BarMode, Frame};
+use crate::server::core::KeyHint;
 use crate::term::{Cell, CellWidth, Color};
 
-/// Cells between two groups.
+/// Cells between the two ends.
 const GAP: &str = "  ";
+
+/// What goes before each column.
+const DIVIDER: &str = " │ ";
+
+/// The colour of a column out of view.
+const HIDDEN: Color = Color::Indexed(8);
 
 /// Text and its colour.
 type Span = (String, Color);
 
+/// How much the left end says of the columns.
+#[derive(Clone, Copy)]
+enum Columns {
+    /// Numbers, and names of at most this many cells.
+    Named(usize),
+    Numbered,
+    Left,
+}
+
+/// The left ends from the fullest to the barest: whether the workspaces are
+/// called so, and what is said of the columns.
+const LEFT: [(bool, Columns); 5] = [
+    (true, Columns::Named(24)),
+    (true, Columns::Named(12)),
+    (true, Columns::Numbered),
+    (true, Columns::Left),
+    (false, Columns::Left),
+];
+
 /// Appends the bar to `into` as one more row; its active items are in `accent`.
-/// A bar too wide for the frame goes without the title, then the columns, then
-/// the right end, and is cut if it still does not fit.
+/// After the prefix it holds the hints. Otherwise, a bar too wide for the frame says less on the left, then goes without the
+/// right end, and is cut if it still does not fit.
 pub(super) fn draw_bar(bar: &Bar, accent: Color, into: &mut Frame) {
     let cols = usize::from(into.size.cols);
     let start = into.cells.len();
@@ -22,75 +48,123 @@ pub(super) fn draw_bar(bar: &Bar, accent: Color, into: &mut Frame) {
     into.size.rows += 1;
     let row = &mut into.cells[start..];
 
-    let mut groups = [
-        workspaces(bar, accent),
-        columns(bar, accent),
-        vec![plain(bar.title.as_deref().unwrap_or_default())],
-    ];
+    if bar.mode == BarMode::Prefix {
+        write(&hints(&bar.hints, accent, cols), 0, row);
+        return;
+    }
     let mut right = right(bar, accent);
-    let fits = |groups: &[Vec<Span>], right: &[Span]| {
-        let right = match width(right) {
-            0 => 0,
-            right => GAP.len() + right,
-        };
-        width(&join(groups)) + right <= cols
+    let end = match width(&right) {
+        0 => 0,
+        end => GAP.len() + end,
     };
-    for drop in [2, 1] {
-        if !fits(&groups, &right) {
-            groups[drop].clear();
+    let mut left = Vec::new();
+    for (word, names) in LEFT {
+        left = workspaces(bar, word, accent);
+        left.extend(columns(bar, names, accent));
+        if width(&left) + end <= cols {
+            break;
         }
     }
-    if !fits(&groups, &right) {
+    if width(&left) + end > cols {
         right.clear();
     }
-    write(&join(&groups), 0, row);
+    write(&left, 0, row);
     write(&right, cols - width(&right).min(cols), row);
 }
 
-/// The workspaces by number, from 1.
-fn workspaces(bar: &Bar, accent: Color) -> Vec<Span> {
+/// `PREFIX` and as many hints as fit in `cols` cells. They are left out from
+/// the end, except that the last one, how to see all keys, goes last.
+fn hints(hints: &[KeyHint], accent: Color, cols: usize) -> Vec<Span> {
+    let label = ("PREFIX".to_string(), accent);
+    let Some((last, others)) = hints.split_last() else {
+        return vec![label];
+    };
+    let row = |others: &[KeyHint]| {
+        let mut spans = vec![label.clone()];
+        for hint in others.iter().chain([last]) {
+            spans.push(plain(GAP));
+            spans.push((hint.keys.clone(), accent));
+            spans.push(plain(&format!(" {}", hint.what)));
+        }
+        spans
+    };
+    (0..=others.len())
+        .rev()
+        .map(|kept| row(&others[..kept]))
+        .find(|spans| width(spans) <= cols)
+        .unwrap_or_else(|| vec![label.clone()])
+}
+
+/// The workspaces by number, from 1. With `word`, they are called so and the
+/// active one is between brackets.
+fn workspaces(bar: &Bar, word: bool, accent: Color) -> Vec<Span> {
     let mut spans = Vec::new();
+    if word {
+        spans.push(plain("Workspace "));
+    }
     for index in 0..bar.workspaces {
         if index > 0 {
             spans.push(plain(" "));
         }
-        let color = if index == bar.active {
-            accent
-        } else {
-            Color::Default
-        };
-        spans.push(((index + 1).to_string(), color));
+        let number = index + 1;
+        spans.push(match index == bar.active {
+            true if word => (format!("[{number}]"), accent),
+            true => (number.to_string(), accent),
+            false => plain(&number.to_string()),
+        });
     }
     spans
 }
 
-/// The columns by number, from 1, with those in view between brackets.
-fn columns(bar: &Bar, accent: Color) -> Vec<Span> {
+/// The columns by number, from 1, each marked on the side it is hidden on.
+fn columns(bar: &Bar, names: Columns, accent: Color) -> Vec<Span> {
+    let limit = match names {
+        Columns::Named(limit) => Some(limit),
+        Columns::Numbered => None,
+        Columns::Left => return Vec::new(),
+    };
+    // The focused column is in view, so hidden ones are to one side of it.
+    let focused = bar.columns.iter().position(|column| column.focused);
     let mut spans = Vec::new();
-    let mut open = false;
     for (index, column) in bar.columns.iter().enumerate() {
-        if open && !column.visible {
-            spans.push(plain("]"));
-            open = false;
+        let mut label = (index + 1).to_string();
+        if let Some(limit) = limit {
+            label.push(' ');
+            label.push_str(&cut(&column.name, limit));
         }
-        if index > 0 {
-            spans.push(plain(" "));
-        }
-        if !open && column.visible {
-            spans.push(plain("["));
-            open = true;
-        }
-        let color = if column.focused {
-            accent
+        spans.push(plain(DIVIDER));
+        spans.push(if column.visible {
+            let color = if column.focused {
+                accent
+            } else {
+                Color::Default
+            };
+            (label, color)
+        } else if focused.is_some_and(|focused| index < focused) {
+            (format!("‹ {label}"), HIDDEN)
         } else {
-            Color::Default
-        };
-        spans.push(((index + 1).to_string(), color));
-    }
-    if open {
-        spans.push(plain("]"));
+            (format!("{label} ›"), HIDDEN)
+        });
     }
     spans
+}
+
+/// `name` in at most `limit` cells, ending in `…` if any of it is left out.
+fn cut(name: &str, limit: usize) -> String {
+    let widths = name.chars().filter_map(UnicodeWidthChar::width);
+    if widths.sum::<usize>() <= limit {
+        return name.to_string();
+    }
+    let mut used = 1;
+    let mut kept: String = name
+        .chars()
+        .take_while(|ch| {
+            used += ch.width().unwrap_or(0);
+            used <= limit
+        })
+        .collect();
+    kept.push('…');
+    kept
 }
 
 /// The mode, or in none the keys for help.
@@ -102,26 +176,15 @@ fn right(bar: &Bar, accent: Color) -> Vec<Span> {
             .iter()
             .map(|key| plain(&format!("{key} help")))
             .collect(),
-        BarMode::Prefix => vec![mode("PREFIX")],
-        BarMode::Repeat => vec![mode("REPEAT")],
-        BarMode::Scroll => vec![mode("SCROLL"), plain("  y copy  q quit")],
+        // The hints take the whole row.
+        BarMode::Prefix => Vec::new(),
+        BarMode::Repeat => vec![mode("REPEAT"), plain("  no prefix needed")],
+        BarMode::Scroll => vec![mode("SCROLL"), plain("  v select  y copy  q quit")],
     }
 }
 
 pub(super) fn plain(text: &str) -> Span {
     (text.to_string(), Color::Default)
-}
-
-/// The groups that have text, with a gap between them.
-fn join(groups: &[Vec<Span>]) -> Vec<Span> {
-    let mut spans = Vec::new();
-    for group in groups.iter().filter(|group| width(group) > 0) {
-        if !spans.is_empty() {
-            spans.push(plain(GAP));
-        }
-        spans.extend_from_slice(group);
-    }
-    spans
 }
 
 pub(super) fn width(spans: &[Span]) -> usize {
@@ -179,24 +242,32 @@ pub(super) fn write(spans: &[Span], mut at: usize, row: &mut [Cell]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::ColumnMark;
+    use crate::server::core::Bindings;
+    use crate::server::render::BarColumn;
     use crate::term::Size;
 
     const ACCENT: Color = Color::Indexed(5);
 
+    fn column(name: &str, focused: bool, visible: bool) -> BarColumn {
+        BarColumn {
+            name: name.into(),
+            focused,
+            visible,
+        }
+    }
+
     /// Two workspaces and four columns, the middle two in view.
     fn bar() -> Bar {
-        let column = |focused, visible| ColumnMark { focused, visible };
         Bar {
             workspaces: 2,
-            active: 1,
+            active: 0,
             columns: vec![
-                column(false, false),
-                column(false, true),
-                column(true, true),
-                column(false, false),
+                column("sh", false, false),
+                column("nvim", false, true),
+                column("cargo test", true, true),
+                column("top", false, false),
             ],
-            title: Some("vim".into()),
+            hints: Vec::new(),
             mode: BarMode::Normal,
             help_key: Some("ctrl-b ?".into()),
         }
@@ -221,60 +292,127 @@ mod tests {
             .collect()
     }
 
+    /// The characters of the row in `color`.
+    fn coloured(frame: &Frame, color: Color) -> String {
+        let cells = frame.cells.iter().filter(|cell| cell.fg == color);
+        cells.map(|cell| cell.ch).collect()
+    }
+
     #[test]
-    fn lists_workspaces_columns_title_and_help() {
-        assert_eq!(text(&bar(), 40), "1 2  1 [2 3] 4  vim        ctrl-b ? help");
-        let frame = draw(&bar(), 40);
-        let accented: String = frame
-            .cells
-            .iter()
-            .filter(|cell| cell.fg == ACCENT)
-            .map(|cell| cell.ch)
-            .collect();
-        assert_eq!(accented, "23");
+    fn names_the_workspaces_the_columns_and_the_help() {
+        assert_eq!(
+            text(&bar(), 80),
+            "Workspace [1] 2 │ ‹ 1 sh │ 2 nvim │ 3 cargo test │ 4 top ›         ctrl-b ? help"
+        );
+        let frame = draw(&bar(), 80);
+        assert_eq!(coloured(&frame, ACCENT), "[1]3 cargo test");
+        assert_eq!(coloured(&frame, HIDDEN), "‹ 1 sh4 top ›");
     }
 
     #[test]
     fn names_the_mode() {
         for (mode, right) in [
-            (BarMode::Prefix, "PREFIX"),
-            (BarMode::Repeat, "REPEAT"),
-            (BarMode::Scroll, "SCROLL  y copy  q quit"),
+            (BarMode::Repeat, "REPEAT  no prefix needed"),
+            (BarMode::Scroll, "SCROLL  v select  y copy  q quit"),
         ] {
-            let got = text(&Bar { mode, ..bar() }, 60);
+            let got = text(&Bar { mode, ..bar() }, 100);
             assert!(got.ends_with(&format!("  {right}")), "{got}");
         }
         let unbound = Bar {
             help_key: None,
+            columns: Vec::new(),
             ..bar()
         };
-        assert_eq!(text(&unbound, 20), "1 2  1 [2 3] 4  vim ");
+        assert_eq!(text(&unbound, 20), "Workspace [1] 2     ");
     }
 
     #[test]
-    fn a_narrow_bar_drops_the_title_then_columns_then_the_right_end() {
-        assert_eq!(text(&bar(), 34), "1 2  1 [2 3] 4  vim  ctrl-b ? help");
-        assert_eq!(text(&bar(), 33), "1 2  1 [2 3] 4      ctrl-b ? help");
-        assert_eq!(text(&bar(), 28), "1 2            ctrl-b ? help");
-        assert_eq!(text(&bar(), 17), "1 2              ");
-        assert_eq!(text(&bar(), 2), "1 ");
-        assert_eq!(text(&bar(), 0), "");
+    fn the_prefix_fills_the_row_with_hints() {
+        let prefix = Bar {
+            mode: BarMode::Prefix,
+            hints: Bindings::default().hints(),
+            ..bar()
+        };
+        let got = text(&prefix, 80);
+        assert_eq!(
+            got.trim_end(),
+            "PREFIX  c new  v split  x close  h j k l focus  r width  [ scroll  ? all keys"
+        );
+        let frame = draw(&prefix, 80);
+        assert_eq!(coloured(&frame, ACCENT), "PREFIXcvxh j k lr[?");
+
+        let at = |cols| text(&prefix, cols).trim_end().to_string();
+        assert_eq!(at(37), "PREFIX  c new  v split  ? all keys");
+        assert_eq!(at(20), "PREFIX  ? all keys");
+        assert_eq!(at(17), "PREFIX");
+        assert_eq!(at(3), "PRE");
+        assert_eq!(at(0), "");
+
+        let unbound = Bar {
+            hints: Vec::new(),
+            ..prefix
+        };
+        assert_eq!(text(&unbound, 8), "PREFIX  ");
+    }
+
+    #[test]
+    fn long_names_are_cut() {
+        assert_eq!(cut("abcd", 4), "abcd");
+        assert_eq!(cut("abcde", 4), "abc…");
+        assert_eq!(cut("漢漢漢", 4), "漢…");
+        assert_eq!(cut("abe\u{301}fg", 4), "abe\u{301}…");
+
+        let long = Bar {
+            workspaces: 1,
+            columns: vec![column(&"x".repeat(30), true, true)],
+            help_key: None,
+            ..bar()
+        };
+        let got = text(&long, 60);
+        assert_eq!(
+            got.trim_end(),
+            format!("Workspace [1] │ 1 {}…", "x".repeat(23))
+        );
+        let got = text(&long, 40);
+        assert_eq!(
+            got.trim_end(),
+            format!("Workspace [1] │ 1 {}…", "x".repeat(11))
+        );
+    }
+
+    #[test]
+    fn a_narrow_bar_says_less_and_then_drops_the_right_end() {
+        let at = |cols| text(&bar(), cols);
+        assert_eq!(
+            at(73),
+            "Workspace [1] 2 │ ‹ 1 sh │ 2 nvim │ 3 cargo test │ 4 top ›  ctrl-b ? help"
+        );
+        // These names are under twelve cells, so they go all at once.
+        assert_eq!(
+            at(72),
+            "Workspace [1] 2 │ ‹ 1 │ 2 │ 3 │ 4 ›                        ctrl-b ? help"
+        );
+        assert_eq!(at(50), "Workspace [1] 2 │ ‹ 1 │ 2 │ 3 │ 4 ›  ctrl-b ? help");
+        assert_eq!(at(49), "Workspace [1] 2                     ctrl-b ? help");
+        assert_eq!(at(30), "Workspace [1] 2  ctrl-b ? help");
+        assert_eq!(at(29), "1 2             ctrl-b ? help");
+        assert_eq!(at(17), "1 2              ");
+        assert_eq!(at(2), "1 ");
+        assert_eq!(at(0), "");
     }
 
     #[test]
     fn wide_and_combining_characters_take_their_cells() {
-        let titled = Bar {
+        let wide = Bar {
             workspaces: 1,
-            active: 0,
-            columns: Vec::new(),
-            title: Some("漢e\u{301}".into()),
-            mode: BarMode::Normal,
+            columns: vec![column("漢e\u{301}", true, true)],
             help_key: None,
+            ..bar()
         };
-        let frame = draw(&titled, 8);
-        assert_eq!(text(&titled, 8), "1  漢e  ");
-        assert_eq!(frame.cells[3].width, CellWidth::Wide);
-        assert_eq!(frame.cells[4].width, CellWidth::Spacer);
-        assert_eq!(frame.cells[5].zerowidth.as_deref(), Some(&['\u{301}'][..]));
+        let frame = draw(&wide, 22);
+        assert_eq!(text(&wide, 22), "Workspace [1] │ 1 漢e ");
+        assert_eq!(frame.cells[18].width, CellWidth::Wide);
+        assert_eq!(frame.cells[19].width, CellWidth::Spacer);
+        assert_eq!(frame.cells[20].zerowidth.as_deref(), Some(&['\u{301}'][..]));
     }
 }

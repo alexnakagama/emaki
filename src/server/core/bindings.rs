@@ -30,28 +30,84 @@ const NAMES: [(&str, Command); 18] = [
     ("help", Command::Help),
 ];
 
-/// What the help says of each command, in the order it lists them.
-/// `Workspace(0)` stands for every position.
-const HELP: [(Command, &str); 19] = [
-    (Command::Open, "open a pane"),
-    (Command::OpenBelow, "open a pane below"),
-    (Command::Close, "close the pane"),
-    (Command::FocusLeft, "focus left"),
-    (Command::FocusRight, "focus right"),
-    (Command::FocusUp, "focus up"),
-    (Command::FocusDown, "focus down"),
-    (Command::WorkspaceUp, "workspace above"),
-    (Command::WorkspaceDown, "workspace below"),
-    (Command::Workspace(0), "go to workspace"),
-    (Command::MoveColumnUp, "move column up"),
-    (Command::MoveColumnDown, "move column down"),
-    (Command::CycleWidth, "cycle width"),
-    (Command::Shrink, "shrink column"),
-    (Command::Grow, "grow column"),
-    (Command::Scroll(Scroll::Start), "scroll mode"),
-    (Command::Scroll(Scroll::PageUp), "scroll up a page"),
-    (Command::Detach, "detach"),
-    (Command::Help, "help"),
+/// A heading of the help and the lines under it, each naming its commands.
+struct Group {
+    name: &'static str,
+    what: &'static str,
+    lines: &'static [(&'static [Command], &'static str)],
+}
+
+/// The help, in the order it is listed. `Workspace(0)` stands for every
+/// position.
+const HELP: [Group; 4] = [
+    Group {
+        name: "Panes",
+        what: "stacked in a column",
+        lines: &[
+            (&[Command::OpenBelow], "open below"),
+            (&[Command::Close], "close"),
+            (&[Command::FocusUp, Command::FocusDown], "focus up / down"),
+        ],
+    },
+    Group {
+        name: "Columns",
+        what: "side by side",
+        lines: &[
+            (&[Command::Open], "open"),
+            (
+                &[Command::FocusLeft, Command::FocusRight],
+                "focus left / right",
+            ),
+            (&[Command::CycleWidth], "cycle width"),
+            (&[Command::Shrink, Command::Grow], "shrink / grow"),
+            (
+                &[Command::MoveColumnUp, Command::MoveColumnDown],
+                "move to the workspace above / below",
+            ),
+        ],
+    },
+    Group {
+        name: "Workspaces",
+        what: "strips above and below",
+        lines: &[
+            (
+                &[Command::WorkspaceUp, Command::WorkspaceDown],
+                "above / below",
+            ),
+            (&[Command::Workspace(0)], "go to"),
+        ],
+    },
+    Group {
+        name: "Session",
+        what: "keeps running when detached",
+        lines: &[
+            (&[Command::Scroll(Scroll::Start)], "scroll mode"),
+            (&[Command::Scroll(Scroll::PageUp)], "scroll up a page"),
+            (&[Command::Detach], "detach"),
+            (&[Command::Help], "help"),
+        ],
+    },
+];
+
+/// The hints shown after the prefix: the commands whose keys each one names.
+const HINTS: [(&[Command], &str); 9] = [
+    (&[Command::Open], "new"),
+    (&[Command::OpenBelow], "split"),
+    (&[Command::Close], "close"),
+    (
+        &[
+            Command::FocusLeft,
+            Command::FocusDown,
+            Command::FocusUp,
+            Command::FocusRight,
+        ],
+        "focus",
+    ),
+    (&[Command::CycleWidth], "width"),
+    (&[Command::Scroll(Scroll::Start)], "scroll"),
+    (&[Command::WorkspaceUp, Command::WorkspaceDown], "workspace"),
+    (&[Command::Detach], "detach"),
+    (&[Command::Help], "all keys"),
 ];
 
 /// A key that can be bound. A control key is its control character.
@@ -152,9 +208,21 @@ impl fmt::Display for Key {
     }
 }
 
-/// One line of the help: a command and the keys bound to it.
+/// One line of the help.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelpLine {
+pub enum HelpLine {
+    /// Names a group of commands and the thing they act on.
+    Heading {
+        name: &'static str,
+        what: &'static str,
+    },
+    /// The keys bound to a few commands, and what they do.
+    Keys { keys: String, what: &'static str },
+}
+
+/// Keys that work after the prefix, and a word for what they do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyHint {
     pub keys: String,
     pub what: &'static str,
 }
@@ -257,20 +325,67 @@ impl Bindings {
         self.keys.get(&key).copied()
     }
 
-    /// A line for each command that has a key, the workspaces sharing one.
+    /// Each group under its heading, leaving out the commands without a key
+    /// and whatever that empties.
     pub fn help(&self) -> Vec<HelpLine> {
-        HELP.iter()
-            .filter_map(|&(command, what)| {
-                let keys: Vec<String> = self
-                    .keys
-                    .iter()
-                    .filter(|&(_, &bound)| match command {
-                        Command::Workspace(_) => matches!(bound, Command::Workspace(_)),
-                        _ => bound == command,
+        let mut help = Vec::new();
+        for group in &HELP {
+            let lines: Vec<HelpLine> = group
+                .lines
+                .iter()
+                .filter_map(|&(commands, what)| {
+                    let keys: Vec<String> = commands
+                        .iter()
+                        .filter_map(|&command| self.all_keys(command))
+                        .collect();
+                    (!keys.is_empty()).then(|| HelpLine::Keys {
+                        keys: keys.join(" / "),
+                        what,
                     })
-                    .map(|(key, _)| key.to_string())
+                })
+                .collect();
+            if !lines.is_empty() {
+                help.push(HelpLine::Heading {
+                    name: group.name,
+                    what: group.what,
+                });
+                help.extend(lines);
+            }
+        }
+        help
+    }
+
+    /// Every key of `command`, separated by spaces, or `None` if it has none.
+    fn all_keys(&self, command: Command) -> Option<String> {
+        let keys: Vec<String> = self
+            .keys
+            .iter()
+            .filter(|&(_, &bound)| match command {
+                Command::Workspace(_) => matches!(bound, Command::Workspace(_)),
+                _ => bound == command,
+            })
+            .map(|(key, _)| key.to_string())
+            .collect();
+        (!keys.is_empty()).then(|| keys.join(" "))
+    }
+
+    /// The first key of `command`.
+    fn key(&self, command: Command) -> Option<Key> {
+        let (&key, _) = self.keys.iter().find(|&(_, &bound)| bound == command)?;
+        Some(key)
+    }
+
+    /// The hints for the commands that have a key.
+    pub fn hints(&self) -> Vec<KeyHint> {
+        HINTS
+            .iter()
+            .filter_map(|&(commands, what)| {
+                let keys: Vec<String> = commands
+                    .iter()
+                    .filter_map(|&command| self.key(command))
+                    .map(|key| key.to_string())
                     .collect();
-                (!keys.is_empty()).then(|| HelpLine {
+                (!keys.is_empty()).then(|| KeyHint {
                     keys: keys.join(" "),
                     what,
                 })
@@ -278,14 +393,31 @@ impl Bindings {
             .collect()
     }
 
-    /// The keys that open the help, as `ctrl-b ?`, or `None` if it has none.
-    pub fn help_key(&self) -> Option<String> {
-        let (key, _) = self
-            .keys
-            .iter()
-            .find(|&(_, &command)| command == Command::Help)?;
+    /// What an empty workspace says: that it is one, and the ways out.
+    pub fn empty_hint(&self) -> Vec<String> {
+        let ways = [
+            (Command::Open, "open a pane"),
+            (Command::WorkspaceUp, "workspace above"),
+        ];
+        let ways = ways.into_iter().filter_map(|(command, what)| {
+            let keys = self.after_prefix(command)?;
+            Some(format!("{keys}  {what}"))
+        });
+        std::iter::once("Empty workspace".to_string())
+            .chain(ways)
+            .collect()
+    }
+
+    /// The keys that run `command`, as `ctrl-b c`.
+    fn after_prefix(&self, command: Command) -> Option<String> {
+        let key = self.key(command)?;
         let prefix = Key::Char(char::from(self.prefix));
         Some(format!("{prefix} {key}"))
+    }
+
+    /// The keys that open the help, as `ctrl-b ?`, or `None` if it has none.
+    pub fn help_key(&self) -> Option<String> {
+        self.after_prefix(Command::Help)
     }
 }
 
@@ -431,25 +563,106 @@ mod tests {
         }
     }
 
-    #[test]
-    fn help_lists_every_bound_command_once() {
-        let help = Bindings::default().help();
-        assert_eq!(help.len(), HELP.len());
-        for (name, command) in NAMES {
-            assert!(HELP.iter().any(|&(listed, _)| listed == command), "{name}");
+    fn heading(name: &'static str, what: &'static str) -> HelpLine {
+        HelpLine::Heading { name, what }
+    }
+
+    fn line(keys: &str, what: &'static str) -> HelpLine {
+        HelpLine::Keys {
+            keys: keys.into(),
+            what,
         }
-        let keys = |what| help.iter().find(|line| line.what == what).unwrap();
-        assert_eq!(keys("focus left").keys, "h left");
-        assert_eq!(keys("go to workspace").keys, "1 2 3 4 5 6 7 8 9");
     }
 
     #[test]
-    fn help_follows_the_changes() {
-        let changes = [(Key::Char('d'), None), (Key::Char('?'), None)];
+    fn help_groups_every_command() {
+        let help = Bindings::default().help();
+        for (name, command) in NAMES {
+            let times = HELP
+                .iter()
+                .flat_map(|group| group.lines)
+                .flat_map(|&(commands, _)| commands)
+                .filter(|&&listed| listed == command)
+                .count();
+            assert_eq!(times, 1, "{name}");
+        }
+        // With its border, the box fits 23 rows.
+        assert!(help.len() <= 20, "{}", help.len());
+        assert_eq!(help[0], heading("Panes", "stacked in a column"));
+        assert!(help.contains(&line("h left / l right", "focus left / right")));
+        assert!(help.contains(&line("1 2 3 4 5 6 7 8 9", "go to")));
+    }
+
+    #[test]
+    fn help_leaves_out_what_has_no_key() {
+        let unbound = ['d', '?', '[', 'K'].map(|key| (Key::Char(key), None));
+        let page_up = (Key::PageUp, None);
+        let changes = unbound.into_iter().chain([page_up]);
         let bindings = Bindings::new(Key::Char('\x01'), changes).unwrap();
-        assert!(bindings.help().iter().all(|line| line.what != "detach"));
+        let help = bindings.help();
+        // The whole of the last group.
+        assert!(!help.contains(&heading("Session", "keeps running when detached")));
+        // One command of a line.
+        assert!(help.contains(&line("J", "above / below")));
         assert_eq!(bindings.help_key(), None);
         assert_eq!(Bindings::default().help_key().as_deref(), Some("ctrl-b ?"));
+    }
+
+    fn hints(bindings: &Bindings) -> Vec<String> {
+        bindings
+            .hints()
+            .iter()
+            .map(|hint| format!("{} {}", hint.keys, hint.what))
+            .collect()
+    }
+
+    #[test]
+    fn hints_name_the_first_key_of_each_command() {
+        assert_eq!(
+            hints(&Bindings::default()),
+            [
+                "c new",
+                "v split",
+                "x close",
+                "h j k l focus",
+                "r width",
+                "[ scroll",
+                "K J workspace",
+                "d detach",
+                "? all keys",
+            ]
+        );
+    }
+
+    #[test]
+    fn hints_follow_the_changes() {
+        let changes = [
+            (Key::Char('c'), None),
+            (Key::Char('n'), Some(Command::Open)),
+            (Key::Char('x'), None),
+            (Key::Char('h'), None),
+            (Key::Char('K'), None),
+        ];
+        let bindings = Bindings::new(Key::Char('\x01'), changes).unwrap();
+        let hints = hints(&bindings);
+        assert_eq!(hints[..3], ["n new", "v split", "left j k l focus"]);
+        assert!(hints.contains(&"J workspace".to_string()));
+        assert_eq!(
+            bindings.empty_hint(),
+            ["Empty workspace", "ctrl-a n  open a pane"]
+        );
+    }
+
+    #[test]
+    fn an_empty_workspace_says_how_to_leave_it() {
+        assert_eq!(
+            Bindings::default().empty_hint(),
+            [
+                "Empty workspace",
+                "ctrl-b c  open a pane",
+                "ctrl-b K  workspace above",
+            ]
+        );
     }
 
     #[test]

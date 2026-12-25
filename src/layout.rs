@@ -59,6 +59,8 @@ pub struct Divider {
 /// Where a column stands in the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnMark {
+    /// The pane focused within the column.
+    pub pane: PaneId,
     pub focused: bool,
     /// Whether any of it lies in the view.
     pub visible: bool,
@@ -274,6 +276,7 @@ impl Workspace {
     pub fn columns(&self) -> impl Iterator<Item = ColumnMark> {
         let view = i64::from(self.view_cols);
         self.spans().map(move |(at, x, cols)| ColumnMark {
+            pane: self.columns[at].panes[self.columns[at].focus],
             focused: at == self.focus,
             visible: x < view && x + i64::from(cols) > 0,
         })
@@ -483,6 +486,18 @@ mod tests {
         ws.set_width(Width::Full);
         let marks: Vec<_> = ws.columns().map(|c| (c.focused, c.visible)).collect();
         assert_eq!(marks, [(false, false), (false, false), (true, true)]);
+    }
+
+    #[test]
+    fn each_column_mark_names_its_own_focused_pane() {
+        let mut ws = workspace(&[A, B]);
+        ws.open_below(C);
+        let panes = |ws: &Workspace| ws.columns().map(|c| c.pane).collect::<Vec<_>>();
+        assert_eq!(panes(&ws), [A, C]);
+        // A column keeps its pane while another has the focus.
+        ws.focus_up();
+        ws.focus_left();
+        assert_eq!(panes(&ws), [A, B]);
     }
 
     #[test]

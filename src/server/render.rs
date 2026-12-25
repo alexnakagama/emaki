@@ -5,6 +5,7 @@ mod bar;
 mod compose;
 mod diff;
 mod help;
+mod hint;
 mod pacer;
 mod painter;
 mod slide;
@@ -16,8 +17,8 @@ pub use diff::diff;
 pub use worker::{ClientId, ToClient};
 pub(super) use worker::{RenderMsg, run};
 
-use crate::layout::{ColumnMark, Divider, Placement, Workspace};
-use crate::server::core::HelpLine;
+use crate::layout::{Divider, Placement, Workspace};
+use crate::server::core::{HelpLine, KeyHint};
 use crate::term::{Cell, Cursor, Size};
 
 /// What a frame shows, detached from the workspace so it can change threads.
@@ -37,6 +38,8 @@ pub struct Scene {
     pub bar: Option<Bar>,
     /// The lines of the help, while it is open.
     pub help: Option<Vec<HelpLine>>,
+    /// What an empty workspace says; no lines while it has a pane.
+    pub hint: Vec<String>,
 }
 
 /// What the status bar says.
@@ -47,12 +50,22 @@ pub struct Bar {
     /// The index of the one shown, from 0.
     pub active: usize,
     /// The columns of its strip, from the left.
-    pub columns: Vec<ColumnMark>,
-    /// The focused pane's title, without control characters.
-    pub title: Option<String>,
+    pub columns: Vec<BarColumn>,
+    /// The keys that work next, filled only after the prefix.
+    pub hints: Vec<KeyHint>,
     pub mode: BarMode,
     /// The keys that open the help, if any do.
     pub help_key: Option<String>,
+}
+
+/// A column of the strip, as the status bar names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarColumn {
+    /// Its focused pane's title, without control characters, or `shell`.
+    pub name: String,
+    pub focused: bool,
+    /// Whether any of it is in view.
+    pub visible: bool,
 }
 
 /// How the next key is read.
@@ -75,13 +88,14 @@ impl From<&Workspace> for Scene {
             dividers: workspace.dividers().collect(),
             bar: None,
             help: None,
+            hint: Vec::new(),
         }
     }
 }
 
 impl Scene {
     /// The scene moved `by` cells to the right, keeping only what is in view.
-    /// The bar and the help stay where they are.
+    /// The bar, the help and the hint stay where they are.
     pub fn shifted(&self, by: i32) -> Scene {
         let Size { cols, rows } = self.view;
         let panes = self.panes.iter().map(|&pane| Placement {
@@ -105,6 +119,7 @@ impl Scene {
                 .collect(),
             bar: self.bar.clone(),
             help: self.help.clone(),
+            hint: self.hint.clone(),
         }
     }
 }
@@ -167,20 +182,24 @@ mod tests {
     }
 
     #[test]
-    fn a_shifted_scene_keeps_the_bar_and_help() {
+    fn a_shifted_scene_keeps_the_bar_help_and_hint() {
         let mut scene = Scene::from(&Workspace::new(80, 24));
         assert_eq!((&scene.bar, &scene.help), (&None, &None));
         scene.bar = Some(Bar {
             workspaces: 1,
             active: 0,
             columns: Vec::new(),
-            title: None,
+            hints: Vec::new(),
             mode: BarMode::Normal,
             help_key: None,
         });
         scene.help = Some(Vec::new());
+        scene.hint = vec!["Empty workspace".into()];
         let moved = scene.shifted(40);
-        assert_eq!((moved.bar, moved.help), (scene.bar, scene.help));
+        assert_eq!(
+            (moved.bar, moved.help, moved.hint),
+            (scene.bar, scene.help, scene.hint)
+        );
     }
 
     #[test]

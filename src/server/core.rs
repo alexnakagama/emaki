@@ -8,12 +8,12 @@ mod mouse;
 use std::collections::HashMap;
 use std::time::Duration;
 
-pub use bindings::{Bindings, Command, HelpLine, Key};
+pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint};
 use keys::{Action, Keys};
 use mouse::{Kind, Mouse};
 
 use crate::layout::{PaneId, Placement, Width, Workspace, Workspaces};
-use crate::server::render::{Bar, Scene};
+use crate::server::render::{Bar, BarColumn, BarMode, Scene};
 use crate::term::{Color, MouseModes, Paste, Reports, Scroll, Size};
 
 /// What the user can choose about a session.
@@ -120,6 +120,9 @@ pub struct State {
     /// The lines of the help, and the keys that open it.
     help: Vec<HelpLine>,
     help_key: Option<String>,
+    /// The hints after the prefix, and what an empty workspace says.
+    hints: Vec<KeyHint>,
+    empty_hint: Vec<String>,
 }
 
 /// Characters of a title that are kept.
@@ -163,6 +166,8 @@ impl State {
             barred,
             help: settings.bindings.help(),
             help_key: settings.bindings.help_key(),
+            hints: settings.bindings.hints(),
+            empty_hint: settings.bindings.empty_hint(),
             keys: Keys::new(settings.bindings),
             column_width: settings.column_width,
             resize_step: settings.resize_step,
@@ -491,22 +496,35 @@ impl State {
         }
     }
 
-    /// The active workspace, with the bar and the help if they are shown.
+    /// The active workspace, with the bar, the help and the hint if they are
+    /// shown.
     fn scene(&self) -> Scene {
         let mut scene = Scene::from(self.workspaces.active());
         scene.bar = self.barred.then(|| {
             let (active, workspaces) = self.workspaces.position();
+            let columns = self.workspaces.active().columns();
+            let columns = columns.map(|mark| BarColumn {
+                name: (self.titles.get(&mark.pane)).map_or_else(|| "shell".into(), String::clone),
+                focused: mark.focused,
+                visible: mark.visible,
+            });
+            let mode = self.keys.bar_mode();
             Bar {
                 workspaces,
                 active,
-                columns: self.workspaces.active().columns().collect(),
-                title: (self.workspaces.active().focused())
-                    .and_then(|pane| self.titles.get(&pane).cloned()),
-                mode: self.keys.bar_mode(),
+                columns: columns.collect(),
+                hints: match mode {
+                    BarMode::Prefix => self.hints.clone(),
+                    _ => Vec::new(),
+                },
+                mode,
                 help_key: self.help_key.clone(),
             }
         });
         scene.help = self.keys.helping().then(|| self.help.clone());
+        if scene.panes.is_empty() {
+            scene.hint = self.empty_hint.clone();
+        }
         scene
     }
 }
@@ -653,11 +671,20 @@ mod tests {
         }
     }
 
+    /// The scene of a session without the status bar.
+    fn scene_of(state: &State) -> Scene {
+        let mut scene = Scene::from(state.workspaces.active());
+        if scene.panes.is_empty() {
+            scene.hint = Settings::default().bindings.empty_hint();
+        }
+        scene
+    }
+
     mod lifecycle {
         use super::*;
 
         fn drawn(state: &State) -> Effect {
-            Effect::Draw(Scene::from(state.workspaces.active()))
+            Effect::Draw(scene_of(state))
         }
 
         #[test]
@@ -780,6 +807,7 @@ mod tests {
             let scene = Scene {
                 view: VIEW,
                 workspace: 1,
+                hint: Settings::default().bindings.empty_hint(),
                 ..Scene::default()
             };
             assert_eq!(effects, [Effect::Draw(scene)]);
@@ -827,7 +855,7 @@ mod tests {
         }
 
         fn drawn(state: &State) -> Effect {
-            Effect::Draw(Scene::from(state.workspaces.active()))
+            Effect::Draw(scene_of(state))
         }
 
         #[test]
@@ -1046,7 +1074,7 @@ mod tests {
         }
 
         fn drawn(state: &State) -> Effect {
-            Effect::Draw(Scene::from(state.workspaces.active()))
+            Effect::Draw(scene_of(state))
         }
 
         fn focused(state: &State) -> Option<PaneId> {
@@ -1343,7 +1371,7 @@ mod tests {
         }
 
         fn drawn(state: &State) -> Effect {
-            Effect::Draw(Scene::from(state.workspaces.active()))
+            Effect::Draw(scene_of(state))
         }
 
         #[test]
@@ -1438,11 +1466,7 @@ mod tests {
             assert_eq!(self.panes, panes, "{history:?}");
             assert_eq!(self.exited, panes.is_empty(), "{history:?}");
             if !self.exited {
-                assert_eq!(
-                    self.scene,
-                    Scene::from(state.workspaces.active()),
-                    "{history:?}"
-                );
+                assert_eq!(self.scene, scene_of(state), "{history:?}");
             }
         }
     }
@@ -1550,10 +1574,36 @@ mod tests {
         }
 
         #[test]
-        fn the_prefix_is_drawn_in_the_bar() {
-            let (mut state, _) = started(VIEW);
+        fn the_prefix_is_drawn_in_the_bar_with_its_hints() {
+            let (mut state, effects) = started(VIEW);
+            assert_eq!(drawn(&effects).bar.as_ref().unwrap().hints, []);
+
             let effects = read(&mut state, b"\x02");
-            assert_eq!(drawn(&effects).bar.as_ref().unwrap().mode, BarMode::Prefix);
+            let bar = drawn(&effects).bar.as_ref().unwrap();
+            assert_eq!(bar.mode, BarMode::Prefix);
+            assert_eq!(bar.hints, Settings::default().bindings.hints());
+
+            let effects = read(&mut state, b"c");
+            assert_eq!(drawn(&effects).bar.as_ref().unwrap().hints, []);
+        }
+
+        #[test]
+        fn an_empty_workspace_has_a_hint_with_or_without_the_bar() {
+            for status_bar in [true, false] {
+                let settings = Settings {
+                    status_bar,
+                    ..Settings::default()
+                };
+                let (mut state, effects) = State::new(VIEW, settings);
+                assert_eq!(drawn(&effects).hint, [] as [&str; 0]);
+
+                let effects = read(&mut state, b"\x02J");
+                let hint = Settings::default().bindings.empty_hint();
+                assert_eq!(drawn(&effects).hint, hint);
+
+                let effects = read(&mut state, b"\x02K");
+                assert_eq!(drawn(&effects).hint, [] as [&str; 0]);
+            }
         }
 
         #[test]
@@ -1574,31 +1624,46 @@ mod tests {
             update(state, Event::PaneTitle(PaneId(pane), title))
         }
 
-        fn title(effects: &[Effect]) -> Option<&str> {
-            drawn(effects).bar.as_ref().unwrap().title.as_deref()
+        /// The names in the bar, the focused one marked with `*`.
+        fn names(effects: &[Effect]) -> Vec<String> {
+            let columns = &drawn(effects).bar.as_ref().unwrap().columns;
+            columns
+                .iter()
+                .map(|column| {
+                    let mark = if column.focused { "*" } else { "" };
+                    format!("{mark}{}", column.name)
+                })
+                .collect()
         }
 
         #[test]
-        fn the_bar_shows_the_title_of_the_focused_pane() {
-            let (mut state, _) = started(VIEW);
-            assert_eq!(title(&titled(&mut state, 0, Some("vim"))), Some("vim"));
+        fn the_bar_names_each_column_after_its_focused_pane() {
+            let (mut state, effects) = started(VIEW);
+            assert_eq!(names(&effects), ["*shell"]);
+            assert_eq!(names(&titled(&mut state, 0, Some("vim"))), ["*vim"]);
             assert_eq!(titled(&mut state, 0, Some("vim")), []);
 
-            // The new pane has none, and the other's is not shown.
-            assert_eq!(title(&read(&mut state, b"\x02c")), None);
-            assert_eq!(titled(&mut state, 0, Some("top")), []);
-            assert_eq!(title(&read(&mut state, b"\x02h")), Some("top"));
-            assert_eq!(title(&titled(&mut state, 0, None)), None);
+            assert_eq!(names(&read(&mut state, b"\x02c")), ["vim", "*shell"]);
+            // A title behind the focus is shown too.
+            assert_eq!(
+                names(&titled(&mut state, 0, Some("top"))),
+                ["top", "*shell"]
+            );
+            // A stack goes by its focused pane.
+            assert_eq!(names(&read(&mut state, b"\x02v")), ["top", "*shell"]);
+            assert_eq!(names(&titled(&mut state, 2, Some("log"))), ["top", "*log"]);
+            assert_eq!(names(&read(&mut state, b"\x02k")), ["top", "*shell"]);
+            assert_eq!(names(&titled(&mut state, 0, None)), ["shell", "*shell"]);
         }
 
         #[test]
         fn a_title_loses_control_characters_and_what_is_too_long() {
             let (mut state, _) = started(VIEW);
             let effects = titled(&mut state, 0, Some("a\x1b]0;\r\n\u{9b}b"));
-            assert_eq!(title(&effects), Some("a]0;b"));
+            assert_eq!(names(&effects), ["*a]0;b"]);
             let effects = titled(&mut state, 0, Some(&"é".repeat(300)));
-            assert_eq!(title(&effects), Some("é".repeat(256).as_str()));
-            assert_eq!(title(&titled(&mut state, 0, Some("\x07"))), None);
+            assert_eq!(names(&effects), [format!("*{}", "é".repeat(256))]);
+            assert_eq!(names(&titled(&mut state, 0, Some("\x07"))), ["*shell"]);
         }
 
         #[test]

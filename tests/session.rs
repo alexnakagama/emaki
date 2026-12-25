@@ -384,12 +384,33 @@ fn the_bar_offers_the_help_which_the_next_key_closes() {
     host.wait_for("23 39");
 
     host.type_in("\x02?");
-    host.wait_for("open a pane below");
+    host.wait_for("Panes  stacked in a column");
+    host.wait_for("open below");
+    // The last group, so the whole box fits.
+    host.wait_for("Session  keeps running when detached");
+    host.wait_for("detach");
     host.type_in("x");
-    host.wait_until_gone("open a pane below");
+    host.wait_until_gone("stacked in a column");
     host.type_in("echo $((6 * 7))\r");
     // Had the key reached the shell, it would be before the command.
     host.wait_for("ready>echo $((6 * 7))\n42");
+    host.type_in("exit\r");
+    host.wait_for_end("[exited]");
+}
+
+#[test]
+fn the_prefix_shows_its_keys_and_an_empty_workspace_the_way_out() {
+    let runtime = Runtime::new("hints");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("\x02");
+    host.wait_for("all keys");
+    host.type_in("2");
+    host.wait_for("Empty workspace");
+    host.wait_for("ctrl-b c  open a pane");
+    host.wait_until_gone("all keys");
+    host.type_in("\x021");
+    host.wait_for(PROMPT);
     host.type_in("exit\r");
     host.wait_for_end("[exited]");
 }
