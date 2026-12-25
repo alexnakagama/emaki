@@ -13,6 +13,7 @@ use serde::de::{self, Deserializer, Visitor};
 
 use crate::layout::Width;
 use crate::server::core::{Bindings, Command, Key, Settings};
+use crate::term::Color;
 
 /// Lines of history kept for each pane unless the file says otherwise.
 const SCROLLBACK: usize = 10_000;
@@ -22,6 +23,11 @@ const MAX_SCROLLBACK: usize = 1_000_000;
 
 /// The longest slide that can be asked for, in milliseconds.
 const MAX_ANIMATION: u64 = 1000;
+
+/// The terminal's first eight colours, by index. `bright-` names the next eight.
+const COLORS: [&str; 8] = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+];
 
 /// What the file chooses, with the defaults for what it leaves out.
 #[derive(Debug, Clone)]
@@ -122,6 +128,10 @@ fn parse(text: &str) -> Result<Config, String> {
                 .animation
                 .map_or(defaults.settings.animation, |time| time.0),
             mouse: file.mouse.unwrap_or(defaults.settings.mouse),
+            accent: file
+                .accent
+                .map_or(defaults.settings.accent, |accent| accent.0),
+            status_bar: file.status_bar.unwrap_or(defaults.settings.status_bar),
         },
         scrollback: file.scrollback.map_or(defaults.scrollback, |lines| lines.0),
         shell: file.shell.map(|shell| (shell.0, shell.1)),
@@ -140,6 +150,8 @@ struct File {
     resize_step: Option<Step>,
     animation: Option<Animation>,
     mouse: Option<bool>,
+    accent: Option<Accent>,
+    status_bar: Option<bool>,
     #[serde(default)]
     keys: BTreeMap<KeyName, Binding>,
 }
@@ -221,6 +233,29 @@ impl<'de> Deserialize<'de> for Shell {
     }
 }
 
+/// One of the terminal's 16 colours, by name.
+struct Accent(Color);
+
+impl<'de> Deserialize<'de> for Accent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let (name, first) = match text.strip_prefix("bright-") {
+            Some(name) => (name, 8),
+            None => (text.as_str(), 0),
+        };
+        (first..)
+            .zip(COLORS)
+            .find(|&(_, color)| color == name)
+            .map(|(index, _)| Accent(Color::Indexed(index)))
+            .ok_or_else(|| {
+                de::Error::custom(format!(
+                    "unknown colour `{text}`: use {} or their `bright-` forms",
+                    COLORS.join(", ")
+                ))
+            })
+    }
+}
+
 struct ColumnWidth(Width);
 
 impl<'de> Deserialize<'de> for ColumnWidth {
@@ -283,6 +318,8 @@ mod tests {
             resize-step = 8
             animation = 0
             mouse = false
+            accent = "bright-blue"
+            status-bar = false
             [keys]
             n = "open"
             c = "none"
@@ -301,6 +338,8 @@ mod tests {
             resize_step: 8,
             animation: Duration::ZERO,
             mouse: false,
+            accent: Color::Indexed(12),
+            status_bar: false,
         };
         assert_eq!(config.settings, expected);
         assert_eq!(config.scrollback, 500);
@@ -322,6 +361,20 @@ mod tests {
     }
 
     #[test]
+    fn an_accent_is_one_of_sixteen_names() {
+        let cases = [
+            ("black", 0),
+            ("green", 2),
+            ("white", 7),
+            ("bright-black", 8),
+        ];
+        for (name, index) in cases.into_iter().chain([("bright-white", 15)]) {
+            let config = parse(&format!("accent = \"{name}\"")).unwrap();
+            assert_eq!(config.settings.accent, Color::Indexed(index), "{name}");
+        }
+    }
+
+    #[test]
     fn a_bad_value_reports_its_line() {
         let cases = [
             ("\n[keys]\nesc = \"open\"", 3, "unknown key `esc`"),
@@ -333,6 +386,8 @@ mod tests {
             ("\nresize-step = 256", 2, "256"),
             ("\nanimation = 1001", 2, "0 to 1000 milliseconds"),
             ("\nshell = []", 2, "needs a program"),
+            ("\naccent = \"orange\"", 2, "unknown colour `orange`"),
+            ("\naccent = \"bright-\"", 2, "unknown colour `bright-`"),
             ("\ncolumn-width = 0", 2, "number of cells"),
             ("\ncolumn-width = \"third\"", 2, "one-third"),
             ("\n[keys]\nn = \"open\"\nn = \"close\"", 4, "duplicate"),

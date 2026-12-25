@@ -141,6 +141,18 @@ impl Host {
         }
     }
 
+    fn wait_until_gone(&mut self, unwanted: &str) {
+        let deadline = Instant::now() + WAIT;
+        while self.text().contains(unwanted) {
+            assert!(
+                Instant::now() < deadline,
+                "still {unwanted:?} on screen:\n{}",
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn modes(&mut self) -> Modes {
         let mut snapshot = Snapshot::default();
         self.screen.snapshot(&mut snapshot);
@@ -359,4 +371,38 @@ fn a_running_session_is_reached_past_a_broken_file() {
     second.wait_for(PROMPT);
     second.type_in("exit\r");
     second.wait_for_end("[exited]");
+}
+
+#[test]
+fn the_bar_offers_the_help_which_the_next_key_closes() {
+    let runtime = Runtime::new("help");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.wait_for("ctrl-b ? help");
+    // The bar has the row the shell does without.
+    host.type_in("stty size\r");
+    host.wait_for("23 39");
+
+    host.type_in("\x02?");
+    host.wait_for("open a pane below");
+    host.type_in("x");
+    host.wait_until_gone("open a pane below");
+    host.type_in("echo $((6 * 7))\r");
+    // Had the key reached the shell, it would be before the command.
+    host.wait_for("ready>echo $((6 * 7))\n42");
+    host.type_in("exit\r");
+    host.wait_for_end("[exited]");
+}
+
+#[test]
+fn without_the_status_bar_the_shell_has_every_row() {
+    let runtime = Runtime::new("no-bar");
+    runtime.configure("status-bar = false\n");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("stty size\r");
+    host.wait_for("24 39");
+    assert!(!host.text().contains("ctrl-b ? help"));
+    host.type_in("exit\r");
+    host.wait_for_end("[exited]");
 }

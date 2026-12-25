@@ -1,21 +1,25 @@
-//! Draws a scene's panes, separators and dividers into a frame.
+//! Draws a scene's panes, separators, dividers, help and status
+//! bar into a frame.
 
 use std::ops::Range;
 
+use super::bar::draw_bar;
+use super::help::draw_help;
 use super::{Frame, Scene};
 use crate::layout::{Divider, PaneId, Placement};
 use crate::term::{Cell, CellWidth, Color, Cursor, ScrollPosition, Snapshot};
 
 const SEPARATOR: char = '│';
 const DIVIDER: char = '─';
-const FOCUSED: Color = Color::Indexed(2);
 const UNFOCUSED: Color = Color::Indexed(8);
 
 /// Draws `scene` into `into`, reusing its buffers. A pane without a snapshot is
-/// blank, as is any part of a placement its snapshot does not reach.
+/// blank, as is any part of a placement its snapshot does not reach. Panes
+/// without the focus are dimmed; `accent` marks what has it.
 pub fn compose<'a>(
     scene: &Scene,
     snapshot: impl Fn(PaneId) -> Option<&'a Snapshot>,
+    accent: Color,
     into: &mut Frame,
 ) {
     into.size = scene.view;
@@ -26,14 +30,21 @@ pub fn compose<'a>(
 
     for placement in &scene.panes {
         if let Some(snapshot) = snapshot(placement.pane) {
-            draw_pane(placement, snapshot, into);
+            draw_pane(placement, snapshot, accent, into);
         }
     }
-    draw_separators(scene, into);
-    draw_dividers(scene, into);
+    draw_separators(scene, accent, into);
+    draw_dividers(scene, accent, into);
+    if let Some(help) = &scene.help {
+        draw_help(help, accent, into);
+    }
+    // Last: it is a row below the view.
+    if let Some(bar) = &scene.bar {
+        draw_bar(bar, accent, into);
+    }
 }
 
-fn draw_pane(placement: &Placement, snapshot: &Snapshot, into: &mut Frame) {
+fn draw_pane(placement: &Placement, snapshot: &Snapshot, accent: Color, into: &mut Frame) {
     let (x, y) = (i64::from(placement.x), i64::from(placement.y));
     let width = usize::from(into.size.cols);
     // The pane columns and rows that the placement, snapshot and view share.
@@ -56,14 +67,16 @@ fn draw_pane(placement: &Placement, snapshot: &Snapshot, into: &mut Frame) {
             };
             // `row` is in `rows` and `col` in `cols`, so both are in the view.
             let to = (y + row as i64) as usize * width + (x + col as i64) as usize;
-            into.cells[to] = if halved { half(cell) } else { cell.clone() };
+            let mut cell = if halved { half(cell) } else { cell.clone() };
+            cell.attrs.dim |= !placement.focused;
+            into.cells[to] = cell;
         }
     }
 
     if let Some(position) = snapshot.scroll
         && rows.contains(&0)
     {
-        draw_position(placement, position, cols.clone(), into);
+        draw_position(placement, position, cols.clone(), accent, into);
     }
 
     if placement.focused {
@@ -85,6 +98,7 @@ fn draw_position(
     placement: &Placement,
     position: ScrollPosition,
     cols: Range<usize>,
+    accent: Color,
     into: &mut Frame,
 ) {
     let label = format!("[{}/{}]", position.offset, position.history);
@@ -105,7 +119,9 @@ fn draw_position(
         }
     }
     for (col, ch) in (start..).zip(label.chars()) {
-        into.cells[at(col)] = line(ch, true);
+        let mut cell = line(ch, Some(accent));
+        cell.attrs.dim = !placement.focused;
+        into.cells[at(col)] = cell;
     }
 }
 
@@ -119,7 +135,7 @@ fn clip(x: i64, len: u16, view: u16) -> Range<usize> {
 }
 
 /// What is left of a wide character cut in two: a space in the same style.
-fn half(cell: &Cell) -> Cell {
+pub(super) fn half(cell: &Cell) -> Cell {
     Cell {
         ch: ' ',
         zerowidth: None,
@@ -128,7 +144,7 @@ fn half(cell: &Cell) -> Cell {
     }
 }
 
-fn draw_separators(scene: &Scene, into: &mut Frame) {
+fn draw_separators(scene: &Scene, accent: Color, into: &mut Frame) {
     let focused = scene.panes.iter().find(|placement| placement.focused);
     let width = usize::from(into.size.cols);
     let view = into.size.cols;
@@ -139,17 +155,18 @@ fn draw_separators(scene: &Scene, into: &mut Frame) {
             col == x - 1 || col == x + i64::from(pane.cols)
         });
         for row in 0..into.size.rows {
-            // Green only along the focused pane's own rows.
+            // In the accent only along the focused pane's own rows.
             let beside_focus = beside_focus.is_some_and(|pane| {
                 let (row, y) = (i64::from(row), i64::from(pane.y));
                 (y..y + i64::from(pane.rows)).contains(&row)
             });
-            into.cells[usize::from(row) * width + usize::from(col)] = line(SEPARATOR, beside_focus);
+            into.cells[usize::from(row) * width + usize::from(col)] =
+                line(SEPARATOR, beside_focus.then_some(accent));
         }
     }
 }
 
-fn draw_dividers(scene: &Scene, into: &mut Frame) {
+fn draw_dividers(scene: &Scene, accent: Color, into: &mut Frame) {
     let focused = scene.panes.iter().find(|placement| placement.focused);
     let width = usize::from(into.size.cols);
     for &Divider { x, y, cols } in scene.dividers.iter().filter(|d| d.y < into.size.rows) {
@@ -161,16 +178,16 @@ fn draw_dividers(scene: &Scene, into: &mut Frame) {
         for col in clip(x, cols, into.size.cols) {
             // `col` is in the clipped range, so `x + col` is in the view.
             let to = usize::from(y) * width + (x + col as i64) as usize;
-            into.cells[to] = line(DIVIDER, beside_focus);
+            into.cells[to] = line(DIVIDER, beside_focus.then_some(accent));
         }
     }
 }
 
-/// A cell of a separator, divider or position label.
-fn line(ch: char, beside_focus: bool) -> Cell {
+/// A cell of a separator, divider or position label, in the accent if it has one.
+fn line(ch: char, accent: Option<Color>) -> Cell {
     Cell {
         ch,
-        fg: if beside_focus { FOCUSED } else { UNFOCUSED },
+        fg: accent.unwrap_or(UNFOCUSED),
         ..Cell::default()
     }
 }
@@ -178,10 +195,12 @@ fn line(ch: char, beside_focus: bool) -> Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::render::{Bar, BarMode};
     use crate::term::Size;
 
     const PANE: PaneId = PaneId(1);
     const RED: Color = Color::Indexed(1);
+    const ACCENT: Color = Color::Indexed(5);
 
     /// A snapshot of `rows`, where `漢` takes two columns and every cell has a
     /// red background.
@@ -238,7 +257,7 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| Some(snapshot), &mut frame);
+        compose(&scene, |_| Some(snapshot), ACCENT, &mut frame);
         frame
     }
 
@@ -357,7 +376,7 @@ mod tests {
             panes: vec![placement(0, 3, 1)],
             ..Scene::default()
         };
-        compose(&scene, |_| None, &mut frame);
+        compose(&scene, |_| None, ACCENT, &mut frame);
         assert_eq!(frame, Frame::blank(scene.view));
     }
 
@@ -371,7 +390,44 @@ mod tests {
     }
 
     #[test]
-    fn separators_beside_the_focused_pane_are_green() {
+    fn the_bar_is_a_row_below_the_view() {
+        let scene = Scene {
+            view: Size { cols: 3, rows: 1 },
+            panes: vec![placement(0, 3, 1)],
+            bar: Some(Bar {
+                workspaces: 1,
+                active: 0,
+                columns: Vec::new(),
+                title: None,
+                mode: BarMode::Normal,
+                help_key: None,
+            }),
+            ..Scene::default()
+        };
+        let shot = snapshot(&["abc"]);
+        let mut frame = Frame::default();
+        compose(&scene, |_| Some(&shot), ACCENT, &mut frame);
+        assert_eq!(frame.size, Size { cols: 3, rows: 2 });
+        assert_eq!(text(&frame), ["abc", "1  "]);
+        assert_eq!(frame.cursor, Some(Cursor { col: 0, row: 0 }));
+    }
+
+    #[test]
+    fn an_unfocused_pane_is_dimmed() {
+        let shot = snapshot(&["ab漢"]);
+        let unfocused = Placement {
+            focused: false,
+            ..placement(0, 3, 1)
+        };
+        // The wide character is cut in half.
+        let got = draw(3, 1, unfocused, &shot);
+        assert!(got.cells.iter().all(|c| c.attrs.dim && c.bg == RED));
+        let kept = draw(3, 1, placement(0, 3, 1), &shot);
+        assert!(kept.cells.iter().all(|c| !c.attrs.dim));
+    }
+
+    #[test]
+    fn separators_beside_the_focused_pane_take_the_accent() {
         let scene = Scene {
             view: Size { cols: 8, rows: 2 },
             panes: vec![placement(2, 2, 2)],
@@ -380,10 +436,10 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, &mut frame);
+        compose(&scene, |_| None, ACCENT, &mut frame);
         assert_eq!(text(&frame), [" │  │  │", " │  │  │"]);
         let colors = [1, 4, 7].map(|col| frame.cells[col].fg);
-        assert_eq!(colors, [FOCUSED, FOCUSED, UNFOCUSED]);
+        assert_eq!(colors, [ACCENT, ACCENT, UNFOCUSED]);
     }
 
     #[test]
@@ -412,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_focused_panes_edges_are_green() {
+    fn only_the_focused_panes_edges_take_the_accent() {
         // Three panes of one row in the left column, the middle one focused,
         // and a second column of the same stack beside it.
         let focused = Placement {
@@ -428,7 +484,7 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, &mut frame);
+        compose(&scene, |_| None, ACCENT, &mut frame);
         assert_eq!(
             text(&frame),
             [
@@ -441,11 +497,11 @@ mod tests {
                 "  │  "
             ]
         );
-        let green: Vec<_> = (0..frame.cells.len())
-            .filter(|&at| frame.cells[at].fg == FOCUSED)
+        let accented: Vec<_> = (0..frame.cells.len())
+            .filter(|&at| frame.cells[at].fg == ACCENT)
             .map(|at| (at % 5, at / 5))
             .collect();
-        assert_eq!(green, [(0, 1), (1, 1), (2, 2), (0, 3), (1, 3)]);
+        assert_eq!(accented, [(0, 1), (1, 1), (2, 2), (0, 3), (1, 3)]);
     }
 
     /// `snapshot` of `rows`, scrolled 2 of 10 lines up.
@@ -464,10 +520,7 @@ mod tests {
         let shot = scrolled(&["abcdefgh", "ijklmnop"]);
         let got = draw(8, 2, placement(0, 8, 2), &shot);
         assert_eq!(text(&got), ["ab[2/10]", "ijklmnop"]);
-        assert_eq!(
-            (got.cells[2].fg, got.cells[2].bg),
-            (FOCUSED, Color::Default)
-        );
+        assert_eq!((got.cells[2].fg, got.cells[2].bg), (ACCENT, Color::Default));
         // Within the visible columns, clipped on either side.
         let right = draw(8, 2, placement(1, 8, 2), &shot);
         assert_eq!(text(&right), [" a[2/10]", " ijklmno"]);
@@ -524,7 +577,7 @@ mod tests {
             ..Scene::default()
         };
         let mut frame = Frame::default();
-        compose(&scene, |_| None, &mut frame);
+        compose(&scene, |_| None, ACCENT, &mut frame);
         assert_eq!(text(&frame), ["──  ", "   ─", "    "]);
     }
 }

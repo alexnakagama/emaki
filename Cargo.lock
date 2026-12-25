@@ -97,6 +97,7 @@ dependencies = [
  "serde",
  "signal-hook",
  "toml",
+ "unicode-width",
 ]
 
 [[package]]

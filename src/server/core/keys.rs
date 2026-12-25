@@ -6,7 +6,8 @@
 //! reassembled, as it always follows, and so is a mouse report past `ESC[<`.
 
 use super::bindings::{Bindings, Command, Key};
-use super::mouse::{self, Mouse, Read};
+use super::mouse::{self, Kind, Mouse, Read};
+use crate::server::render::BarMode;
 use crate::term::{Paste, Scroll};
 
 const ESC: u8 = 0x1b;
@@ -35,6 +36,8 @@ enum Mode {
     /// The mouse moved through the history; the next key returns to live
     /// output and is then read as usual.
     Browse,
+    /// The help is shown; the next key or press closes it and goes nowhere.
+    Help,
 }
 
 /// Where the text of the current paste goes.
@@ -103,7 +106,17 @@ impl Keys {
         }
         let used = match mouse::read(input) {
             Read::Report(mouse, used) => {
-                actions.push(Action::Mouse(mouse));
+                // The wheel is reported as a press too. Releases, drags and
+                // bare motion leave the help open.
+                let pressed = matches!(
+                    mouse.kind(),
+                    Kind::Press(_) | Kind::WheelUp | Kind::WheelDown
+                );
+                if pressed && self.helping() {
+                    self.mode = Mode::Normal;
+                } else {
+                    actions.push(Action::Mouse(mouse));
+                }
                 used
             }
             Read::Partial => {
@@ -214,6 +227,10 @@ impl Keys {
                     }
                     None => key_len(input),
                 },
+                Mode::Help => {
+                    self.mode = Mode::Normal;
+                    key_len(input)
+                }
                 Mode::Browse => unreachable!("left before the key is read"),
             };
             input = &input[used..];
@@ -241,6 +258,21 @@ impl Keys {
     /// Whether the history is being read, by keys or by the mouse.
     pub(super) fn scrolling(&self) -> bool {
         matches!(self.mode, Mode::Scroll | Mode::Browse)
+    }
+
+    /// Whether the help is shown.
+    pub(super) fn helping(&self) -> bool {
+        matches!(self.mode, Mode::Help)
+    }
+
+    /// How the next key is read, as the status bar tells it.
+    pub(super) fn bar_mode(&self) -> BarMode {
+        match self.mode {
+            Mode::Normal | Mode::Help => BarMode::Normal,
+            Mode::Prefix => BarMode::Prefix,
+            Mode::Repeat => BarMode::Repeat,
+            Mode::Scroll | Mode::Browse => BarMode::Scroll,
+        }
     }
 
     /// Forgets that the history is being read, for when the pane was returned to
@@ -277,6 +309,7 @@ impl Keys {
         self.mode = match command {
             Command::Scroll(Scroll::Stop | Scroll::Copy) => Mode::Normal,
             Command::Scroll(_) => Mode::Scroll,
+            Command::Help => Mode::Help,
             _ if command.repeats() => Mode::Repeat,
             _ => Mode::Normal,
         };
@@ -916,6 +949,72 @@ mod tests {
         keys.browse();
         assert_eq!(keys.feed(CLICK), [moused(CLICK)]);
         assert!(keys.scrolling());
+    }
+
+    /// A parser that has just opened the help.
+    fn helped() -> Keys {
+        let mut keys = Keys::default();
+        assert_eq!(keys.feed(b"\x02?"), [Action::Run(Help)]);
+        assert!(keys.helping());
+        keys
+    }
+
+    #[test]
+    fn any_key_closes_the_help_and_is_swallowed_whole() {
+        let pressed: [&[u8]; 6] = [b"q", b"\x02", b"\x1b", b"\x1b[15~", "漢".as_bytes(), b"?"];
+        for key in pressed {
+            let mut keys = helped();
+            assert_eq!(keys.feed(key), [], "{key:?}");
+            assert!(!keys.helping(), "{key:?}");
+            assert_eq!(keys.feed(b"c"), [sent(b"c")], "{key:?}");
+        }
+        assert_eq!(parse(&[b"\x02?\x1b[Als"]), [Action::Run(Help), sent(b"ls")]);
+    }
+
+    #[test]
+    fn a_press_closes_the_help_and_is_swallowed() {
+        for press in [CLICK, b"\x1b[<64;3;4M"] {
+            let mut keys = helped();
+            assert_eq!(keys.feed(press), [], "{press:?}");
+            assert!(!keys.helping(), "{press:?}");
+        }
+
+        let release = b"\x1b[<0;3;4m";
+        let mut keys = helped();
+        assert_eq!(keys.feed(release), [moused(release)]);
+        assert!(keys.helping());
+    }
+
+    #[test]
+    fn a_paste_closes_the_help_and_reaches_the_pane() {
+        let mut keys = helped();
+        assert_eq!(
+            keys.feed(b"\x1b[200~x\x1b[201~"),
+            [pasted(Paste::Start), text(b"x"), pasted(Paste::End)]
+        );
+        assert!(!keys.helping());
+    }
+
+    #[test]
+    fn the_bar_is_told_how_the_next_key_is_read() {
+        let steps: [(&[u8], BarMode); 7] = [
+            (b"a", BarMode::Normal),
+            (b"\x02", BarMode::Prefix),
+            (b"l", BarMode::Repeat),
+            (b"z", BarMode::Normal),
+            (b"\x02[", BarMode::Scroll),
+            (b"q", BarMode::Normal),
+            (b"\x02?", BarMode::Normal),
+        ];
+        let mut keys = Keys::default();
+        for (input, mode) in steps {
+            keys.feed(input);
+            assert_eq!(keys.bar_mode(), mode, "{input:?}");
+        }
+
+        let mut keys = Keys::default();
+        keys.browse();
+        assert_eq!(keys.bar_mode(), BarMode::Scroll);
     }
 
     #[test]

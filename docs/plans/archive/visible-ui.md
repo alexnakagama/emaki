@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Visible UI: status bar, focus, help
 **Goal:** Show at a glance which pane is focused, where you are in the strip and workspaces, and which keys exist.   **ADR:** new 0020 (task 12); amends 0008 (colours), 0009/0010 (titles), 0015 (colours not configurable)
 ## Decisions

@@ -28,6 +28,13 @@ impl Workspaces {
         &self.list[self.active]
     }
 
+    /// The active workspace's index and how many there are. The empty one at
+    /// the bottom counts only while it is active.
+    pub fn position(&self) -> (usize, usize) {
+        let below = self.list.len() - 1;
+        (self.active, below.max(self.active + 1))
+    }
+
     /// Whether no workspace has a pane.
     pub fn is_empty(&self) -> bool {
         self.list.iter().all(is_vacant)
@@ -181,6 +188,16 @@ mod tests {
         open(&mut workspaces, A);
         assert!(!workspaces.is_empty());
         assert_eq!(state(&workspaces), (vec![vec![A], vec![]], 0));
+    }
+
+    #[test]
+    fn position_counts_the_empty_workspace_only_while_active() {
+        let mut workspaces = Workspaces::new(80, 24);
+        assert_eq!(workspaces.position(), (0, 1));
+        open(&mut workspaces, A);
+        assert_eq!(workspaces.position(), (0, 1));
+        assert!(workspaces.switch_down());
+        assert_eq!(workspaces.position(), (1, 2));
     }
 
     #[test]

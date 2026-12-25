@@ -11,7 +11,7 @@ use super::Scene;
 use super::pacer::Pacer;
 use super::painter::Painter;
 use crate::layout::PaneId;
-use crate::term::{Screen, Scroll, Size};
+use crate::term::{Color, Screen, Scroll, Size};
 
 /// The longest text forwarded to a clipboard. One much longer would not fit in
 /// a frame the client accepts.
@@ -156,10 +156,16 @@ impl Worker {
 
 /// Handles messages and draws until told to exit, or until no one can send.
 /// `animation` is how long the strip takes to slide; zero means it jumps.
-/// `mouse` is whether the client's terminal is asked to report the mouse.
-pub(in crate::server) fn run(messages: Receiver<RenderMsg>, animation: Duration, mouse: bool) {
+/// `mouse` is whether the client's terminal is asked to report the mouse, and
+/// `accent` marks what has the focus.
+pub(in crate::server) fn run(
+    messages: Receiver<RenderMsg>,
+    animation: Duration,
+    mouse: bool,
+    accent: Color,
+) {
     let mut worker = Worker {
-        painter: Painter::new(animation, mouse),
+        painter: Painter::new(animation, mouse, accent),
         ..Worker::default()
     };
     loop {
@@ -250,7 +256,7 @@ mod tests {
         fn sliding(animation: Duration) -> Self {
             let (render, messages) = channel();
             let (letters, fake) = channel();
-            let thread = thread::spawn(move || run(messages, animation, true));
+            let thread = thread::spawn(move || run(messages, animation, true, Color::Default));
             let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
             ws.open(PANE, Width::Half);
             let screen = Fake {

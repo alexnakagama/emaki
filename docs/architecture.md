@@ -39,6 +39,9 @@ and `y` copies it to the host clipboard.
 [ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying. The prefix and the keys
 after it can be [configured](#configuration); the keys of scroll mode cannot.
 
+`?` after the prefix lists the bound keys over the strip. The next key or mouse press closes
+the list and is swallowed ([ADR 0020](decisions/0020-visible-ui.md)).
+
 The host terminal marks pasted text, in which nothing is a key. It goes to the focused pane,
 and in scroll mode it is dropped ([ADR 0018](decisions/0018-host-modes.md)).
 
@@ -64,6 +67,8 @@ column-width = "two-thirds" # one-third, half (default), two-thirds, full, or ce
 resize-step = 10            # cells, 1 to 255; default 5
 animation = 0               # slide time in ms, at most 1000; default 150, 0 is off
 mouse = false               # default true
+accent = "blue"             # marks the focus; default "green"
+status-bar = false          # default true
 
 [keys]                      # merged over the default keys
 n = "open"
@@ -77,10 +82,13 @@ A key is a printable character, `space`, `enter`, `tab`, `up`, `down`, `left`, `
 `page-up`, `page-down`, `ctrl-a` to `ctrl-z` (`tab` and `enter` stand for `ctrl-i` and
 `ctrl-m`) or `ctrl-space`.
 
+`accent` is `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white` or the
+`bright-` form of one.
+
 The commands are `open`, `open-below`, `close`, `focus-left`, `focus-right`, `focus-up`,
 `focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
-`move-column-up`, `move-column-down`, `cycle-width`, `shrink`, `grow`, `detach`, `scroll`
-and `scroll-page-up`.
+`move-column-up`, `move-column-down`, `cycle-width`, `shrink`, `grow`, `detach`, `scroll`,
+`scroll-page-up` and `help`.
 
 ## Server threads
 
@@ -126,11 +134,14 @@ colour, palette changes and replies to colour or pixel-size queries.
 
 `server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
 
-- Events are client input, a client attaching, a new view size, a pane's exit and a change
-  of its mouse modes. Mouse reports arrive in the input.
+- Events are client input, a client attaching, a new view size, a pane's exit, a change
+  of its mouse modes and of its title. Mouse reports arrive in the input.
 - Effects spawn, write to, paste into, resize, scroll and close panes, draw a `Scene`, detach and exit.
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
+- With a status bar, panes are laid out in one row less than the view. The scene carries
+  what the bar and the help say, with titles stripped of control characters
+  ([ADR 0020](decisions/0020-visible-ui.md)).
 
 `server::runtime` runs the core thread, which receives the events and carries out the
 effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
@@ -146,7 +157,8 @@ Composing and diffing in `server::render` are pure
   separators and dividers of the whole strip. `Scene::shifted` moves it sideways and keeps
   what is in view.
 - `compose` draws a scene and the panes' snapshots into a `Frame`, with the position of a
-  scrolled pane.
+  scrolled pane. It dims the panes without the focus, then draws the help over the strip and
+  the status bar in a row below it ([ADR 0020](decisions/0020-visible-ui.md)).
 - `diff` turns the previous and next frame into the bytes for the host terminal. A frame
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
   ([ADR 0018](decisions/0018-host-modes.md)), and whether the host should report the mouse

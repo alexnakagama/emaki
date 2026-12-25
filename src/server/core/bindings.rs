@@ -1,6 +1,7 @@
 //! The keys that work after the prefix, and what they are called.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::str::FromStr;
 
 use crate::term::Scroll;
@@ -8,7 +9,7 @@ use crate::term::Scroll;
 const ESC: u8 = 0x1b;
 
 /// Commands that are named without a number.
-const NAMES: [(&str, Command); 17] = [
+const NAMES: [(&str, Command); 18] = [
     ("open", Command::Open),
     ("open-below", Command::OpenBelow),
     ("close", Command::Close),
@@ -26,6 +27,31 @@ const NAMES: [(&str, Command); 17] = [
     ("detach", Command::Detach),
     ("scroll", Command::Scroll(Scroll::Start)),
     ("scroll-page-up", Command::Scroll(Scroll::PageUp)),
+    ("help", Command::Help),
+];
+
+/// What the help says of each command, in the order it lists them.
+/// `Workspace(0)` stands for every position.
+const HELP: [(Command, &str); 19] = [
+    (Command::Open, "open a pane"),
+    (Command::OpenBelow, "open a pane below"),
+    (Command::Close, "close the pane"),
+    (Command::FocusLeft, "focus left"),
+    (Command::FocusRight, "focus right"),
+    (Command::FocusUp, "focus up"),
+    (Command::FocusDown, "focus down"),
+    (Command::WorkspaceUp, "workspace above"),
+    (Command::WorkspaceDown, "workspace below"),
+    (Command::Workspace(0), "go to workspace"),
+    (Command::MoveColumnUp, "move column up"),
+    (Command::MoveColumnDown, "move column down"),
+    (Command::CycleWidth, "cycle width"),
+    (Command::Shrink, "shrink column"),
+    (Command::Grow, "grow column"),
+    (Command::Scroll(Scroll::Start), "scroll mode"),
+    (Command::Scroll(Scroll::PageUp), "scroll up a page"),
+    (Command::Detach, "detach"),
+    (Command::Help, "help"),
 ];
 
 /// A key that can be bound. A control key is its control character.
@@ -102,6 +128,37 @@ impl FromStr for Key {
     }
 }
 
+impl fmt::Display for Key {
+    /// The spelling `FromStr` reads.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match *self {
+            Key::Char(' ') => "space",
+            Key::Char('\r') => "enter",
+            Key::Char('\t') => "tab",
+            Key::Char('\0') => "ctrl-space",
+            Key::Char(key @ '\x01'..='\x1a') => {
+                let letter = char::from(b'a' - 1 + key as u8);
+                return write!(f, "ctrl-{letter}");
+            }
+            Key::Char(key) => return write!(f, "{key}"),
+            Key::Up => "up",
+            Key::Down => "down",
+            Key::Left => "left",
+            Key::Right => "right",
+            Key::PageUp => "page-up",
+            Key::PageDown => "page-down",
+        };
+        f.write_str(name)
+    }
+}
+
+/// One line of the help: a command and the keys bound to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpLine {
+    pub keys: String,
+    pub what: &'static str,
+}
+
 /// What a key after the prefix does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -124,6 +181,8 @@ pub enum Command {
     Detach,
     /// A step through the focused pane's history.
     Scroll(Scroll),
+    /// Lists the bound keys.
+    Help,
 }
 
 impl Command {
@@ -137,6 +196,7 @@ impl Command {
                 | Command::Workspace(_)
                 | Command::Detach
                 | Command::Scroll(_)
+                | Command::Help
         )
     }
 }
@@ -196,6 +256,37 @@ impl Bindings {
     pub fn get(&self, key: Key) -> Option<Command> {
         self.keys.get(&key).copied()
     }
+
+    /// A line for each command that has a key, the workspaces sharing one.
+    pub fn help(&self) -> Vec<HelpLine> {
+        HELP.iter()
+            .filter_map(|&(command, what)| {
+                let keys: Vec<String> = self
+                    .keys
+                    .iter()
+                    .filter(|&(_, &bound)| match command {
+                        Command::Workspace(_) => matches!(bound, Command::Workspace(_)),
+                        _ => bound == command,
+                    })
+                    .map(|(key, _)| key.to_string())
+                    .collect();
+                (!keys.is_empty()).then(|| HelpLine {
+                    keys: keys.join(" "),
+                    what,
+                })
+            })
+            .collect()
+    }
+
+    /// The keys that open the help, as `ctrl-b ?`, or `None` if it has none.
+    pub fn help_key(&self) -> Option<String> {
+        let (key, _) = self
+            .keys
+            .iter()
+            .find(|&(_, &command)| command == Command::Help)?;
+        let prefix = Key::Char(char::from(self.prefix));
+        Some(format!("{prefix} {key}"))
+    }
 }
 
 impl Default for Bindings {
@@ -226,6 +317,7 @@ fn defaults() -> BTreeMap<Key, Command> {
         ('=', Command::Grow),
         ('d', Command::Detach),
         ('[', Command::Scroll(Scroll::Start)),
+        ('?', Command::Help),
     ];
     let arrows = [
         (Key::Up, Command::FocusUp),
@@ -308,6 +400,7 @@ mod tests {
         ];
         for (text, key) in cases {
             assert_eq!(text.parse(), Ok(key), "{text}");
+            assert_eq!(key.to_string(), text);
         }
     }
 
@@ -336,6 +429,27 @@ mod tests {
             let error = name.parse::<Command>().unwrap_err();
             assert!(error.contains(&format!("`{name}`")), "{name:?}: {error}");
         }
+    }
+
+    #[test]
+    fn help_lists_every_bound_command_once() {
+        let help = Bindings::default().help();
+        assert_eq!(help.len(), HELP.len());
+        for (name, command) in NAMES {
+            assert!(HELP.iter().any(|&(listed, _)| listed == command), "{name}");
+        }
+        let keys = |what| help.iter().find(|line| line.what == what).unwrap();
+        assert_eq!(keys("focus left").keys, "h left");
+        assert_eq!(keys("go to workspace").keys, "1 2 3 4 5 6 7 8 9");
+    }
+
+    #[test]
+    fn help_follows_the_changes() {
+        let changes = [(Key::Char('d'), None), (Key::Char('?'), None)];
+        let bindings = Bindings::new(Key::Char('\x01'), changes).unwrap();
+        assert!(bindings.help().iter().all(|line| line.what != "detach"));
+        assert_eq!(bindings.help_key(), None);
+        assert_eq!(Bindings::default().help_key().as_deref(), Some("ctrl-b ?"));
     }
 
     #[test]

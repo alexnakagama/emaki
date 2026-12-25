@@ -56,6 +56,14 @@ pub struct Divider {
     pub cols: u16,
 }
 
+/// Where a column stands in the strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnMark {
+    pub focused: bool,
+    /// Whether any of it lies in the view.
+    pub visible: bool,
+}
+
 /// One strip of columns and the view onto it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -262,6 +270,15 @@ impl Workspace {
         (self.view_cols, self.view_rows)
     }
 
+    /// Every column from left to right.
+    pub fn columns(&self) -> impl Iterator<Item = ColumnMark> {
+        let view = i64::from(self.view_cols);
+        self.spans().map(move |(at, x, cols)| ColumnMark {
+            focused: at == self.focus,
+            visible: x < view && x + i64::from(cols) > 0,
+        })
+    }
+
     /// The columns holding a separator, relative to the view, from left to
     /// right, including those outside it.
     pub fn separators(&self) -> impl Iterator<Item = i32> {
@@ -452,6 +469,20 @@ mod tests {
 
     fn shown(ws: &Workspace) -> Vec<PaneId> {
         ws.visible().map(|p| p.pane).collect()
+    }
+
+    #[test]
+    fn columns_mark_the_focused_and_the_visible_ones() {
+        let mut ws = workspace(&[A, B, C]);
+        let marks: Vec<_> = ws.columns().map(|c| (c.focused, c.visible)).collect();
+        assert_eq!(marks, [(false, false), (false, true), (true, true)]);
+        ws.adjust_width(-1);
+        let marks: Vec<_> = ws.columns().map(|c| (c.focused, c.visible)).collect();
+        // `A` is partly in the view, which still counts.
+        assert_eq!(marks, [(false, true), (false, true), (true, true)]);
+        ws.set_width(Width::Full);
+        let marks: Vec<_> = ws.columns().map(|c| (c.focused, c.visible)).collect();
+        assert_eq!(marks, [(false, false), (false, false), (true, true)]);
     }
 
     #[test]

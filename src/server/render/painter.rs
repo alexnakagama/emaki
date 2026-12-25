@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::slide::{Slide, distance};
 use super::{Frame, Scene, compose, diff};
 use crate::layout::PaneId;
-use crate::term::{Screen, Scroll, Size, Snapshot};
+use crate::term::{Color, Screen, Scroll, Size, Snapshot};
 
 struct Pane {
     screen: Box<dyn Screen>,
@@ -27,6 +27,8 @@ pub struct Painter {
     animation: Duration,
     /// Whether frames ask the client's terminal to report the mouse.
     mouse: bool,
+    /// Marks what has the focus.
+    accent: Color,
     slide: Option<Slide>,
     /// Where the strip is now, relative to where `scene` puts it.
     offset: i32,
@@ -38,10 +40,11 @@ pub struct Painter {
 }
 
 impl Painter {
-    pub fn new(animation: Duration, mouse: bool) -> Self {
+    pub fn new(animation: Duration, mouse: bool, accent: Color) -> Self {
         Self {
             animation,
             mouse,
+            accent,
             ..Self::default()
         }
     }
@@ -125,6 +128,7 @@ impl Painter {
         compose(
             &self.view,
             |pane| self.panes.get(&pane).map(|pane| &pane.snapshot),
+            self.accent,
             &mut self.spare,
         );
         // From `scene`: a slide may have the focused pane out of `view`.
@@ -332,7 +336,7 @@ mod tests {
     #[test]
     fn frames_ask_for_the_mouse_only_if_set() {
         for mouse in [false, true] {
-            let mut painter = Painter::new(Duration::ZERO, mouse);
+            let mut painter = Painter::new(Duration::ZERO, mouse, Color::Default);
             let mut out = Vec::new();
             painter.paint(Instant::now(), &mut out);
             let on = out.windows(8).any(|bytes| bytes == b"\x1b[?1002h");

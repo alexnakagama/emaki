@@ -1,8 +1,10 @@
 //! Turns a layout and pane snapshots into frames. No sockets; composing,
 //! diffing and pacing are pure.
 
+mod bar;
 mod compose;
 mod diff;
+mod help;
 mod pacer;
 mod painter;
 mod slide;
@@ -14,7 +16,8 @@ pub use diff::diff;
 pub use worker::{ClientId, ToClient};
 pub(super) use worker::{RenderMsg, run};
 
-use crate::layout::{Divider, Placement, Workspace};
+use crate::layout::{ColumnMark, Divider, Placement, Workspace};
+use crate::server::core::HelpLine;
 use crate::term::{Cell, Cursor, Size};
 
 /// What a frame shows, detached from the workspace so it can change threads.
@@ -30,6 +33,35 @@ pub struct Scene {
     pub separators: Vec<i32>,
     /// The lines between stacked panes on the view's rows.
     pub dividers: Vec<Divider>,
+    /// The status bar, or `None` when the view has no row for it.
+    pub bar: Option<Bar>,
+    /// The lines of the help, while it is open.
+    pub help: Option<Vec<HelpLine>>,
+}
+
+/// What the status bar says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bar {
+    /// How many workspaces are listed.
+    pub workspaces: usize,
+    /// The index of the one shown, from 0.
+    pub active: usize,
+    /// The columns of its strip, from the left.
+    pub columns: Vec<ColumnMark>,
+    /// The focused pane's title, without control characters.
+    pub title: Option<String>,
+    pub mode: BarMode,
+    /// The keys that open the help, if any do.
+    pub help_key: Option<String>,
+}
+
+/// How the next key is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarMode {
+    Normal,
+    Prefix,
+    Repeat,
+    Scroll,
 }
 
 impl From<&Workspace> for Scene {
@@ -41,12 +73,15 @@ impl From<&Workspace> for Scene {
             panes: workspace.panes().collect(),
             separators: workspace.separators().collect(),
             dividers: workspace.dividers().collect(),
+            bar: None,
+            help: None,
         }
     }
 }
 
 impl Scene {
     /// The scene moved `by` cells to the right, keeping only what is in view.
+    /// The bar and the help stay where they are.
     pub fn shifted(&self, by: i32) -> Scene {
         let Size { cols, rows } = self.view;
         let panes = self.panes.iter().map(|&pane| Placement {
@@ -68,6 +103,8 @@ impl Scene {
             dividers: dividers
                 .filter(|d| d.x < i32::from(cols) && d.x.saturating_add(d.cols.into()) > 0)
                 .collect(),
+            bar: self.bar.clone(),
+            help: self.help.clone(),
         }
     }
 }
@@ -107,6 +144,7 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::layout::{PaneId, Width};
+    use crate::term::Color;
     use crate::term::testing::Host;
 
     #[test]
@@ -126,6 +164,23 @@ mod tests {
         assert_eq!(shown(&moved), [1, 2]);
         assert_eq!(moved.separators, [40]);
         assert_eq!(shown(&scene.shifted(i32::MAX)), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn a_shifted_scene_keeps_the_bar_and_help() {
+        let mut scene = Scene::from(&Workspace::new(80, 24));
+        assert_eq!((&scene.bar, &scene.help), (&None, &None));
+        scene.bar = Some(Bar {
+            workspaces: 1,
+            active: 0,
+            columns: Vec::new(),
+            title: None,
+            mode: BarMode::Normal,
+            help_key: None,
+        });
+        scene.help = Some(Vec::new());
+        let moved = scene.shifted(40);
+        assert_eq!((moved.bar, moved.help), (scene.bar, scene.help));
     }
 
     #[test]
@@ -184,6 +239,7 @@ mod tests {
             compose(
                 &Scene::from(&self.ws),
                 |pane| snapshots.get(pane.0 as usize),
+                Color::Indexed(2),
                 &mut frame,
             );
             let mut bytes = Vec::new();

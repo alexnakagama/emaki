@@ -23,6 +23,7 @@ enum CoreMsg {
     Detach(ClientId),
     PaneExited(PaneId),
     PaneMouse(PaneId, MouseModes),
+    PaneTitle(PaneId, Option<String>),
     Shutdown,
 }
 
@@ -142,10 +143,10 @@ impl Drop for ClientInput {
 pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result<Server> {
     let (core, messages) = channel();
     let (render, render_messages) = channel();
-    let (animation, mouse) = (settings.animation, settings.mouse);
+    let (animation, mouse, accent) = (settings.animation, settings.mouse, settings.accent);
     let render_thread = thread::Builder::new()
         .name("render".into())
-        .spawn(move || render::run(render_messages, animation, mouse))?;
+        .spawn(move || render::run(render_messages, animation, mouse, accent))?;
     let (state, effects) = State::new(size, settings);
     let session = Core {
         options,
@@ -212,6 +213,7 @@ impl Core {
                 self.close(pane)
             }
             CoreMsg::PaneMouse(pane, modes) => self.apply(Event::PaneMouse(pane, modes)),
+            CoreMsg::PaneTitle(pane, title) => self.apply(Event::PaneTitle(pane, title)),
             CoreMsg::Shutdown => Err(Stop),
         }
     }
@@ -257,7 +259,8 @@ impl Core {
             PaneEvent::Exited(_) => _ = core.send(CoreMsg::PaneExited(pane)),
             PaneEvent::Copy(text) => _ = render.send(RenderMsg::Copy(text)),
             PaneEvent::Mouse(modes) => _ = core.send(CoreMsg::PaneMouse(pane, modes)),
-            PaneEvent::Title(_) | PaneEvent::Bell => {}
+            PaneEvent::Title(title) => _ = core.send(CoreMsg::PaneTitle(pane, title)),
+            PaneEvent::Bell => {}
         };
         match term::spawn(self.options.clone(), size, on_event) {
             Ok((input, screen)) => {
@@ -306,6 +309,14 @@ mod tests {
 
     use super::*;
     use crate::term::testing::Host;
+
+    /// The defaults without the status bar, so panes are as tall as the view.
+    fn settings() -> Settings {
+        Settings {
+            status_bar: false,
+            ..Settings::default()
+        }
+    }
 
     const TIMEOUT: Duration = Duration::from_secs(10);
     const VIEW: Size = Size { cols: 80, rows: 24 };
@@ -392,12 +403,7 @@ mod tests {
                     *) echo got:$line ;;
                 esac
             done";
-        let server = start(
-            options("/bin/sh", &["-c", script]),
-            Settings::default(),
-            VIEW,
-        )
-        .unwrap();
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
         let mut term = Term::attach(&server);
         term.wait_for("ready");
         (server, term)
@@ -460,12 +466,7 @@ mod tests {
         let script = "i=1
             while [ $i -le 60 ]; do echo line$i.; i=$((i+1)); done
             while read line; do echo got:$line; done";
-        let server = start(
-            options("/bin/sh", &["-c", script]),
-            Settings::default(),
-            VIEW,
-        )
-        .unwrap();
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
         let mut term = Term::attach(&server);
         term.wait_for("line60.");
         assert!(!term.text().contains("line1."), "{}", term.text());
@@ -504,12 +505,7 @@ mod tests {
         let script = "i=1
             while [ $i -le 60 ]; do echo line$i.; i=$((i+1)); done
             sleep 60";
-        let server = start(
-            options("/bin/sh", &["-c", script]),
-            Settings::default(),
-            VIEW,
-        )
-        .unwrap();
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
         let mut term = Term::attach(&server);
         term.wait_for("line60.");
 
@@ -521,12 +517,7 @@ mod tests {
     #[test]
     fn a_copy_made_by_a_program_is_forwarded() {
         let script = "read line; printf '\\033]52;c;aGk=\\007'; sleep 60";
-        let server = start(
-            options("/bin/sh", &["-c", script]),
-            Settings::default(),
-            VIEW,
-        )
-        .unwrap();
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
         let mut term = Term::attach(&server);
         // Copied only once a client is there to take it.
         term.client.input(b"go\r".to_vec());
@@ -555,7 +546,7 @@ mod tests {
     fn a_new_client_sees_the_earlier_output() {
         let server = start(
             options("/bin/sh", &["-c", "echo marker; sleep 60"]),
-            Settings::default(),
+            settings(),
             VIEW,
         )
         .unwrap();
@@ -594,12 +585,7 @@ mod tests {
 
     #[test]
     fn dropping_the_server_ends_the_session() {
-        let server = start(
-            options("/bin/sh", &["-c", "sleep 60"]),
-            Settings::default(),
-            VIEW,
-        )
-        .unwrap();
+        let server = start(options("/bin/sh", &["-c", "sleep 60"]), settings(), VIEW).unwrap();
         let term = Term::attach(&server);
         drop(server);
         assert_eq!(term.last_message(), ToClient::Exited);
@@ -611,7 +597,7 @@ mod tests {
         let (render, render_messages) = channel();
         let session = Core {
             options: options("/bin/sh", &[]),
-            state: State::new(VIEW, Settings::default()).0,
+            state: State::new(VIEW, settings()).0,
             panes: HashMap::new(),
             client: None,
             core,
@@ -627,25 +613,11 @@ mod tests {
 
     #[test]
     fn a_shell_that_exits_ends_the_session() {
-        wait(
-            start(
-                options("/bin/sh", &["-c", "exit 0"]),
-                Settings::default(),
-                VIEW,
-            )
-            .unwrap(),
-        );
+        wait(start(options("/bin/sh", &["-c", "exit 0"]), settings(), VIEW).unwrap());
     }
 
     #[test]
     fn a_missing_program_ends_the_session() {
-        wait(
-            start(
-                options("/nonexistent/program", &[]),
-                Settings::default(),
-                VIEW,
-            )
-            .unwrap(),
-        );
+        wait(start(options("/nonexistent/program", &[]), settings(), VIEW).unwrap());
     }
 }
