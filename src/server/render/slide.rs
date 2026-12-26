@@ -47,6 +47,7 @@ pub fn blend(from: &Frame, to: &Frame, offset: i32, into: &mut Frame) {
     into.cursor_style = to.cursor_style;
     into.app_cursor = to.app_cursor;
     into.app_keypad = to.app_keypad;
+    into.keyboard = to.keyboard;
     into.mouse = to.mouse;
     into.cells.clear();
     if offset > 0 {
@@ -132,6 +133,7 @@ mod tests {
         let mut to = frame("xyz");
         to.cursor = Some(Cursor { col: 0, row: 0 });
         (to.app_cursor, to.app_keypad, to.mouse) = (true, true, true);
+        to.keyboard = 31;
         to.cursor_style = Some(CursorStyle {
             shape: CursorShape::Bar,
             blinking: false,
@@ -141,5 +143,6 @@ mod tests {
         assert_eq!(into.cursor, None);
         assert!(into.app_cursor && into.app_keypad && into.mouse);
         assert_eq!(into.cursor_style, to.cursor_style);
+        assert_eq!(into.keyboard, 31);
     }
 }

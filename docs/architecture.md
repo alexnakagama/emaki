@@ -168,6 +168,8 @@ that must not block. `Mouse` carries what the program wants of the mouse, when t
 `PaneInput` is also told the host terminal's colours, with which the pane answers its program's
 colour queries, holding those asked too early for up to a second
 ([ADR 0032](decisions/0032-colour-queries.md)).
+A pane answers for the kitty keyboard protocol, and its snapshot carries the flags its program
+asked for ([ADR 0035](decisions/0035-kitty-keyboard.md)).
 Not supported yet: reading the clipboard, palette
 changes and replies to pixel-size queries.
 
@@ -183,6 +185,9 @@ changes and replies to pixel-size queries.
 - The state keeps a mark for each pane that rang or printed out of sight, clears it once the
   pane is seen, and watches panes as they leave the screen. The bar's data carries the marks
   ([ADR 0029](decisions/0029-bell-and-activity.md)).
+- Keys emaki reads may arrive in the kitty keyboard protocol and are read as their legacy
+  bytes. The scene says when emaki is reading them
+  ([ADR 0035](decisions/0035-kitty-keyboard.md)).
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
 - With a status bar, panes are laid out in one row less than the view. The scene carries
@@ -224,8 +229,10 @@ Composing and diffing in `server::render` are pure
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
   ([ADR 0018](decisions/0018-host-modes.md)), the cursor's shape and blinking that its
   program asked for ([ADR 0031](decisions/0031-cursor-shape.md)), and whether the host should
-  report the mouse ([ADR 0019](decisions/0019-mouse.md)). Cells keep their links, which it
-  sends as OSC 8 and closes before the update ends
+  report the mouse ([ADR 0019](decisions/0019-mouse.md)). It carries the pane's kitty keyboard
+  flags too, or none while emaki reads the keys
+  ([ADR 0035](decisions/0035-kitty-keyboard.md)). Cells keep their links, which it sends as
+  OSC 8 and closes before the update ends
   ([ADR 0033](decisions/0033-hyperlinks.md)). An underline's colour is part of the style, sent
   in the colon form of SGR 58 ([ADR 0034](decisions/0034-underline-colour.md)).
 

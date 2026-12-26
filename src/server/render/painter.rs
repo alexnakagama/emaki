@@ -141,6 +141,11 @@ impl Painter {
         self.frame.cursor_style = focused.and_then(|snapshot| snapshot.cursor_style);
         self.frame.app_cursor = modes.app_cursor;
         self.frame.app_keypad = modes.app_keypad;
+        self.frame.keyboard = if self.scene.legacy_keys {
+            0
+        } else {
+            modes.keyboard
+        };
         self.frame.mouse = self.mouse;
         &self.frame
     }
@@ -325,7 +330,7 @@ mod tests {
     fn modes_follow_the_focused_pane() {
         let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
         let mut painter = Painter::default();
-        let modes = [&b"\x1b[?1h\x1b=\x1b[6 q"[..], &b""[..]];
+        let modes = [&b"\x1b[?1h\x1b=\x1b[6 q\x1b[>5u"[..], &b""[..]];
         for (id, modes) in modes.into_iter().enumerate() {
             let pane = PaneId(id as _);
             ws.open(pane);
@@ -335,8 +340,11 @@ mod tests {
         }
         let mut host = Host::new(VIEW);
         let mut shown = None;
-        let mut show = |painter: &mut Painter, ws: &Workspace| {
-            painter.set_scene(Scene::from(ws));
+        let mut show = |painter: &mut Painter, ws: &Workspace, legacy_keys| {
+            painter.set_scene(Scene {
+                legacy_keys,
+                ..Scene::from(ws)
+            });
             host.feed(&update(painter, &mut shown, Instant::now()));
             let got = host.snapshot();
             let modes = got.modes;
@@ -345,6 +353,7 @@ mod tests {
                 modes.app_cursor,
                 modes.app_keypad,
                 modes.bracketed_paste,
+                modes.keyboard,
                 style,
             )
         };
@@ -352,25 +361,30 @@ mod tests {
             shape: CursorShape::Bar,
             blinking: false,
         });
-        assert_eq!(show(&mut painter, &ws), (false, false, true, None));
+        let plain = (false, false, true, 0, None);
+        let asked = (true, true, true, 5, bar);
+        assert_eq!(show(&mut painter, &ws, false), plain);
         ws.focus_left();
-        assert_eq!(show(&mut painter, &ws), (true, true, true, bar));
+        assert_eq!(show(&mut painter, &ws, false), asked);
+        // Only the protocol's flags give way to emaki reading the keys.
+        assert_eq!(show(&mut painter, &ws, true), (true, true, true, 0, bar));
+        assert_eq!(show(&mut painter, &ws, false), asked);
         ws.focus_right();
-        assert_eq!(show(&mut painter, &ws), (false, false, true, None));
+        assert_eq!(show(&mut painter, &ws, false), plain);
 
         let empty = Workspace::new(VIEW.cols, VIEW.rows);
         ws.focus_left();
-        show(&mut painter, &ws);
-        assert_eq!(show(&mut painter, &empty), (false, false, true, None));
+        show(&mut painter, &ws, false);
+        assert_eq!(show(&mut painter, &empty, false), plain);
 
         // A new client's terminal has none of them on.
-        show(&mut painter, &ws);
+        show(&mut painter, &ws, false);
         let mut fresh = Host::new(VIEW);
         fresh.feed(&update(&mut painter, &mut None, Instant::now()));
         let got = fresh.snapshot();
         let modes = got.modes;
         assert!(modes.app_cursor && modes.app_keypad && modes.bracketed_paste);
-        assert_eq!(got.cursor_style, bar);
+        assert_eq!((modes.keyboard, got.cursor_style), (5, bar));
     }
 
     #[test]

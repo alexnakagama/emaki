@@ -1,6 +1,7 @@
+Status: done 2026-12-26
 # Kitty keyboard protocol
 **Goal:** A program in a pane can ask for kitty key reporting and get it from every client's terminal that supports it, while the prefix, bindings, scroll mode and search keep working.
-**ADR:** to write, `docs/decisions/0035-kitty-keyboard.md`. Extends [ADR 0018](../../decisions/0018-host-modes.md).
+**ADR:** [0035](../../decisions/0035-kitty-keyboard.md). Extends [ADR 0018](../../decisions/0018-host-modes.md).
 ## Decisions
 - The focused pane's flags are mirrored to the host, like the cursor keys, and its keys pass through unchanged. Rejected: always asking the host for all flags and re-encoding per pane, which needs a full key encoder.
 - All five flags are mirrored, as the backend tracks and reports them all.

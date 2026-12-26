@@ -3,6 +3,7 @@
 
 mod bindings;
 mod keys;
+mod kitty;
 mod mouse;
 
 use std::collections::{HashMap, HashSet};
@@ -608,6 +609,7 @@ impl State {
                 zoomed: self.workspaces.active().is_zoomed(),
             }
         });
+        scene.legacy_keys = self.keys.reads_keys();
         scene.prompt = self.keys.prompt().map(String::from);
         scene.help = self.keys.helping().then(|| self.help.clone());
         if scene.panes.is_empty() {
@@ -786,6 +788,7 @@ mod tests {
     /// The scene of a session without the status bar.
     fn scene_of(state: &State) -> Scene {
         let mut scene = Scene::from(state.workspaces.active());
+        scene.legacy_keys = state.keys.reads_keys();
         if scene.panes.is_empty() {
             scene.hint = Settings::default().bindings.empty_hint();
         }
@@ -1012,6 +1015,28 @@ mod tests {
         }
 
         #[test]
+        fn legacy_keys_are_asked_for_while_emaki_reads_them() {
+            let (mut state, _) = State::new(VIEW, settings());
+            // The bar is off, so nothing else changes on the prefix.
+            let mut drawn = |input: &[u8]| {
+                let effects = update(&mut state, Event::Input(input.to_vec()));
+                effects.iter().rev().find_map(|effect| match effect {
+                    Effect::Draw(scene) => Some(scene.legacy_keys),
+                    _ => None,
+                })
+            };
+            assert_eq!(drawn(b"\x02"), Some(true));
+            // A repeat: the next key may be the pane's.
+            drawn(b"c");
+            assert_eq!(drawn(b"\x02"), Some(true));
+            assert_eq!(drawn(b"h"), Some(false));
+            assert_eq!(drawn(b"x\x02["), Some(true));
+            assert_eq!(drawn(b"q"), Some(false));
+            assert_eq!(drawn(b"\x02?"), Some(true));
+            assert_eq!(drawn(b"z"), Some(false));
+        }
+
+        #[test]
         fn close_gives_the_room_back() {
             let (mut state, _) = after(b"\x02c");
             let effects = update(&mut state, Event::Input(b"\x02x".to_vec()));
@@ -1161,9 +1186,9 @@ mod tests {
 
         #[test]
         fn scroll_keys_move_the_focused_pane_without_drawing() {
-            let (_, effects) = after(b"\x02[kx");
-            let expected = [scrolled(0, Scroll::Start), scrolled(0, Scroll::LineUp)];
-            assert_eq!(effects, expected);
+            let (mut state, _) = after(b"\x02[");
+            let effects = update(&mut state, Event::Input(b"kx".to_vec()));
+            assert_eq!(effects, [scrolled(0, Scroll::LineUp)]);
         }
 
         #[test]

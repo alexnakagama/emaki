@@ -60,6 +60,7 @@ impl PaneScreen {
             default_cursor_style: UNSET_CURSOR,
             // The cursor of scroll mode is ours, not the program's.
             vi_mode_cursor_style: Some(UNSET_CURSOR),
+            kitty_keyboard: true,
             ..Config::default()
         };
         let term = Term::new(config, &term_size(size), listener.clone());
@@ -196,6 +197,12 @@ fn escape(text: &str) -> String {
     pattern
 }
 
+/// The backend holds the protocol's flags in consecutive bits, in the protocol's order.
+fn keyboard_flags(mode: TermMode) -> u8 {
+    let first = TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros();
+    ((mode & TermMode::KITTY_KEYBOARD_PROTOCOL).bits() >> first) as u8
+}
+
 fn mouse_modes(mode: TermMode) -> MouseModes {
     let reports = if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) {
         Reports::Drags
@@ -290,6 +297,7 @@ impl Screen for PaneScreen {
             app_keypad: content.mode.contains(TermMode::APP_KEYPAD),
             bracketed_paste: content.mode.contains(TermMode::BRACKETED_PASTE),
             focus_events: content.mode.contains(TermMode::FOCUS_IN_OUT),
+            keyboard: keyboard_flags(content.mode),
         };
         let bracketed = self.listener.bracketed();
         bracketed.store(into.modes.bracketed_paste, Ordering::Release);
@@ -518,8 +526,26 @@ mod tests {
             app_keypad: true,
             bracketed_paste: true,
             focus_events: true,
+            keyboard: 0,
         };
         assert_eq!(got.modes, all);
+    }
+
+    #[test]
+    fn keyboard_flags_follow_the_program() {
+        let (mut screen, _rx) = screen(10, 1);
+        for (bytes, want) in [
+            ("\x1b[>1u", 1),
+            ("\x1b[=31;1u", 31),
+            ("\x1b[?1049h", 0),
+            ("\x1b[>8u", 8),
+            // The backend keeps what was set out of its stack, so a swap loses it.
+            ("\x1b[?1049l", 1),
+            ("\x1b[<u", 0),
+        ] {
+            feed(&screen, bytes);
+            assert_eq!(snapshot(&mut screen).modes.keyboard, want, "{bytes:?}");
+        }
     }
 
     fn style(shape: CursorShape, blinking: bool) -> Option<CursorStyle> {

@@ -62,6 +62,11 @@ fn write_modes(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
     if prev.map(|prev| prev.app_keypad) != Some(next.app_keypad) {
         out.extend_from_slice(APP_KEYPAD[usize::from(next.app_keypad)]);
     }
+    if prev.map(|prev| prev.keyboard) != Some(next.keyboard) {
+        // Set, not pushed, so that it cannot get out of step. Writing to a
+        // `Vec` cannot fail.
+        let _ = write!(out, "\x1b[={};1u", next.keyboard);
+    }
     if prev.map(|prev| prev.mouse) != Some(next.mouse) {
         out.extend_from_slice(MOUSE[usize::from(next.mouse)]);
     }
@@ -217,6 +222,7 @@ mod tests {
             cursor_style: None,
             app_cursor: false,
             app_keypad: false,
+            keyboard: 0,
             mouse: false,
         }
     }
@@ -248,7 +254,7 @@ mod tests {
         let got = run(None, &frame(" a"));
         assert_eq!(
             got,
-            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\x1b[?1006l\x1b[?1002l\x1b[0 q\
+            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\x1b[=0;1u\x1b[?1006l\x1b[?1002l\x1b[0 q\
              \x1b[0m\x1b[2J\x1b[1;2H\x1b[0ma\x1b[0m\x1b[?2026l"
         );
     }
@@ -265,6 +271,10 @@ mod tests {
         assert_eq!(body(&plain, &next), "\x1b=");
         assert_eq!(body(&next, &plain), "\x1b>");
         next.app_keypad = false;
+        next.keyboard = 31;
+        assert_eq!(body(&plain, &next), "\x1b[=31;1u");
+        assert_eq!(body(&next, &plain), "\x1b[=0;1u");
+        next.keyboard = 0;
         next.mouse = true;
         assert_eq!(body(&plain, &next), "\x1b[?1002h\x1b[?1006h");
         assert_eq!(body(&next, &plain), "\x1b[?1006l\x1b[?1002l");

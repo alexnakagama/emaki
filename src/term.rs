@@ -198,6 +198,8 @@ pub struct Modes {
     pub app_keypad: bool,
     pub bracketed_paste: bool,
     pub focus_events: bool,
+    /// The kitty keyboard protocol's flags: 1, 2, 4, 8 and 16.
+    pub keyboard: u8,
 }
 
 /// Terminal modes that decide what a mouse event does.

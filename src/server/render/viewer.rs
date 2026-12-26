@@ -40,6 +40,7 @@ pub(super) fn fit(frame: &Frame, size: Size, into: &mut Frame) {
     into.cursor_style = frame.cursor_style;
     into.app_cursor = frame.app_cursor;
     into.app_keypad = frame.app_keypad;
+    into.keyboard = frame.keyboard;
     into.mouse = frame.mouse;
 }
 
@@ -207,12 +208,14 @@ mod tests {
             cursor_style: style,
             app_cursor: true,
             app_keypad: true,
+            keyboard: 31,
             mouse: true,
             ..frame(&["ab"])
         };
         let got = fitted(&full, 1, 1);
         assert!(got.app_cursor && got.app_keypad && got.mouse);
         assert_eq!(got.cursor_style, style);
+        assert_eq!(got.keyboard, 31);
     }
 
     fn sent(client: &std::sync::mpsc::Receiver<ToClient>) -> String {

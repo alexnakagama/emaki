@@ -46,6 +46,9 @@ pub struct Scene {
     pub hint: Vec<String>,
     /// The text at the search prompt, while it is open.
     pub prompt: Option<String>,
+    /// Whether keys must arrive in their legacy form, as emaki reads them
+    /// itself.
+    pub legacy_keys: bool,
 }
 
 /// What the status bar says.
@@ -105,6 +108,7 @@ impl From<&Workspace> for Scene {
             help: None,
             hint: Vec::new(),
             prompt: None,
+            legacy_keys: false,
         }
     }
 }
@@ -124,6 +128,8 @@ pub struct Frame {
     pub app_cursor: bool,
     /// Whether it asked for an application keypad.
     pub app_keypad: bool,
+    /// The kitty keyboard protocol's flags it asked for.
+    pub keyboard: u8,
     /// Whether the client's terminal should report the mouse.
     pub mouse: bool,
 }
@@ -139,6 +145,7 @@ impl Frame {
             cursor_style: None,
             app_cursor: false,
             app_keypad: false,
+            keyboard: 0,
             mouse: false,
         }
     }

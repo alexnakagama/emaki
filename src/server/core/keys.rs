@@ -6,6 +6,7 @@
 //! reassembled, as it always follows, and so is a mouse report past `ESC[<`.
 
 use super::bindings::{Bindings, Command, Key};
+use super::kitty;
 use super::mouse::{self, Kind, Mouse, Read};
 use crate::server::render::BarMode;
 use crate::term::{Paste, Scroll};
@@ -181,71 +182,97 @@ impl Keys {
 
     /// Reads `input`, which holds no paste, as keys.
     fn keys(&mut self, actions: &mut Vec<Action>, mut input: &[u8]) {
-        let prefix = self.bindings.prefix();
-        while let Some(&first) = input.first() {
+        while !input.is_empty() {
+            let kitty = kitty::read(input);
+            // Letting go of a key is not the next one: `Ctrl-b` must not end
+            // its own prefix.
+            if let Some((kitty::Read::Silent, used)) = kitty
+                && !matches!(self.mode, Mode::Normal)
+            {
+                input = &input[used..];
+                continue;
+            }
             self.stop_browsing(actions);
-            let used = match self.mode {
-                Mode::Normal if first == prefix => {
-                    self.mode = Mode::Prefix;
-                    1
+            let used = match kitty {
+                Some((kitty::Read::Legacy(bytes), used)) if !matches!(self.mode, Mode::Normal) => {
+                    // Nothing is taken from a key that is to be read again.
+                    match self.key(actions, &bytes) {
+                        0 => 0,
+                        _ => used,
+                    }
                 }
-                Mode::Normal => {
-                    let end = input.iter().position(|&byte| byte == prefix);
-                    let end = end.unwrap_or(input.len());
+                _ => self.key(actions, input),
+            };
+            input = &input[used..];
+        }
+    }
+
+    /// Reads the key at the start of a non-empty `input`, or in normal mode all
+    /// up to the prefix, and returns how much it took.
+    fn key(&mut self, actions: &mut Vec<Action>, input: &[u8]) -> usize {
+        let prefix = self.bindings.prefix();
+        let first = input[0];
+        match self.mode {
+            Mode::Normal => match find_prefix(input, prefix) {
+                Some((0, used)) => {
+                    self.mode = Mode::Prefix;
+                    used
+                }
+                found => {
+                    let end = found.map_or(input.len(), |(at, _)| at);
                     send(actions, &input[..end]);
                     end
                 }
-                Mode::Prefix if first == prefix => {
-                    self.mode = Mode::Normal;
-                    send(actions, &[prefix]);
-                    1
+            },
+            Mode::Prefix if first == prefix => {
+                self.mode = Mode::Normal;
+                send(actions, &[prefix]);
+                1
+            }
+            Mode::Prefix => match self.binding(input) {
+                Some((command, used)) => {
+                    self.run(actions, command);
+                    used
                 }
-                Mode::Prefix => match self.binding(input) {
-                    Some((command, used)) => {
-                        self.run(actions, command);
-                        used
-                    }
-                    None => {
-                        self.mode = Mode::Normal;
-                        key_len(input)
-                    }
-                },
-                Mode::Repeat => match self.binding(input) {
-                    Some((command, used)) if command.repeats() => {
-                        self.run(actions, command);
-                        used
-                    }
-                    // Read again as ordinary input.
-                    _ => {
-                        self.mode = Mode::Normal;
-                        0
-                    }
-                },
-                Mode::Scroll | Mode::Search if first == prefix => {
-                    actions.push(Action::Run(Command::Scroll(Scroll::Stop)));
-                    self.mode = Mode::Prefix;
-                    1
-                }
-                Mode::Scroll if first == b'/' => {
-                    self.mode = Mode::Search;
-                    self.query.clear();
-                    1
-                }
-                Mode::Scroll => match scroll_binding(input) {
-                    Some((scroll, used)) => {
-                        self.run(actions, Command::Scroll(scroll));
-                        used
-                    }
-                    None => key_len(input),
-                },
-                Mode::Search => self.edit_query(actions, input),
-                Mode::Help => {
+                None => {
                     self.mode = Mode::Normal;
                     key_len(input)
                 }
-                Mode::Browse => unreachable!("left before the key is read"),
-            };
-            input = &input[used..];
+            },
+            Mode::Repeat => match self.binding(input) {
+                Some((command, used)) if command.repeats() => {
+                    self.run(actions, command);
+                    used
+                }
+                // Read again as ordinary input.
+                _ => {
+                    self.mode = Mode::Normal;
+                    0
+                }
+            },
+            Mode::Scroll | Mode::Search if first == prefix => {
+                actions.push(Action::Run(Command::Scroll(Scroll::Stop)));
+                self.mode = Mode::Prefix;
+                1
+            }
+            Mode::Scroll if first == b'/' => {
+                self.mode = Mode::Search;
+                self.query.clear();
+                1
+            }
+            Mode::Scroll => match scroll_binding(input) {
+                Some((scroll, used)) => {
+                    self.run(actions, Command::Scroll(scroll));
+                    used
+                }
+                None => key_len(input),
+            },
+            Mode::Search => self.edit_query(actions, input),
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                key_len(input)
+            }
+            Mode::Browse => unreachable!("left before the key is read"),
         }
     }
 
@@ -307,6 +334,15 @@ impl Keys {
     /// Whether the history is being read, by keys or by the mouse.
     pub(super) fn scrolling(&self) -> bool {
         matches!(self.mode, Mode::Scroll | Mode::Search | Mode::Browse)
+    }
+
+    /// Whether the next key is emaki's alone, so that the terminal should send
+    /// it in the legacy form. After a repeat or the mouse it may be the pane's.
+    pub(super) fn reads_keys(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Prefix | Mode::Scroll | Mode::Search | Mode::Help
+        )
     }
 
     /// Whether the help is shown.
@@ -376,6 +412,20 @@ fn send(actions: &mut Vec<Action>, bytes: &[u8]) {
         Some(Action::Send(sent)) => sent.extend_from_slice(bytes),
         _ => actions.push(Action::Send(bytes.to_vec())),
     }
+}
+
+/// Where the prefix first appears in `input`, as its byte or as a kitty key,
+/// and the length it has there.
+fn find_prefix(input: &[u8], prefix: u8) -> Option<(usize, usize)> {
+    (0..input.len()).find_map(|at| {
+        if input[at] == prefix {
+            return Some((at, 1));
+        }
+        match kitty::read(&input[at..])? {
+            (kitty::Read::Legacy(bytes), used) if bytes == [prefix] => Some((at, used)),
+            _ => None,
+        }
+    })
 }
 
 /// Where `marker` first appears in `input`.
@@ -848,6 +898,62 @@ mod tests {
         keys.feed(b"\x02");
         keys.focus_lost();
         assert_eq!(keys.feed(b"c"), [Action::Run(Open)]);
+    }
+
+    #[test]
+    fn the_prefix_is_read_as_a_kitty_key() {
+        assert_eq!(
+            parse(&[b"ls\x1b[98;5ud"]),
+            [sent(b"ls"), Action::Run(Detach)]
+        );
+        let mut keys = Keys::default();
+        assert_eq!(keys.feed(b"\x1b[98;5u"), []);
+        // Letting go of it, or of `Ctrl`, is not the next key.
+        assert_eq!(keys.feed(b"\x1b[98;5:3u\x1b[57442;1:3u"), []);
+        assert_eq!(keys.feed(b"d"), [Action::Run(Detach)]);
+    }
+
+    #[test]
+    fn a_kitty_esc_leaves_scroll_mode_and_search() {
+        let mut keys = searching();
+        assert_eq!(keys.feed(b"\x1b[27u"), []);
+        assert_eq!(keys.prompt(), None);
+        assert_eq!(keys.feed(b"\x1b[27u"), [scrolled(Scroll::Stop)]);
+    }
+
+    #[test]
+    fn enter_and_backspace_work_at_the_prompt_as_kitty_keys() {
+        let mut keys = searching();
+        keys.feed(b"\x1b[97u\x1b[98u\x1b[127u");
+        assert_eq!(keys.prompt(), Some("a"));
+        assert_eq!(keys.feed(b"\x1b[13u"), [search("a")]);
+        assert_eq!(keys.prompt(), None);
+    }
+
+    #[test]
+    fn a_kitty_key_after_a_repeat_reaches_the_pane_unchanged() {
+        assert_eq!(
+            parse(&[b"\x02l", b"\x1b[13;2u"]),
+            [Action::Run(FocusRight), sent(b"\x1b[13;2u")]
+        );
+    }
+
+    #[test]
+    fn a_kitty_key_after_browsing_reaches_the_pane_unchanged() {
+        let mut keys = Keys::default();
+        keys.browse();
+        // A release leaves the history where it is.
+        assert_eq!(keys.feed(b"\x1b[97;1:3u"), []);
+        assert_eq!(
+            keys.feed(b"\x1b[97u"),
+            [scrolled(Scroll::Stop), sent(b"\x1b[97u")]
+        );
+    }
+
+    #[test]
+    fn kitty_keys_are_sent_unchanged_without_the_prefix() {
+        let input = b"\x1b[13;2u\x1b[97;1:3u\x1b[27u";
+        assert_eq!(parse(&[input]), [sent(input)]);
     }
 
     /// A parser with `Ctrl-a` as the prefix and `changes` to the default keys.

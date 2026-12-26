@@ -369,6 +369,31 @@ fn pastes_are_text_and_the_host_has_the_panes_modes_until_it_is_left() {
 }
 
 #[test]
+fn kitty_keys_reach_the_pane_and_the_prefix_still_works() {
+    let runtime = Runtime::new("kitty");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    let marked = Modes {
+        bracketed_paste: true,
+        ..Modes::default()
+    };
+    host.type_in("printf '\\033[>1u'\r");
+    host.wait_for_modes(Modes {
+        keyboard: 1,
+        ..marked
+    });
+    host.type_in("cat -v\r");
+    // Shift+Enter, then Enter to end the line.
+    host.type_in("\x1b[13;2u\r");
+    host.wait_for("^[[13;2u");
+    // `Ctrl-b`, as the protocol writes it.
+    host.type_in("\x1b[98;5u");
+    host.type_in("d");
+    host.wait_for_end("[detached]");
+    assert_eq!(host.modes(), Modes::default());
+}
+
+#[test]
 fn cursor_style_is_the_panes_until_the_session_is_left() {
     let runtime = Runtime::new("cursor");
     let mut host = runtime.attach();
