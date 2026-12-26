@@ -5,6 +5,7 @@
 mod cell;
 mod colours;
 mod cwd;
+mod link;
 mod listener;
 mod pane;
 mod pty;
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 
 pub use colours::{ColourId, Colours, Rgb};
+pub use link::Link;
 pub use pane::{PaneInput, spawn};
 pub use screen::PaneScreen;
 
@@ -231,6 +233,7 @@ pub struct Cell {
     pub bg: Color,
     pub attrs: Attrs,
     pub width: CellWidth,
+    pub link: Option<Link>,
 }
 
 impl Default for Cell {
@@ -243,6 +246,7 @@ impl Default for Cell {
             bg: Color::Default,
             attrs: Attrs::default(),
             width: CellWidth::Narrow,
+            link: None,
         }
     }
 }

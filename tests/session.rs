@@ -385,6 +385,37 @@ fn cursor_style_is_the_panes_until_the_session_is_left() {
 }
 
 #[test]
+fn a_link_of_a_pane_reaches_the_host() {
+    let runtime = Runtime::new("link");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in(concat!(
+        r"printf '\033]8;id=a;https://example.com\033\\link\033]8;;\033\\\n'",
+        "\r",
+    ));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let mut snapshot = Snapshot::default();
+        host.screen.snapshot(&mut snapshot);
+        let linked = snapshot.cells.iter().filter(|cell| {
+            let link = cell.link.as_ref();
+            link.is_some_and(|link| link.id() == "a" && link.uri() == "https://example.com")
+        });
+        if linked.map(|cell| cell.ch).collect::<String>() == "link" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no link on screen:\n{}",
+            host.text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
+}
+
+#[test]
 fn a_colour_query_gets_the_colour_of_the_host() {
     let runtime = Runtime::new("colour");
     let mut host = runtime.attach();

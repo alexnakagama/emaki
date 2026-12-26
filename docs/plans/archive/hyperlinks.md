@@ -1,3 +1,5 @@
+Status: done 2026-12-26
+
 # Hyperlinks (OSC 8)
 **Goal:** Links that programs in panes set with OSC 8 reach every client's terminal, which underlines and opens them as it does its own.
 **ADR:** to write, `docs/decisions/0033-hyperlinks.md`. Extends [ADR 0008](../../decisions/0008-render-frames.md).

@@ -169,7 +169,7 @@ pub(super) fn half(cell: &Cell) -> Cell {
         ch: ' ',
         zerowidth: None,
         width: CellWidth::Narrow,
-        ..*cell
+        ..cell.clone()
     }
 }
 

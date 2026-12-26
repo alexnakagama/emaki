@@ -66,7 +66,9 @@ A left click focuses a pane, dragging selects and copies, and the wheel reads hi
 Programs that ask for the mouse get it, and on the alternate screen the wheel otherwise sends
 arrow keys. After the wheel, the next key returns to live output and is handled as usual.
 While the mouse is on, the host terminal's own selection needs Shift
-([ADR 0019](decisions/0019-mouse.md)).
+([ADR 0019](decisions/0019-mouse.md)). So does its click on a link, which programs set with
+OSC 8 and the host underlines and opens ([ADR 0033](decisions/0033-hyperlinks.md)). Some
+terminals use another modifier.
 
 ## Configuration
 
@@ -166,7 +168,7 @@ that must not block. `Mouse` carries what the program wants of the mouse, when t
 `PaneInput` is also told the host terminal's colours, with which the pane answers its program's
 colour queries, holding those asked too early for up to a second
 ([ADR 0032](decisions/0032-colour-queries.md)).
-Not supported yet: reading the clipboard, hyperlinks, underline
+Not supported yet: reading the clipboard, underline
 colour, palette changes and replies to pixel-size queries.
 
 ## Core
@@ -222,7 +224,9 @@ Composing and diffing in `server::render` are pure
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
   ([ADR 0018](decisions/0018-host-modes.md)), the cursor's shape and blinking that its
   program asked for ([ADR 0031](decisions/0031-cursor-shape.md)), and whether the host should
-  report the mouse ([ADR 0019](decisions/0019-mouse.md)).
+  report the mouse ([ADR 0019](decisions/0019-mouse.md)). Cells keep their links, which it
+  sends as OSC 8 and closes before the update ends
+  ([ADR 0033](decisions/0033-hyperlinks.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
 and composes one frame, which it crops or pads to each client's terminal and diffs against

@@ -3,8 +3,9 @@
 use std::io::Write;
 
 use super::Frame;
+use super::link;
 use super::style::write_style;
-use crate::term::{Cell, CellWidth, CursorShape, CursorStyle};
+use crate::term::{Cell, CellWidth, CursorShape, CursorStyle, Link};
 
 // Synchronized output, a hidden cursor, and their ends.
 const BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l";
@@ -12,6 +13,9 @@ const END: &[u8] = b"\x1b[?2026l";
 const RESET: &[u8] = b"\x1b[0m";
 const CLEAR: &[u8] = b"\x1b[0m\x1b[2J";
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+/// The most bytes of link sequences one update opens, far inside what a frame
+/// may hold. Cells past it are drawn without their link.
+const MAX_LINKS: usize = 4 << 20;
 // Input modes of the host: the focused pane's, pastes always marked, and
 // presses, drags and releases of the mouse in SGR form if asked for.
 const APP_CURSOR: [&[u8]; 2] = [b"\x1b[?1l", b"\x1b[?1h"];
@@ -85,6 +89,7 @@ fn draw_changes(prev: &Frame, next: &Frame, out: &mut Vec<u8>) {
     // Where the host's cursor is, if we can be sure.
     let mut at = None;
     let mut style = None;
+    let mut links = Links::default();
     for (index, cell) in next.cells.iter().enumerate() {
         // The wide character before it draws a spacer.
         if cell.width == CellWidth::Spacer {
@@ -104,9 +109,46 @@ fn draw_changes(prev: &Frame, next: &Frame, out: &mut Vec<u8>) {
             write_style(out, cell.fg, cell.bg, cell.attrs);
             style = Some(wanted);
         }
+        links.switch(cell.link.as_ref(), out);
         // Terminals disagree about widths, so only ASCII is trusted to leave
         // the cursor where we expect.
         at = write_text(out, cell).then_some((col + 1, row));
+    }
+    links.switch(None, out);
+}
+
+/// The link state of the host, which neither a move nor SGR changes.
+#[derive(Default)]
+struct Links<'a> {
+    /// The link of the cell last drawn, sent or not.
+    last: Option<&'a Link>,
+    open: bool,
+    /// Bytes spent opening links.
+    spent: usize,
+}
+
+impl<'a> Links<'a> {
+    /// Appends what makes the text that follows link to `wanted`.
+    fn switch(&mut self, wanted: Option<&'a Link>, out: &mut Vec<u8>) {
+        if self.last == wanted {
+            return;
+        }
+        self.last = wanted;
+        let sequence = wanted
+            .and_then(link::open)
+            .filter(|sequence| self.spent + sequence.len() <= MAX_LINKS);
+        match sequence {
+            Some(sequence) => {
+                self.spent += sequence.len();
+                out.extend_from_slice(&sequence);
+                self.open = true;
+            }
+            None if self.open => {
+                out.extend_from_slice(link::CLOSE);
+                self.open = false;
+            }
+            None => {}
+        }
     }
 }
 
@@ -305,5 +347,72 @@ mod tests {
         next.size = Size { cols: 2, rows: 2 };
         let got = body(&Frame::blank(next.size), &next);
         assert_eq!(got, "\x1b[1;1H\x1b[0mab\x1b[2;1Hcd");
+    }
+
+    /// A frame of `row` with these cells linked.
+    fn linked(row: &str, links: &[(usize, &Link)]) -> Frame {
+        let mut frame = frame(row);
+        for &(index, link) in links {
+            frame.cells[index].link = Some(link.clone());
+        }
+        frame
+    }
+
+    #[test]
+    fn neighbours_share_one_opening() {
+        let a = Link::new("a", "u");
+        let got = body(&frame("..."), &linked("ab.", &[(0, &a), (1, &a)]));
+        assert_eq!(got, "\x1b[1;1H\x1b[0m\x1b]8;id=a;u\x1b\\ab\x1b]8;;\x1b\\");
+    }
+
+    #[test]
+    fn a_link_gives_way_to_another_and_to_plain_text() {
+        let (a, b) = (Link::new("a", "u"), Link::new("b", "v"));
+        let got = body(&frame("..."), &linked("abc", &[(0, &a), (1, &b)]));
+        assert_eq!(
+            got,
+            "\x1b[1;1H\x1b[0m\x1b]8;id=a;u\x1b\\a\x1b]8;id=b;v\x1b\\b\x1b]8;;\x1b\\c"
+        );
+    }
+
+    #[test]
+    fn a_change_of_link_alone_is_drawn_and_closed_before_the_reset() {
+        let a = Link::new("a", "u");
+        let got = run(Some(&frame("ab")), &linked("ab", &[(1, &a)]));
+        assert_eq!(
+            got,
+            "\x1b[?2026h\x1b[?25l\x1b[1;2H\x1b[0m\x1b]8;id=a;u\x1b\\b\
+             \x1b]8;;\x1b\\\x1b[0m\x1b[?2026l"
+        );
+        let got = body(&linked("ab", &[(1, &a)]), &frame("ab"));
+        assert_eq!(got, "\x1b[1;2H\x1b[0mb");
+    }
+
+    #[test]
+    fn a_refused_link_closes_the_open_one() {
+        let (a, refused) = (Link::new("a", "u"), Link::new("b", ""));
+        let got = body(&frame(".."), &linked("ab", &[(0, &a), (1, &refused)]));
+        assert_eq!(got, "\x1b[1;1H\x1b[0m\x1b]8;id=a;u\x1b\\a\x1b]8;;\x1b\\b");
+    }
+
+    #[test]
+    fn links_past_the_limit_are_drawn_plain() {
+        // Alternate, so that every cell opens a link.
+        let uri = "u".repeat(2000);
+        let links = [Link::new("a", &uri), Link::new("b", &uri)];
+        let size = Size {
+            cols: 100,
+            rows: 30,
+        };
+        let mut next = Frame::blank(size);
+        for (index, cell) in next.cells.iter_mut().enumerate() {
+            cell.ch = 'x';
+            cell.link = Some(links[index % 2].clone());
+        }
+        let got = body(&Frame::blank(size), &next);
+        let each = link::open(&links[0]).unwrap().len();
+        assert_eq!(got.matches("\x1b]8;id=").count(), MAX_LINKS / each);
+        assert_eq!(got.matches("\x1b]8;;").count(), 1);
+        assert_eq!(got.matches('x').count(), next.cells.len());
     }
 }

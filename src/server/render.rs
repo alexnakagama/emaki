@@ -6,6 +6,7 @@ mod compose;
 mod diff;
 mod help;
 mod hint;
+mod link;
 mod pacer;
 mod painter;
 mod prompt;

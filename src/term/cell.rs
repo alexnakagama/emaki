@@ -3,7 +3,7 @@
 use alacritty_terminal::term::cell::{Cell as GridCell, Flags};
 use alacritty_terminal::vte::ansi::{Color as GridColor, NamedColor};
 
-use super::{Attrs, Cell, CellWidth, Color, Underline};
+use super::{Attrs, Cell, CellWidth, Color, Link, Underline};
 
 pub(super) fn convert(cell: &GridCell) -> Cell {
     let flags = cell.flags;
@@ -27,6 +27,7 @@ pub(super) fn convert(cell: &GridCell) -> Cell {
         bg: color(cell.bg),
         attrs: attrs(flags),
         width,
+        link: cell.hyperlink().map(Link::from_backend),
     }
 }
 
@@ -88,6 +89,7 @@ fn attrs(flags: Flags) -> Attrs {
 
 #[cfg(test)]
 mod tests {
+    use alacritty_terminal::term::cell::Hyperlink;
     use alacritty_terminal::vte::ansi::Rgb;
 
     use super::*;
@@ -138,6 +140,17 @@ mod tests {
         assert_eq!(spacer.width, CellWidth::Spacer);
         let leading = convert(&grid_cell('x', Flags::LEADING_WIDE_CHAR_SPACER));
         assert_eq!((leading.ch, leading.width), (' ', CellWidth::Narrow));
+    }
+
+    #[test]
+    fn links_are_carried_by_spacers_too() {
+        let link = Hyperlink::new(Some("a"), "https://example.com".to_owned());
+        for flags in [Flags::empty(), Flags::WIDE_CHAR_SPACER] {
+            let mut cell = grid_cell('x', flags);
+            cell.set_hyperlink(Some(link.clone()));
+            let got = convert(&cell).link;
+            assert_eq!(got, Some(Link::new("a", "https://example.com")));
+        }
     }
 
     #[test]

@@ -404,7 +404,7 @@ mod tests {
     use alacritty_terminal::vte::ansi::Processor;
 
     use super::*;
-    use crate::term::{CellWidth, Color, CursorShape, CursorStyle, PaneEvent};
+    use crate::term::{CellWidth, Color, CursorShape, CursorStyle, Link, PaneEvent};
 
     fn screen(cols: u16, rows: u16) -> (PaneScreen, Receiver<PaneEvent>) {
         let (tx, rx) = channel();
@@ -470,6 +470,28 @@ mod tests {
         let got = snapshot(&mut screen);
         assert_eq!(got.cells[0].fg, Color::Indexed(1));
         assert_eq!(got.cells[0].bg, Color::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn hyperlinks() {
+        let (mut screen, _rx) = screen(10, 1);
+        feed(
+            &screen,
+            "\x1b]8;id=a;https://e.com/;x\x1b\\ab\x1b]8;;\x1b\\c",
+        );
+        feed(&screen, "\x1b]8;;https://e.com\x1b\\de\x1b]8;;\x1b\\");
+        let got = snapshot(&mut screen);
+        let links: Vec<_> = got.cells.iter().map(|cell| cell.link.as_ref()).collect();
+        let named = Link::new("a", "https://e.com/;x");
+        assert_eq!(links[0], Some(&named));
+        assert_eq!(links[1], Some(&named));
+        assert_eq!(links[2], None);
+        // One is made up where the program gave none.
+        let unnamed = links[3].expect("a link without an id");
+        assert_eq!(unnamed.uri(), "https://e.com");
+        assert!(!unnamed.id().is_empty());
+        assert_eq!(links[4], Some(unnamed));
+        assert_eq!(links[5], None);
     }
 
     #[test]
