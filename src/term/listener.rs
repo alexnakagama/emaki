@@ -96,6 +96,8 @@ pub(super) struct Listener {
     watched: Arc<AtomicBool>,
     /// Whether the program asked for bracketed paste, as of the last snapshot.
     bracketed: Arc<AtomicBool>,
+    /// Whether the program asked for focus reports, as of the last snapshot.
+    focus_events: Arc<AtomicBool>,
     /// Never held while taking the terminal lock, so the owner may take it.
     queries: Arc<Mutex<Queries>>,
     /// Empty until the event loop exists, which needs the listener first.
@@ -110,6 +112,7 @@ impl Listener {
             rung: Arc::default(),
             watched: Arc::default(),
             bracketed: Arc::default(),
+            focus_events: Arc::default(),
             queries: Arc::default(),
             sender: Arc::default(),
         }
@@ -133,6 +136,11 @@ impl Listener {
     /// The flag a snapshot refreshes and a paste reads.
     pub(super) fn bracketed(&self) -> Arc<AtomicBool> {
         self.bracketed.clone()
+    }
+
+    /// The flag a snapshot refreshes and a focus report reads.
+    pub(super) fn focus_events(&self) -> Arc<AtomicBool> {
+        self.focus_events.clone()
     }
 
     /// Tells the owner the mouse modes changed. It must not be called with the

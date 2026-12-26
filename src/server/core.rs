@@ -74,6 +74,8 @@ pub enum Event {
     PaneBell(PaneId),
     /// A watched pane printed something.
     PaneActivity(PaneId),
+    /// Whether any client's terminal has the focus.
+    HostFocus(bool),
 }
 
 /// Something to be done, in the order returned.
@@ -117,6 +119,11 @@ pub enum Effect {
     Bell,
     /// Asks for the pane's next output to be reported.
     Watch(PaneId),
+    /// Says that the pane gained or lost the focus.
+    Focus {
+        pane: PaneId,
+        focused: bool,
+    },
     Draw(Scene),
     Detach,
     /// The last pane is gone.
@@ -158,6 +165,10 @@ pub struct State {
     bell: bool,
     /// Whether panes going out of sight are watched.
     activity: bool,
+    /// Whether a client's terminal has the focus.
+    host_focused: bool,
+    /// The pane last said to have the focus.
+    told_focus: Option<PaneId>,
 }
 
 /// Characters of a title that are kept.
@@ -215,6 +226,8 @@ impl State {
             hidden: HashSet::new(),
             bell: settings.bell,
             activity: settings.activity,
+            host_focused: false,
+            told_focus: None,
         };
         let mut effects = Vec::new();
         state.open(&mut effects, Workspace::open);
@@ -405,6 +418,28 @@ impl State {
             self.keys.focus_lost();
         }
         self.workspaces.change(|workspace| workspace.focus(pane));
+        // Before anything the program is told of the click or the wheel.
+        self.tell_focus(effects);
+    }
+
+    /// Tells the pane that lost the focus, then the one that gained it.
+    fn tell_focus(&mut self, effects: &mut Vec<Effect>) {
+        let focused = self.workspaces.active().focused();
+        let focused = focused.filter(|_| self.host_focused);
+        if focused == self.told_focus {
+            return;
+        }
+        if let Some(pane) = self.told_focus
+            && self.workspaces.panes().any(|at| at.pane == pane)
+        {
+            let focused = false;
+            effects.push(Effect::Focus { pane, focused });
+        }
+        if let Some(pane) = focused {
+            let focused = true;
+            effects.push(Effect::Focus { pane, focused });
+        }
+        self.told_focus = focused;
     }
 
     /// The wheel turned one step over a pane.
@@ -696,6 +731,8 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                     }
                 }
                 state.drop_lost_grab();
+                // Before what a later action writes to the pane.
+                state.tell_focus(&mut effects);
                 // Nothing is left to act on after `Exit`.
                 if state.workspaces.is_empty() {
                     break;
@@ -757,8 +794,10 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                 state.marks.entry(pane).or_insert(Mark::Activity);
             }
         }
+        Event::HostFocus(focused) => state.host_focused = focused,
     }
     state.drop_lost_grab();
+    state.tell_focus(&mut effects);
     state.settle(&mut effects);
     state.draw(&mut effects);
     effects
@@ -1833,6 +1872,97 @@ mod tests {
         }
     }
 
+    mod focus {
+        use super::*;
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        /// What the panes are told, as `(pane, focused)`.
+        fn told(effects: &[Effect]) -> Vec<(u64, bool)> {
+            let told = effects.iter().filter_map(|effect| match *effect {
+                Effect::Focus { pane, focused } => Some((pane.0, focused)),
+                _ => None,
+            });
+            told.collect()
+        }
+
+        /// A focused client with pane 0 left of pane 1, which has the focus.
+        fn two() -> State {
+            let (mut state, _) = State::new(VIEW, settings());
+            read(&mut state, b"\x02c");
+            update(&mut state, Event::HostFocus(true));
+            state
+        }
+
+        #[test]
+        fn the_pane_is_told_before_what_is_typed_next() {
+            let mut state = two();
+            let effects = read(&mut state, b"\x02hx");
+            let focus = |pane, focused| Effect::Focus {
+                pane: PaneId(pane),
+                focused,
+            };
+            let write = Effect::Write {
+                pane: PaneId(0),
+                bytes: b"x".to_vec(),
+            };
+            assert_eq!(effects[..3], [focus(1, false), focus(0, true), write]);
+        }
+
+        #[test]
+        fn a_click_is_told_after_the_focus_it_gives() {
+            let mut state = two();
+            let modes = MouseModes {
+                reports: Reports::Clicks,
+                sgr: true,
+                ..MouseModes::default()
+            };
+            update(&mut state, Event::PaneMouse(PaneId(0), modes));
+            let effects = read(&mut state, b"\x1b[<0;1;1M");
+            assert_eq!(told(&effects), [(1, false), (0, true)]);
+            assert!(matches!(effects[2], Effect::Write { .. }), "{effects:?}");
+        }
+
+        #[test]
+        fn switching_workspaces_moves_the_focus() {
+            let mut state = two();
+            // The workspace below has no pane to tell.
+            assert_eq!(told(&read(&mut state, b"\x02J")), [(1, false)]);
+            assert_eq!(told(&read(&mut state, b"\x02c")), [(2, true)]);
+            assert_eq!(told(&read(&mut state, b"\x02K")), [(2, false), (1, true)]);
+        }
+
+        #[test]
+        fn a_pane_that_is_gone_is_told_nothing() {
+            let mut state = two();
+            assert_eq!(told(&read(&mut state, b"\x02x")), [(0, true)]);
+            let effects = update(&mut state, Event::PaneExited(PaneId(0)));
+            assert_eq!(told(&effects), []);
+        }
+
+        #[test]
+        fn the_hosts_focus_is_the_panes() {
+            let mut state = two();
+            let lost = update(&mut state, Event::HostFocus(false));
+            assert_eq!(told(&lost), [(1, false)]);
+            assert_eq!(update(&mut state, Event::HostFocus(false)), []);
+            // No pane has the focus, wherever it moves.
+            assert_eq!(told(&read(&mut state, b"\x02h")), []);
+            let regained = update(&mut state, Event::HostFocus(true));
+            assert_eq!(told(&regained), [(0, true)]);
+        }
+
+        #[test]
+        fn nothing_is_told_twice() {
+            let mut state = two();
+            assert_eq!(update(&mut state, Event::HostFocus(true)), []);
+            assert_eq!(told(&read(&mut state, b"ls\x02z")), []);
+            assert_eq!(told(&update(&mut state, Event::Attach(VIEW))), []);
+        }
+    }
+
     /// What the effects so far have built.
     #[derive(Debug, Clone, Default)]
     struct Model {
@@ -1867,7 +1997,7 @@ mod tests {
                         assert_ne!(*scene, self.scene, "{history:?}");
                         self.scene = scene.clone();
                     }
-                    Effect::Watch(pane) => {
+                    Effect::Watch(pane) | Effect::Focus { pane, .. } => {
                         assert!(self.panes.contains_key(&pane.0), "{history:?}");
                     }
                     Effect::Bell | Effect::Detach => {}

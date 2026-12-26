@@ -39,6 +39,26 @@ const ALL: u32 = (1 << 19) - 1;
 /// The most of a cut reply that is held back.
 const LIMIT: usize = 64;
 
+/// Takes every focus report out of `input`. Returns the rest, and what the
+/// last report said: whether the client's terminal has the focus. A report cut
+/// across reads passes, as `ESC [` is also what Alt-[ sends.
+pub fn take_focus(mut input: Vec<u8>) -> (Vec<u8>, Option<bool>) {
+    let mut focused = None;
+    let (mut at, mut kept) = (0, 0);
+    while at < input.len() {
+        if let [0x1b, b'[', report @ (b'I' | b'O'), ..] = input[at..] {
+            focused = Some(report == b'I');
+            at += 3;
+        } else {
+            input[kept] = input[at];
+            kept += 1;
+            at += 1;
+        }
+    }
+    input.truncate(kept);
+    (input, focused)
+}
+
 /// The replies still awaited from one client's terminal.
 #[derive(Debug, Default)]
 pub struct Replies {
@@ -214,6 +234,17 @@ mod tests {
                     assert_eq!(colours.get(ColourId::Background), Some(COLOUR));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn focus_reports_are_taken_and_the_last_one_wins() {
+        let taken = |input: &[u8]| take_focus(input.to_vec());
+        assert_eq!(taken(b"a\x1b[Ob\x1b[Ic"), (b"abc".to_vec(), Some(true)));
+        assert_eq!(taken(b"\x1b[I\x1b[O"), (Vec::new(), Some(false)));
+        assert_eq!(taken(b"\x1b\x1b[I"), (b"\x1b".to_vec(), Some(true)));
+        for input in [&b"ls\r"[..], b"\x1b[A", b"\x1b[1I", b"a\x1b[", b"\x1b"] {
+            assert_eq!(taken(input), (input.to_vec(), None));
         }
     }
 

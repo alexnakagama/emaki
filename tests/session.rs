@@ -346,6 +346,7 @@ fn pastes_are_text_and_the_host_has_the_panes_modes_until_it_is_left() {
     // Pastes are marked whether or not the program asked for that.
     let marked = Modes {
         bracketed_paste: true,
+        focus_events: true,
         ..Modes::default()
     };
     host.wait_for_modes(marked);
@@ -375,6 +376,7 @@ fn kitty_keys_reach_the_pane_and_the_prefix_still_works() {
     host.wait_for(PROMPT);
     let marked = Modes {
         bracketed_paste: true,
+        focus_events: true,
         ..Modes::default()
     };
     host.type_in("printf '\\033[>1u'\r");
@@ -391,6 +393,23 @@ fn kitty_keys_reach_the_pane_and_the_prefix_still_works() {
     host.type_in("d");
     host.wait_for_end("[detached]");
     assert_eq!(host.modes(), Modes::default());
+}
+
+#[test]
+fn the_hosts_focus_reports_reach_a_program_that_asked() {
+    let runtime = Runtime::new("focus");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    // Its output on screen means the server has seen the mode.
+    host.type_in("printf '\\033[?1004h'; echo ready-$((6 * 7)); cat -v\r");
+    host.wait_for("ready-42");
+    // One at a time: of two read together only the last counts.
+    host.type_in("\x1b[O");
+    host.wait_for("^[[O");
+    host.type_in("\x1b[I");
+    host.wait_for("^[[O^[[I");
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
 }
 
 #[test]

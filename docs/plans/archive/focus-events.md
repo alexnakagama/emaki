@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Focus events
 
 **Goal:** A program that sets `?1004` is sent `CSI I` when its pane gains the focus and

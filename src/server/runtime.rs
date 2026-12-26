@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::layout::PaneId;
 use crate::server::core::{Effect, Event, Settings, State, update};
-use crate::server::host::Replies;
+use crate::server::host::{Replies, take_focus};
 use crate::server::render::{self, ClientId, RenderMsg, ToClient};
 use crate::term::{self, Colours, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
 
@@ -166,7 +166,8 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
         view: size,
         waiting: Vec::new(),
         colours: Colours::default(),
-        replies: HashMap::new(),
+        hosts: HashMap::new(),
+        focused: false,
         core: core.clone(),
         render: render.clone(),
     };
@@ -179,6 +180,13 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
         threads: Mutex::new(vec![core_thread, render_thread]),
         next_client: AtomicU64::new(0),
     })
+}
+
+/// What is known of one client's terminal.
+struct Host {
+    /// What it has yet to say of its colours.
+    replies: Replies,
+    focused: bool,
 }
 
 /// The session has ended, or nothing can be drawn any more.
@@ -197,8 +205,9 @@ struct Core {
     waiting: Vec<(ClientId, Vec<u8>)>,
     /// The host terminals' colours, as last told by any client.
     colours: Colours,
-    /// What each client's terminal has yet to say of them.
-    replies: HashMap<ClientId, Replies>,
+    hosts: HashMap<ClientId, Host>,
+    /// Whether any client's terminal has the focus, as last told the state.
+    focused: bool,
     /// Given to the panes, to report their exit.
     core: Sender<CoreMsg>,
     render: Sender<RenderMsg>,
@@ -220,20 +229,28 @@ impl Core {
 
     fn handle(&mut self, message: CoreMsg) -> Result<(), Stop> {
         match message {
-            CoreMsg::Attach(id, size, takeover, sender) => self.join(id, size, takeover, sender),
+            CoreMsg::Attach(id, size, takeover, sender) => {
+                self.join(id, size, takeover, sender)?;
+                self.fit_focus()
+            }
             CoreMsg::Input(id, bytes) => {
                 // A terminal's replies are not typing: taken out first, they
                 // activate no client and reach no pane.
                 let typed = self.hear(id, bytes);
+                // Before the input, so a pane is told before what follows.
+                self.fit_focus()?;
                 if !typed.is_empty() {
                     self.input(id, typed)?;
                 }
-                self.release()
+                self.release()?;
+                // The input may have detached a client.
+                self.fit_focus()
             }
             CoreMsg::Resize(id, size) => self.client_resized(id, size),
             CoreMsg::Detach(id) => {
                 self.leave(id)?;
-                self.release()
+                self.release()?;
+                self.fit_focus()
             }
             CoreMsg::PaneExited(pane) => {
                 self.apply(Event::PaneExited(pane))?;
@@ -262,7 +279,12 @@ impl Core {
         sender: Sender<ToClient>,
     ) -> Result<(), Stop> {
         let attach = RenderMsg::Attach(id, size, sender);
-        self.replies.insert(id, Replies::default());
+        // Focused until its terminal says otherwise, which it may never do.
+        let host = Host {
+            replies: Replies::default(),
+            focused: true,
+        };
+        self.hosts.insert(id, host);
         if !takeover
             && self.state.mid_input()
             && let Some(&(active, _)) = self.clients.last()
@@ -283,14 +305,15 @@ impl Core {
         self.render(attach)
     }
 
-    /// Takes the colours a client's terminal has sent out of its input, tells
-    /// the panes any that are new, and returns the rest.
+    /// Takes what a client's terminal has said of its colours and its focus
+    /// out of its input, tells the panes any new colours, and returns the rest.
     fn hear(&mut self, id: ClientId, bytes: Vec<u8>) -> Vec<u8> {
-        let Some(replies) = self.replies.get_mut(&id) else {
+        let Some(host) = self.hosts.get_mut(&id) else {
             return bytes;
         };
         let before = self.colours.clone();
-        let typed = replies.take(bytes, &mut self.colours);
+        let (typed, focused) = take_focus(host.replies.take(bytes, &mut self.colours));
+        host.focused = focused.unwrap_or(host.focused);
         if self.colours != before {
             for input in self.panes.values() {
                 input.set_colours(&self.colours);
@@ -360,7 +383,7 @@ impl Core {
         };
         let active = at + 1 == self.clients.len();
         self.clients.remove(at);
-        self.replies.remove(&id);
+        self.hosts.remove(&id);
         self.waiting.retain(|&(from, _)| from != id);
         self.render(RenderMsg::Detach(id))?;
         if active { self.take_over() } else { Ok(()) }
@@ -371,7 +394,7 @@ impl Core {
         let Some((id, _)) = self.clients.pop() else {
             return Ok(false);
         };
-        self.replies.remove(&id);
+        self.hosts.remove(&id);
         self.waiting.retain(|&(from, _)| from != id);
         self.render(RenderMsg::Detach(id))?;
         Ok(true)
@@ -397,6 +420,16 @@ impl Core {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Tells the state if whether any client's terminal has the focus changed.
+    fn fit_focus(&mut self) -> Result<(), Stop> {
+        let focused = self.hosts.values().any(|host| host.focused);
+        if focused == self.focused {
+            return Ok(());
+        }
+        self.focused = focused;
+        self.apply(Event::HostFocus(focused))
     }
 
     fn position(&self, id: ClientId) -> Option<usize> {
@@ -434,6 +467,11 @@ impl Core {
                 Effect::Watch(pane) => {
                     if let Some(input) = self.panes.get(&pane) {
                         input.watch();
+                    }
+                }
+                Effect::Focus { pane, focused } => {
+                    if let Some(input) = self.panes.get_mut(&pane) {
+                        input.focus(focused);
                     }
                 }
                 Effect::Draw(scene) => self.render(RenderMsg::Scene(Box::new(scene)))?,
@@ -899,6 +937,54 @@ mod tests {
         small.wait_for("then:x.");
     }
 
+    /// A session whose pane asks to be told of its focus, and shows what it
+    /// reads.
+    fn told_of_focus() -> (Server, Term) {
+        let script = "stty raw -echo; printf '\\033[?1004hready\\r\\n'; exec cat -v";
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
+        let mut term = Term::attach(&server);
+        term.wait_for("ready");
+        (server, term)
+    }
+
+    #[test]
+    fn the_focus_is_lost_when_no_client_has_it() {
+        let (server, first) = told_of_focus();
+        let mut second = Term::attach(&server);
+        second.wait_for("ready");
+
+        // The other client still has the focus.
+        first.send(b"\x1b[O");
+        second.send(b"x");
+        second.send(b"\x1b[O");
+        second.wait_for("x^[[O");
+        assert!(!second.text().contains("^[[Ox"), "{}", second.text());
+
+        first.send(b"\x1b[Iy");
+        second.wait_for("x^[[O^[[Iy");
+    }
+
+    #[test]
+    fn a_pane_is_told_of_detaching_and_attaching() {
+        let (server, first) = told_of_focus();
+        drop(first);
+        Term::attach(&server).wait_for("^[[O^[[I");
+    }
+
+    #[test]
+    fn a_focus_report_does_not_activate_its_client() {
+        let server = sizing();
+        let mut large = Term::attach(&server);
+        large.wait_until(last("24 80"));
+        let small = Term::attach_sized(&server, SMALL);
+        large.wait_until(last("20 60"));
+
+        large.send(b"\x1b[O\x1b[I");
+        // Followed only if its client is still the active one.
+        small.client.resize(Size { cols: 50, rows: 18 });
+        large.wait_until(last("18 50"));
+    }
+
     #[test]
     fn taking_over_detaches_every_client() {
         let (server, first) = answering();
@@ -946,7 +1032,8 @@ mod tests {
             view: VIEW,
             waiting: Vec::new(),
             colours: Colours::default(),
-            replies: HashMap::new(),
+            hosts: HashMap::new(),
+            focused: false,
             core,
             render,
         };

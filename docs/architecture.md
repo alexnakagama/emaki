@@ -152,7 +152,9 @@ Rules:
 
 - `PaneInput`, for the core: queues input and pastes without locking. A paste keeps its
   markers only for a program that asked for bracketed paste
-  ([ADR 0018](decisions/0018-host-modes.md)). Dropping it closes the pane.
+  ([ADR 0018](decisions/0018-host-modes.md)). It reports the focus to a program that asked,
+  after a marked paste if one is under way ([ADR 0036](decisions/0036-focus-events.md)).
+  Dropping it closes the pane.
 - `PaneScreen`, for render: copies the visible screen into a `Snapshot`, resizes it, scrolls
   it through the history and selects and copies text in it, through the `Screen` trait.
 
@@ -178,10 +180,13 @@ changes and replies to pixel-size queries.
 `server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
 
 - Events are client input, a client attaching, a new view size, a pane's exit, a change
-  of its mouse modes and of its title, its bell and its output while watched. Mouse reports
-  arrive in the input.
-- Effects spawn, write to, paste into, resize, scroll, watch and close panes, ring the bell,
-  draw a `Scene`, detach and exit.
+  of its mouse modes and of its title, its bell and its output while watched, and whether any
+  client's terminal has the focus. Mouse reports arrive in the input.
+- Effects spawn, write to, paste into, resize, scroll, watch and close panes, tell a pane it
+  gained or lost the focus, ring the bell, draw a `Scene`, detach and exit.
+- A pane has the focus if it is the active workspace's focused one and a client's terminal
+  has it. The state compares this after every action, so a pane is told before what is typed
+  next ([ADR 0036](decisions/0036-focus-events.md)).
 - The state keeps a mark for each pane that rang or printed out of sight, clears it once the
   pane is seen, and watches panes as they leave the screen. The bar's data carries the marks
   ([ADR 0029](decisions/0029-bell-and-activity.md)).
@@ -202,7 +207,9 @@ process. `server::daemon` is the server process.
 
 The runtime takes a host terminal's replies about its colours out of the client's input, with
 `server::host`, before the core sees it, and tells the panes
-([ADR 0032](decisions/0032-colour-queries.md)).
+([ADR 0032](decisions/0032-colour-queries.md)). It takes out the focus reports the same way,
+and tells the core when whether any client has the focus changes. A client has it from
+attaching until its terminal says otherwise ([ADR 0036](decisions/0036-focus-events.md)).
 
 Several clients may be attached, all showing the same view
 ([ADR 0030](decisions/0030-several-clients.md)). The one that typed or attached last is the
@@ -244,7 +251,9 @@ down, leaving the bar, help and prompt still
 client's next frame, as OSC 52 ([ADR 0017](decisions/0017-select-and-copy.md)), and a bell
 with every client's ([ADR 0029](decisions/0029-bell-and-activity.md)). A client's next frame
 waits for its own ack ([ADR 0010](decisions/0010-server-runtime.md)). A client's first frame
-also asks its terminal for its colours ([ADR 0032](decisions/0032-colour-queries.md)).
+also asks its terminal for its colours ([ADR 0032](decisions/0032-colour-queries.md)). Each full
+frame turns on the host's focus reports, whatever the panes asked for
+([ADR 0036](decisions/0036-focus-events.md)).
 
 ## Modules
 
@@ -252,7 +261,7 @@ also asks its terminal for its colours ([ADR 0032](decisions/0032-colour-queries
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: workspaces, split trees, focus, sizes (exists)                 |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
-| `server`   | `core` (state, input dispatch), `host` (asking the host terminal its colours), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
+| `server`   | `core` (state, input dispatch), `host` (the host terminal's colours and focus reports), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
 | `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |
 | `config`   | Reading and checking `config.toml` (exists)                          |
 | `protocol` | Length-prefixed, version-checked messages and the socket directory (exists) |
@@ -260,7 +269,7 @@ also asks its terminal for its colours ([ADR 0032](decisions/0032-colour-queries
 ## Data flow
 
 - Output: child process -> PTY -> pane thread -> terminal grid -> render thread -> terminal bytes -> client -> host terminal.
-- Input: host terminal -> client -> runtime (takes out colour replies) -> core -> prefix binding, or the focused pane's thread -> PTY.
+- Input: host terminal -> client -> runtime (takes out colour replies and focus reports) -> core -> prefix binding, or the focused pane's thread -> PTY.
 
 ## Known hard parts
 

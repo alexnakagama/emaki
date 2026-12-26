@@ -301,6 +301,8 @@ impl Screen for PaneScreen {
         };
         let bracketed = self.listener.bracketed();
         bracketed.store(into.modes.bracketed_paste, Ordering::Release);
+        let focus_events = self.listener.focus_events();
+        focus_events.store(into.modes.focus_events, Ordering::Release);
         into.scroll = self.scrolling.then(|| ScrollPosition {
             offset: content.display_offset,
             history: term.history_size(),

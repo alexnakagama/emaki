@@ -16,11 +16,13 @@ const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 /// The most bytes of link sequences one update opens, far inside what a frame
 /// may hold. Cells past it are drawn without their link.
 const MAX_LINKS: usize = 4 << 20;
-// Input modes of the host: the focused pane's, pastes always marked, and
-// presses, drags and releases of the mouse in SGR form if asked for.
+// Input modes of the host: the focused pane's, pastes always marked, focus
+// always reported, and presses, drags and releases of the mouse in SGR form if
+// asked for.
 const APP_CURSOR: [&[u8]; 2] = [b"\x1b[?1l", b"\x1b[?1h"];
 const APP_KEYPAD: [&[u8]; 2] = [b"\x1b>", b"\x1b="];
 const BRACKETED_PASTE: &[u8] = b"\x1b[?2004h";
+const FOCUS_EVENTS: &[u8] = b"\x1b[?1004h";
 const MOUSE: [&[u8]; 2] = [b"\x1b[?1006l\x1b[?1002l", b"\x1b[?1002h\x1b[?1006h"];
 
 /// Appends what turns a terminal showing `prev` into one showing `next`.
@@ -55,6 +57,7 @@ pub fn diff(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
 fn write_modes(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
     if prev.is_none() {
         out.extend_from_slice(BRACKETED_PASTE);
+        out.extend_from_slice(FOCUS_EVENTS);
     }
     if prev.map(|prev| prev.app_cursor) != Some(next.app_cursor) {
         out.extend_from_slice(APP_CURSOR[usize::from(next.app_cursor)]);
@@ -254,7 +257,7 @@ mod tests {
         let got = run(None, &frame(" a"));
         assert_eq!(
             got,
-            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\x1b[=0;1u\x1b[?1006l\x1b[?1002l\x1b[0 q\
+            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[?1l\x1b>\x1b[=0;1u\x1b[?1006l\x1b[?1002l\x1b[0 q\
              \x1b[0m\x1b[2J\x1b[1;2H\x1b[0ma\x1b[0m\x1b[?2026l"
         );
     }

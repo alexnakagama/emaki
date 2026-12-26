@@ -42,5 +42,5 @@ it is not `Copy`.
   may use the old ones.
 - A client lost mid-paste leaves the program inside a paste until the next attach.
 - Leaving resets the modes to off, not to what the host had before.
-- Focus events (`?1004`), mouse modes and the cursor's shape are not covered here. Mouse
-  modes are in [0019](0019-mouse.md), and the cursor's shape in [0031](0031-cursor-shape.md).
+- Focus events (`?1004`), mouse modes and the cursor's shape are not covered here. They are
+  in [0036](0036-focus-events.md), [0019](0019-mouse.md) and [0031](0031-cursor-shape.md).

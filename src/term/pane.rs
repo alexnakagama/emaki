@@ -20,6 +20,7 @@ use super::{Colours, PaneEvent, PaneOptions, Paste, Size};
 pub struct PaneInput {
     sender: EventLoopSender,
     bracketed: Arc<AtomicBool>,
+    focus_events: Arc<AtomicBool>,
     rung: Arc<AtomicBool>,
     watched: Arc<AtomicBool>,
     /// Answers the program's colour queries.
@@ -35,6 +36,8 @@ struct Pasting {
     bracketed: bool,
     /// The last text ended in `\r`, so a `\n` next belongs to it.
     after_cr: bool,
+    /// The latest focus report, held until a marked paste ends.
+    focus: Option<bool>,
 }
 
 impl Pasting {
@@ -93,6 +96,7 @@ impl PaneInput {
                 self.pasting = Pasting {
                     bracketed: self.bracketed.load(Ordering::Acquire),
                     after_cr: false,
+                    focus: None,
                 };
                 if self.pasting.bracketed {
                     self.write(*b"\x1b[200~");
@@ -104,10 +108,24 @@ impl PaneInput {
                 self.write(text);
             }
             Paste::End => {
-                if std::mem::take(&mut self.pasting).bracketed {
+                let ended = std::mem::take(&mut self.pasting);
+                if ended.bracketed {
                     self.write(*b"\x1b[201~");
                 }
+                if let Some(focused) = ended.focus {
+                    self.focus(focused);
+                }
             }
+        }
+    }
+
+    /// Tells the program it gained or lost the focus, if it asked to be told.
+    /// During a marked paste only the latest is kept, to follow the paste.
+    pub fn focus(&mut self, focused: bool) {
+        if self.pasting.bracketed {
+            self.pasting.focus = Some(focused);
+        } else if self.focus_events.load(Ordering::Acquire) {
+            self.write(if focused { *b"\x1b[I" } else { *b"\x1b[O" });
         }
     }
 }
@@ -172,6 +190,7 @@ pub fn spawn(
     let input = PaneInput {
         sender,
         bracketed: listener.bracketed(),
+        focus_events: listener.focus_events(),
         rung: listener.rung(),
         watched: listener.watched(),
         listener,
@@ -325,6 +344,46 @@ mod tests {
             text_part("z"),
         ];
         pasted("", 8, &parts, "61 0d 62 0d 0d 63 0d 7a");
+    }
+
+    #[test]
+    fn focus_is_told_to_a_program_that_asked() {
+        let script = "stty raw -echo; printf '\\033[?1004hready '; \
+            head -c 6 | od -An -tx1; sleep 60";
+        let (mut input, mut screen, _events) = start(script);
+        wait_for(&mut screen, "ready");
+        input.focus(true);
+        input.focus(false);
+        wait_for(&mut screen, "1b 5b 49 1b 5b 4f");
+    }
+
+    #[test]
+    fn focus_is_not_told_to_a_program_that_did_not_ask() {
+        let script = "stty raw -echo; printf 'ready '; head -c 1 | od -An -tx1; sleep 60";
+        let (mut input, mut screen, _events) = start(script);
+        wait_for(&mut screen, "ready");
+        input.focus(true);
+        input.focus(false);
+        input.write("z");
+        wait_for(&mut screen, "7a");
+    }
+
+    #[test]
+    fn focus_waits_for_the_end_of_a_paste() {
+        let script = "stty raw -echo; printf '\\033[?1004h\\033[?2004hready '; \
+            head -c 16 | od -An -tx1; sleep 60";
+        let (mut input, mut screen, _events) = start(script);
+        wait_for(&mut screen, "ready");
+        input.paste(Paste::Start);
+        input.focus(true);
+        input.focus(false);
+        input.paste(text_part("a"));
+        input.paste(Paste::End);
+        // Only the latest report, after the closing marker.
+        wait_for(
+            &mut screen,
+            "1b 5b 32 30 30 7e 61 1b 5b 32 30 31 7e 1b 5b 4f",
+        );
     }
 
     #[test]
