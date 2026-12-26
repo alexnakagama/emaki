@@ -80,6 +80,7 @@ impl Runtime {
     }
 
     /// Starts `emaki <name>` in a new terminal, or `emaki` if `name` is empty.
+    /// `name` may be a flag instead.
     fn attach_to(&self, name: &str) -> Host {
         let dir = self.0.to_str().unwrap();
         let env = [
@@ -383,21 +384,21 @@ fn the_wheel_shows_history_until_a_key() {
 #[test]
 fn two_clients_starting_at_once_share_one_session() {
     let runtime = Runtime::new("race");
-    let mut hosts = [runtime.attach(), runtime.attach()];
-    // The later one replaces the earlier, whichever that is.
-    let deadline = Instant::now() + WAIT;
-    let replaced = loop {
-        let texts = hosts.each_mut().map(Host::text);
-        if let Some(index) = texts.iter().position(|text| text.contains("cooked")) {
-            break index;
-        }
-        assert!(Instant::now() < deadline, "{texts:?}");
-        thread::sleep(Duration::from_millis(10));
-    };
-    let [mut first, mut second] = hosts;
-    if replaced == 1 {
-        std::mem::swap(&mut first, &mut second);
-    }
+    let mut first = runtime.attach();
+    let mut second = runtime.attach();
+    first.wait_for(PROMPT);
+    second.wait_for(PROMPT);
+    second.type_in("exit\r");
+    first.wait_for_end("[exited]");
+    second.wait_for_end("[exited]");
+}
+
+#[test]
+fn attaching_with_d_detaches_the_others() {
+    let runtime = Runtime::new("takeover");
+    let mut first = runtime.attach();
+    first.wait_for(PROMPT);
+    let mut second = runtime.attach_to("-d");
     first.wait_for_end("[detached]");
     second.wait_for(PROMPT);
     second.type_in("exit\r");

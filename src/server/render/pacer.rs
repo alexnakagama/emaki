@@ -24,11 +24,6 @@ impl Pacer {
         self.unacked = false;
     }
 
-    /// Forgets everything, for a new client.
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
     /// A draw happened at `now`. `sent` is false if nothing had changed, so no
     /// ack will come.
     pub fn drawn(&mut self, now: Instant, sent: bool) {
@@ -84,16 +79,5 @@ mod tests {
         assert_eq!(pacer.wait(now + 100 * MS), None);
         pacer.acked();
         assert_eq!(pacer.wait(now + 100 * MS), Some(Duration::ZERO));
-    }
-
-    #[test]
-    fn a_reset_forgets_the_missing_ack() {
-        let now = Instant::now();
-        let mut pacer = Pacer::default();
-        pacer.drawn(now, true);
-        pacer.reset();
-        assert_eq!(pacer.wait(now), None);
-        pacer.request();
-        assert_eq!(pacer.wait(now), Some(Duration::ZERO));
     }
 }

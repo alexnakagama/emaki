@@ -38,8 +38,8 @@ pub enum End {
 
 /// Attaches the terminal on stdin and stdout to the session `name`, whose socket
 /// is in `dir`, starting its server if needed. The terminal is restored on
-/// return.
-pub fn run(dir: &Path, name: &Name) -> io::Result<End> {
+/// return. `takeover` detaches the clients already there.
+pub fn run(dir: &Path, name: &Name, takeover: bool) -> io::Result<End> {
     check(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         std::env::var_os("EMAKI").as_deref(),
@@ -48,7 +48,7 @@ pub fn run(dir: &Path, name: &Name) -> io::Result<End> {
     let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT])?;
     let size = terminal::size_of(io::stdout())?;
     let stream = connect::connect(dir, name, size)?;
-    greet(&stream, size)?;
+    greet(&stream, size, takeover)?;
 
     // Restores the terminal when dropped, on every way out of here.
     let _terminal = Terminal::enter()?;
@@ -94,11 +94,12 @@ fn check(is_terminal: bool, socket: Option<&OsStr>) -> io::Result<()> {
 }
 
 /// Checks the server's version and tells it ours.
-fn greet(mut stream: &UnixStream, size: Size) -> io::Result<()> {
+fn greet(mut stream: &UnixStream, size: Size, takeover: bool) -> io::Result<()> {
     check_version(stream)?;
     let hello = ClientMsg::Hello {
         version: VERSION,
         size,
+        takeover,
     };
     hello.write(&mut stream)
 }
@@ -194,7 +195,7 @@ mod tests {
     fn a_server_of_another_version_is_refused() {
         let (client, mut server) = UnixStream::pair().unwrap();
         ServerMsg::Version(VERSION + 1).write(&mut server).unwrap();
-        let error = greet(&client, SIZE).unwrap_err();
+        let error = greet(&client, SIZE, false).unwrap_err();
         assert!(error.to_string().contains("protocol"), "{error}");
         drop(client);
         assert_eq!(read(&mut server), None);
@@ -204,10 +205,11 @@ mod tests {
     fn a_server_of_our_version_is_greeted() {
         let (client, mut server) = UnixStream::pair().unwrap();
         ServerMsg::Version(VERSION).write(&mut server).unwrap();
-        greet(&client, SIZE).unwrap();
+        greet(&client, SIZE, true).unwrap();
         let hello = ClientMsg::Hello {
             version: VERSION,
             size: SIZE,
+            takeover: true,
         };
         assert_eq!(read(&mut server), Some(hello));
     }

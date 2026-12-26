@@ -1,14 +1,11 @@
 //! The render thread: the only one that locks terminals, and the one that sends
-//! the client everything it gets.
+//! the clients everything they get.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-
-use super::pacer::Pacer;
 use super::painter::Painter;
+use super::viewer::Viewer;
 use super::{Scene, Theme};
 use crate::layout::PaneId;
 use crate::term::{Screen, Scroll, Size};
@@ -26,7 +23,7 @@ pub struct ClientId(pub(in crate::server) u64);
 pub enum ToClient {
     /// Bytes for the client's terminal. Ack them to get the next frame.
     Frame(Vec<u8>),
-    /// The client was let go, or replaced by another.
+    /// The client was let go.
     Detached,
     /// The session ended.
     Exited,
@@ -40,12 +37,17 @@ pub(in crate::server) enum RenderMsg {
     /// Text to look for in the pane's history.
     Search(PaneId, String),
     Dirty(PaneId),
-    /// Text for the client's clipboard.
+    /// Text for the active client's clipboard.
     Copy(String),
-    /// A pane rang, for the client's terminal to ring too.
+    /// A pane rang, for the clients' terminals to ring too.
     Bell,
     Scene(Box<Scene>),
-    Attach(ClientId, Sender<ToClient>),
+    /// A client with a terminal of this size joined, and is the active one.
+    Attach(ClientId, Size, Sender<ToClient>),
+    /// A client's terminal changed size.
+    ClientSize(ClientId, Size),
+    /// Another client became the active one.
+    Active(ClientId),
     Detach(ClientId),
     Ack(ClientId),
     Exit,
@@ -54,12 +56,9 @@ pub(in crate::server) enum RenderMsg {
 #[derive(Default)]
 struct Worker {
     painter: Painter,
-    pacer: Pacer,
-    client: Option<(ClientId, Sender<ToClient>)>,
-    /// Goes out with the next frame.
-    copied: Option<String>,
-    /// Whether a bell goes out with the next frame.
-    rung: bool,
+    viewers: Vec<Viewer>,
+    /// The client that copied text goes to.
+    active: Option<ClientId>,
 }
 
 impl Worker {
@@ -68,110 +67,128 @@ impl Worker {
         match message {
             RenderMsg::Open(pane, screen) => {
                 self.painter.open(pane, screen);
-                self.pacer.request();
+                self.request();
             }
             RenderMsg::Close(pane) => {
                 self.painter.close(pane);
-                self.pacer.request();
+                self.request();
             }
             RenderMsg::Resize(pane, size) => {
                 self.painter.resize(pane, size);
-                self.pacer.request();
+                self.request();
             }
             RenderMsg::Scroll(pane, scroll) => {
                 self.painter.scroll(pane, scroll);
-                self.pacer.request();
+                self.request();
             }
             RenderMsg::Search(pane, text) => {
                 self.painter.search(pane, &text);
-                self.pacer.request();
+                self.request();
             }
             RenderMsg::Dirty(pane) => {
                 if self.painter.dirty(pane) {
-                    self.pacer.request();
+                    self.request();
                 }
             }
             RenderMsg::Copy(text) => {
-                if self.client.is_some() && text.len() <= MAX_COPY {
-                    self.copied = Some(text);
-                    self.pacer.request();
+                if let Some(id) = self.active
+                    && let Some(viewer) = self.viewer(id)
+                    && text.len() <= MAX_COPY
+                {
+                    viewer.copied = Some(text);
+                    viewer.pacer.request();
                 }
             }
             RenderMsg::Bell => {
-                if self.client.is_some() {
-                    self.rung = true;
-                    self.pacer.request();
+                for viewer in &mut self.viewers {
+                    viewer.rung = true;
+                    viewer.pacer.request();
                 }
             }
             RenderMsg::Scene(scene) => {
                 self.painter.set_scene(*scene);
-                self.pacer.request();
+                self.request();
             }
-            RenderMsg::Attach(id, sender) => {
-                self.let_go(ToClient::Detached);
-                self.client = Some((id, sender));
-                self.copied = None;
-                self.rung = false;
-                self.painter.forget_frame();
-                self.pacer.reset();
-                self.pacer.request();
+            RenderMsg::Attach(id, size, sender) => {
+                // With none, nothing on screen is there to slide from.
+                if self.viewers.is_empty() {
+                    self.painter.reset();
+                }
+                self.viewers.push(Viewer::new(id, size, sender));
+                self.active = Some(id);
             }
+            RenderMsg::ClientSize(id, size) => {
+                if let Some(viewer) = self.viewer(id) {
+                    viewer.size = size;
+                    viewer.pacer.request();
+                }
+            }
+            RenderMsg::Active(id) => self.active = Some(id),
             RenderMsg::Detach(id) => {
-                if self.is_client(id) {
-                    self.let_go(ToClient::Detached);
+                if let Some(at) = self.viewers.iter().position(|viewer| viewer.id == id) {
+                    let_go(self.viewers.remove(at), ToClient::Detached);
                 }
             }
             RenderMsg::Ack(id) => {
-                if self.is_client(id) {
-                    self.pacer.acked();
+                if let Some(viewer) = self.viewer(id) {
+                    viewer.pacer.acked();
                 }
             }
             RenderMsg::Exit => {
-                self.let_go(ToClient::Exited);
+                for viewer in self.viewers.drain(..) {
+                    let_go(viewer, ToClient::Exited);
+                }
                 return false;
             }
         }
         true
     }
 
-    fn is_client(&self, id: ClientId) -> bool {
-        self.client
-            .as_ref()
-            .is_some_and(|&(client, _)| client == id)
+    fn viewer(&mut self, id: ClientId) -> Option<&mut Viewer> {
+        self.viewers.iter_mut().find(|viewer| viewer.id == id)
     }
 
-    /// Drops the client, telling it why.
-    fn let_go(&mut self, last: ToClient) {
-        if let Some((_, sender)) = self.client.take() {
-            // It may be gone already.
-            let _ = sender.send(last);
+    /// Asks for a frame for every client, as what they show changed.
+    fn request(&mut self) {
+        for viewer in &mut self.viewers {
+            viewer.pacer.request();
         }
     }
 
+    /// How long until the first client is due a frame; see `Pacer::wait`.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let waits = self.viewers.iter();
+        waits.filter_map(|viewer| viewer.pacer.wait(now)).min()
+    }
+
+    /// Composes one frame and sends it to the clients due one.
     fn draw(&mut self, now: Instant) {
-        let Some((_, sender)) = &self.client else {
+        if !self.wait(now).is_some_and(|wait| wait.is_zero()) {
             return;
-        };
-        let mut bytes = Vec::new();
-        self.painter.paint(now, &mut bytes);
-        if let Some(text) = self.copied.take() {
-            // OSC 52: set the clipboard of the client's terminal.
-            bytes.extend_from_slice(b"\x1b]52;c;");
-            bytes.extend_from_slice(STANDARD.encode(text).as_bytes());
-            bytes.push(b'\x07');
         }
-        if std::mem::take(&mut self.rung) {
-            bytes.push(b'\x07');
-        }
-        let sent = !bytes.is_empty();
-        if sent && sender.send(ToClient::Frame(bytes)).is_err() {
-            self.client = None;
-        }
-        self.pacer.drawn(now, sent);
+        let frame = self.painter.paint(now);
+        let mut drawn = Vec::new();
+        self.viewers.retain_mut(|viewer| {
+            if !viewer.pacer.wait(now).is_some_and(|wait| wait.is_zero()) {
+                return true;
+            }
+            drawn.push(viewer.id);
+            viewer.send(frame, now)
+        });
         if self.painter.sliding() {
-            self.pacer.request();
+            for id in drawn {
+                if let Some(viewer) = self.viewer(id) {
+                    viewer.pacer.request();
+                }
+            }
         }
     }
+}
+
+/// Tells a client why it is dropped.
+fn let_go(viewer: Viewer, last: ToClient) {
+    // It may be gone already.
+    let _ = viewer.sender.send(last);
 }
 
 /// Handles messages and draws until told to exit, or until no one can send.
@@ -190,10 +207,7 @@ pub(in crate::server) fn run(
     };
     loop {
         // Without a client nothing is copied or drawn.
-        let wait = match worker.client {
-            Some(_) => worker.pacer.wait(Instant::now()),
-            None => None,
-        };
+        let wait = worker.wait(Instant::now());
         let message = match wait {
             Some(wait) => match messages.recv_timeout(wait) {
                 Ok(message) => Some(message),
@@ -212,10 +226,7 @@ pub(in crate::server) fn run(
                 return;
             }
         }
-        let now = Instant::now();
-        if worker.pacer.wait(now).is_some_and(|wait| wait.is_zero()) {
-            worker.draw(now);
-        }
+        worker.draw(Instant::now());
     }
 }
 
@@ -301,8 +312,12 @@ mod tests {
         }
 
         fn attach(&self, id: u64) -> Receiver<ToClient> {
+            self.attach_sized(id, VIEW)
+        }
+
+        fn attach_sized(&self, id: u64, size: Size) -> Receiver<ToClient> {
             let (sender, client) = channel();
-            self.send(RenderMsg::Attach(ClientId(id), sender));
+            self.send(RenderMsg::Attach(ClientId(id), size, sender));
             client
         }
 
@@ -338,21 +353,79 @@ mod tests {
     }
 
     #[test]
-    fn a_new_client_replaces_the_old_and_gets_a_full_frame() {
+    fn a_second_client_joins_and_gets_a_full_frame() {
         let rig = Rig::new();
         let old = rig.attach(1);
         let first = frame(&old);
         let new = rig.attach(2);
-        assert_eq!(old.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
         assert_eq!(frame(&new), first);
+        assert_eq!(old.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
 
-        // A late detach from the old client changes nothing.
         rig.send(RenderMsg::Detach(ClientId(1)));
+        assert_eq!(old.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
         rig.send(RenderMsg::Ack(ClientId(2)));
         rig.show('b');
         assert!(frame(&new).contains("bbbbbbbbb"));
-        rig.send(RenderMsg::Detach(ClientId(2)));
-        assert_eq!(new.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
+    }
+
+    #[test]
+    fn a_client_that_never_acks_does_not_stop_another() {
+        let rig = Rig::new();
+        let slow = rig.attach(1);
+        let fast = rig.attach(2);
+        frame(&slow);
+        frame(&fast);
+        for letter in ['b', 'c'] {
+            rig.send(RenderMsg::Ack(ClientId(2)));
+            rig.show(letter);
+            assert!(frame(&fast).contains(letter));
+        }
+        assert_eq!(slow.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        assert!(frame(&slow).contains("ccccccccc"));
+    }
+
+    #[test]
+    fn each_client_gets_frames_of_its_size() {
+        let rig = Rig::new();
+        let small = rig.attach_sized(1, Size { cols: 4, rows: 1 });
+        let large = rig.attach(2);
+        let got = frame(&small);
+        assert!(got.contains("aaaa") && !got.contains("aaaaa"));
+        assert!(frame(&large).contains("aaaaaaaaa"));
+
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.send(RenderMsg::ClientSize(ClientId(1), VIEW));
+        assert!(frame(&small).contains("aaaaaaaaa"));
+    }
+
+    #[test]
+    fn a_copy_goes_to_the_active_client_and_a_bell_to_all() {
+        let rig = Rig::new();
+        let first = rig.attach(1);
+        let second = rig.attach(2);
+        frame(&first);
+        frame(&second);
+        let ack = || {
+            rig.send(RenderMsg::Ack(ClientId(1)));
+            rig.send(RenderMsg::Ack(ClientId(2)));
+        };
+
+        ack();
+        rig.send(RenderMsg::Copy("hi".to_string()));
+        assert_eq!(frame(&second), "\x1b]52;c;aGk=\x07");
+        assert_eq!(first.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+
+        ack();
+        rig.send(RenderMsg::Active(ClientId(1)));
+        rig.send(RenderMsg::Copy("hi".to_string()));
+        assert_eq!(frame(&first), "\x1b]52;c;aGk=\x07");
+        assert_eq!(second.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+
+        ack();
+        rig.send(RenderMsg::Bell);
+        assert_eq!(frame(&first), "\x07");
+        assert_eq!(frame(&second), "\x07");
     }
 
     #[test]
@@ -468,12 +541,15 @@ mod tests {
     }
 
     #[test]
-    fn exit_tells_the_client_and_ends_the_thread() {
+    fn exit_tells_every_client_and_ends_the_thread() {
         let rig = Rig::new();
         let client = rig.attach(1);
+        let other = rig.attach(2);
         frame(&client);
+        frame(&other);
         rig.send(RenderMsg::Exit);
         assert_eq!(client.recv_timeout(TIMEOUT), Ok(ToClient::Exited));
+        assert_eq!(other.recv_timeout(TIMEOUT), Ok(ToClient::Exited));
         rig.thread.join().unwrap();
     }
 
@@ -494,7 +570,7 @@ mod tests {
         assert!(all.switch_down());
         all.change(|ws| ws.open(PANE));
         rig.send(RenderMsg::Scene(Box::new(Scene::from(all.active()))));
-        let client = rig.attach(1);
+        let client = rig.attach_sized(1, view);
         let mut host = Host::new(view);
         host.feed(frame(&client).as_bytes());
 

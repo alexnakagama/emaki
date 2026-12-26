@@ -188,7 +188,12 @@ colour, palette changes and replies to colour or pixel-size queries.
 `server::runtime` runs the core thread, which receives the events and carries out the
 effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
 `Server::attach` an in-memory `Client`, which `server::socket` connects to a client
-process. There is one client at a time. `server::daemon` is the server process.
+process. `server::daemon` is the server process.
+
+Several clients may be attached, all showing the same view
+([ADR 0030](decisions/0030-several-clients.md)). The one that typed or attached last is the
+active one, and the view has its terminal's size. While its paste or mouse report is
+incomplete, the runtime holds back what the others type.
 
 ## Rendering
 
@@ -212,12 +217,13 @@ Composing and diffing in `server::render` are pure
   ([ADR 0019](decisions/0019-mouse.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
-and sends the client its frames. When the workspace changes, it slides the pane area up or
+and composes one frame, which it crops or pads to each client's terminal and diffs against
+what that client shows ([ADR 0030](decisions/0030-several-clients.md)). When the workspace changes, it slides the pane area up or
 down, leaving the bar, help and prompt still
-([ADR 0027](decisions/0027-workspace-slide.md)). Copied text goes out with the next frame,
-as OSC 52 ([ADR 0017](decisions/0017-select-and-copy.md)), and so does a bell
-([ADR 0029](decisions/0029-bell-and-activity.md)). The next frame waits for the
-client's ack ([ADR 0010](decisions/0010-server-runtime.md)).
+([ADR 0027](decisions/0027-workspace-slide.md)). Copied text goes out with the active
+client's next frame, as OSC 52 ([ADR 0017](decisions/0017-select-and-copy.md)), and a bell
+with every client's ([ADR 0029](decisions/0029-bell-and-activity.md)). A client's next frame
+waits for its own ack ([ADR 0010](decisions/0010-server-runtime.md)).
 
 ## Modules
 
@@ -255,4 +261,3 @@ client's ack ([ADR 0010](decisions/0010-server-runtime.md)).
 - TODO(verify): thread and PTY behaviour on macOS; only Linux was measured.
 - TODO(verify): whether 10,000 lines is the right default scrollback; its memory use was not
   measured.
-- TODO(verify): whether several clients may attach to one session. For now a new one replaces the old.

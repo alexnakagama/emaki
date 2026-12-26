@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use crate::term::Size;
 
 /// The version of this protocol. Both ends must have the same one.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The name of the server's socket in [`dir::runtime_dir`].
 pub const SOCKET: &str = "socket";
@@ -20,8 +20,13 @@ const MAX_PAYLOAD: usize = 16 << 20;
 /// What a client tells the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMsg {
-    /// The first message: the client's version and its terminal's size.
-    Hello { version: u32, size: Size },
+    /// The first message: the client's version, its terminal's size and whether
+    /// to detach the clients already there.
+    Hello {
+        version: u32,
+        size: Size,
+        takeover: bool,
+    },
     /// Bytes read from the client's terminal.
     Input(Vec<u8>),
     /// The client's terminal has this size now.
@@ -48,9 +53,14 @@ pub enum ServerMsg {
 impl ClientMsg {
     pub fn write(&self, to: &mut impl Write) -> io::Result<()> {
         match self {
-            Self::Hello { version, size } => {
+            Self::Hello {
+                version,
+                size,
+                takeover,
+            } => {
                 let mut payload = version.to_le_bytes().to_vec();
                 payload.extend(encode_size(*size));
+                payload.push(u8::from(*takeover));
                 write_message(to, 0, &payload)
             }
             Self::Input(bytes) => write_message(to, 1, bytes),
@@ -67,10 +77,15 @@ impl ClientMsg {
         };
         let message = match tag {
             0 => {
-                let [a, b, c, d, size @ ..] = exact::<8>(&payload)?;
+                let [a, b, c, d, e, f, g, h, takeover] = exact::<9>(&payload)?;
                 Self::Hello {
                     version: u32::from_le_bytes([a, b, c, d]),
-                    size: decode_size(size),
+                    size: decode_size([e, f, g, h]),
+                    takeover: match takeover {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(invalid("takeover is neither 0 nor 1")),
+                    },
                 }
             }
             1 => Self::Input(payload),
@@ -201,6 +216,12 @@ mod tests {
             ClientMsg::Hello {
                 version: VERSION,
                 size: SIZE,
+                takeover: false,
+            },
+            ClientMsg::Hello {
+                version: VERSION,
+                size: SIZE,
+                takeover: true,
             },
             ClientMsg::Input(b"hello\r".to_vec()),
             ClientMsg::Resize(SIZE),
@@ -256,6 +277,22 @@ mod tests {
         );
         assert_eq!(
             kind(ServerMsg::read(&mut &stream[..])),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_takeover_byte_other_than_0_or_1_is_refused() {
+        let mut stream = Vec::new();
+        let hello = ClientMsg::Hello {
+            version: VERSION,
+            size: SIZE,
+            takeover: true,
+        };
+        hello.write(&mut stream).unwrap();
+        *stream.last_mut().unwrap() = 2;
+        assert_eq!(
+            kind(ClientMsg::read(&mut stream.as_slice())),
             ErrorKind::InvalidData
         );
     }

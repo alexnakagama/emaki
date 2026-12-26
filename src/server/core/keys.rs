@@ -332,6 +332,11 @@ impl Keys {
         }
     }
 
+    /// Whether a paste or a mouse report is not all here yet.
+    pub(super) fn mid_input(&self) -> bool {
+        self.pasting.is_some() || !self.held.is_empty()
+    }
+
     /// Forgets the current paste, for when no more of it will come. True if
     /// the pane is owed its end.
     pub(super) fn end_paste(&mut self) -> bool {

@@ -59,7 +59,7 @@ impl Default for Settings {
 pub enum Event {
     /// Bytes read from the client's terminal.
     Input(Vec<u8>),
-    /// A client took over, with a terminal of this size.
+    /// Another client became the active one, with a terminal of this size.
     Attach(Size),
     /// The client's terminal has this size now.
     Resize(Size),
@@ -219,6 +219,12 @@ impl State {
         state.open(&mut effects, Workspace::open);
         state.draw(&mut effects);
         (state, effects)
+    }
+
+    /// Whether more input is needed to end a paste or a mouse report, which
+    /// input from another client must not get into.
+    pub fn mid_input(&self) -> bool {
+        self.keys.mid_input()
     }
 
     /// Opens a pane with `open`, splitting the focused one, if it has room.
@@ -844,6 +850,21 @@ mod tests {
             assert!(matches!(effects[1], Effect::Resize { .. }));
             // Only once.
             assert_eq!(update(&mut state, Event::Attach(size)), []);
+        }
+
+        #[test]
+        fn input_is_incomplete_until_a_paste_or_a_report_ends() {
+            let (mut state, _) = State::new(VIEW, settings());
+            assert!(!state.mid_input());
+            for (start, end) in [
+                (&b"\x1b[200~a"[..], &b"\x1b[201~"[..]),
+                (b"\x1b[<0;1", b";1M"),
+            ] {
+                update(&mut state, Event::Input(start.to_vec()));
+                assert!(state.mid_input(), "{start:?}");
+                update(&mut state, Event::Input(end.to_vec()));
+                assert!(!state.mid_input(), "{end:?}");
+            }
         }
 
         #[test]

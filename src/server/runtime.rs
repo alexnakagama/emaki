@@ -17,7 +17,8 @@ use crate::term::{self, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
 
 /// What the core thread is told.
 enum CoreMsg {
-    Attach(ClientId, Size, Sender<ToClient>),
+    /// A client joins. With `true`, the ones there are detached first.
+    Attach(ClientId, Size, bool, Sender<ToClient>),
     Input(ClientId, Vec<u8>),
     Resize(ClientId, Size),
     Detach(ClientId),
@@ -39,13 +40,14 @@ pub struct Server {
 }
 
 impl Server {
-    /// Attaches a client whose terminal has `size`, replacing the one before.
-    /// Once the session has ended, the client has nothing to receive.
-    pub fn attach(&self, size: Size) -> Client {
+    /// Attaches a client whose terminal has `size`, beside the ones there, or
+    /// in their place with `takeover`. All are shown the same view. Once the
+    /// session has ended, the client has nothing to receive.
+    pub fn attach(&self, size: Size, takeover: bool) -> Client {
         let id = ClientId(self.next_client.fetch_add(1, Ordering::Relaxed));
         let (sender, messages) = channel();
         // Fails only if the session has ended, which drops the sender.
-        let _ = self.core.send(CoreMsg::Attach(id, size, sender));
+        let _ = self.core.send(CoreMsg::Attach(id, size, takeover, sender));
         Client {
             input: ClientInput {
                 id,
@@ -159,7 +161,9 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
         options,
         state,
         panes: HashMap::new(),
-        client: None,
+        clients: Vec::new(),
+        view: size,
+        waiting: Vec::new(),
         core: core.clone(),
         render: render.clone(),
     };
@@ -181,7 +185,13 @@ struct Core {
     options: PaneOptions,
     state: State,
     panes: HashMap<PaneId, PaneInput>,
-    client: Option<ClientId>,
+    /// The attached clients and their terminals' sizes, the least recently
+    /// active first. The last one is the active one, whose size the view has.
+    clients: Vec<(ClientId, Size)>,
+    /// The size the session was last fitted to.
+    view: Size,
+    /// Input held back while another client's is incomplete, oldest first.
+    waiting: Vec<(ClientId, Vec<u8>)>,
     /// Given to the panes, to report their exit.
     core: Sender<CoreMsg>,
     render: Sender<RenderMsg>,
@@ -203,17 +213,16 @@ impl Core {
 
     fn handle(&mut self, message: CoreMsg) -> Result<(), Stop> {
         match message {
-            CoreMsg::Attach(id, size, sender) => {
-                // Resized first, so the client's first frame has its size.
-                self.apply(Event::Attach(size))?;
-                self.client = Some(id);
-                self.render(RenderMsg::Attach(id, sender))
+            CoreMsg::Attach(id, size, takeover, sender) => self.join(id, size, takeover, sender),
+            CoreMsg::Input(id, bytes) => {
+                self.input(id, bytes)?;
+                self.release()
             }
-            CoreMsg::Input(id, bytes) if self.client == Some(id) => self.apply(Event::Input(bytes)),
-            CoreMsg::Resize(id, size) if self.client == Some(id) => self.apply(Event::Resize(size)),
-            CoreMsg::Detach(id) if self.client == Some(id) => self.detach(),
-            // Late messages from a client that was replaced or let go.
-            CoreMsg::Input(..) | CoreMsg::Resize(..) | CoreMsg::Detach(_) => Ok(()),
+            CoreMsg::Resize(id, size) => self.client_resized(id, size),
+            CoreMsg::Detach(id) => {
+                self.leave(id)?;
+                self.release()
+            }
             CoreMsg::PaneExited(pane) => {
                 self.apply(Event::PaneExited(pane))?;
                 // No `Close` effect follows a pane that ended by itself.
@@ -231,6 +240,136 @@ impl Core {
             CoreMsg::PaneActivity(pane) => self.apply(Event::PaneActivity(pane)),
             CoreMsg::Shutdown => Err(Stop),
         }
+    }
+
+    fn join(
+        &mut self,
+        id: ClientId,
+        size: Size,
+        takeover: bool,
+        sender: Sender<ToClient>,
+    ) -> Result<(), Stop> {
+        let attach = RenderMsg::Attach(id, size, sender);
+        if !takeover
+            && self.state.mid_input()
+            && let Some(&(active, _)) = self.clients.last()
+        {
+            // `Event::Attach` would end what the active client is sending.
+            self.clients.insert(self.clients.len() - 1, (id, size));
+            self.render(attach)?;
+            return self.render(RenderMsg::Active(active));
+        }
+        // Resized first, so the client's first frame has its size.
+        self.view = size;
+        self.apply(Event::Attach(size))?;
+        if takeover {
+            while self.drop_active()? {}
+            self.waiting.clear();
+        }
+        self.clients.push((id, size));
+        self.render(attach)
+    }
+
+    /// Applies what a client typed, or holds it back while another client's
+    /// input is incomplete.
+    fn input(&mut self, id: ClientId, bytes: Vec<u8>) -> Result<(), Stop> {
+        // It may have been let go while this was on its way.
+        let Some(at) = self.position(id) else {
+            return Ok(());
+        };
+        if at + 1 < self.clients.len() {
+            if self.state.mid_input() {
+                self.waiting.push((id, bytes));
+                return Ok(());
+            }
+            let client = self.clients.remove(at);
+            self.clients.push(client);
+            self.render(RenderMsg::Active(id))?;
+        }
+        // Applied before the view is fitted, so that a click lands on what the
+        // client was shown.
+        self.apply(Event::Input(bytes))?;
+        if self.position(id).is_some() {
+            self.fit()
+        } else {
+            self.take_over()
+        }
+    }
+
+    /// Applies the input held back that no longer has to wait. What a client
+    /// sent stays in order, as the active one's goes first.
+    fn release(&mut self) -> Result<(), Stop> {
+        loop {
+            let at = if self.state.mid_input() {
+                let active = self.clients.last().map(|&(id, _)| id);
+                let mut waiting = self.waiting.iter();
+                waiting.position(|&(id, _)| Some(id) == active)
+            } else {
+                (!self.waiting.is_empty()).then_some(0)
+            };
+            let Some(at) = at else {
+                return Ok(());
+            };
+            let (id, bytes) = self.waiting.remove(at);
+            self.input(id, bytes)?;
+        }
+    }
+
+    fn client_resized(&mut self, id: ClientId, size: Size) -> Result<(), Stop> {
+        let Some(at) = self.position(id) else {
+            return Ok(());
+        };
+        self.clients[at].1 = size;
+        self.render(RenderMsg::ClientSize(id, size))?;
+        self.fit()
+    }
+
+    /// Lets go of a client that has left.
+    fn leave(&mut self, id: ClientId) -> Result<(), Stop> {
+        let Some(at) = self.position(id) else {
+            return Ok(());
+        };
+        let active = at + 1 == self.clients.len();
+        self.clients.remove(at);
+        self.waiting.retain(|&(from, _)| from != id);
+        self.render(RenderMsg::Detach(id))?;
+        if active { self.take_over() } else { Ok(()) }
+    }
+
+    /// Detaches the active client, if there is one. True if there was.
+    fn drop_active(&mut self) -> Result<bool, Stop> {
+        let Some((id, _)) = self.clients.pop() else {
+            return Ok(false);
+        };
+        self.waiting.retain(|&(from, _)| from != id);
+        self.render(RenderMsg::Detach(id))?;
+        Ok(true)
+    }
+
+    /// Makes the most recently active client left the active one.
+    fn take_over(&mut self) -> Result<(), Stop> {
+        let Some(&(id, size)) = self.clients.last() else {
+            return Ok(());
+        };
+        self.render(RenderMsg::Active(id))?;
+        self.view = size;
+        self.apply(Event::Attach(size))
+    }
+
+    /// Fits the session to the active client's terminal. Not for use while
+    /// effects are carried out, as a later `Draw` would restore the old scene.
+    fn fit(&mut self) -> Result<(), Stop> {
+        match self.clients.last() {
+            Some(&(_, size)) if size != self.view => {
+                self.view = size;
+                self.apply(Event::Resize(size))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn position(&self, id: ClientId) -> Option<usize> {
+        self.clients.iter().position(|&(client, _)| client == id)
     }
 
     fn apply(&mut self, event: Event) -> Result<(), Stop> {
@@ -267,7 +406,8 @@ impl Core {
                     }
                 }
                 Effect::Draw(scene) => self.render(RenderMsg::Scene(Box::new(scene)))?,
-                Effect::Detach => self.detach()?,
+                // Who takes over is seen to once all effects are carried out.
+                Effect::Detach => _ = self.drop_active()?,
                 Effect::Exit => return Err(Stop),
             }
         }
@@ -309,13 +449,6 @@ impl Core {
     fn close(&mut self, pane: PaneId) -> Result<(), Stop> {
         self.panes.remove(&pane);
         self.render(RenderMsg::Close(pane))
-    }
-
-    fn detach(&mut self) -> Result<(), Stop> {
-        match self.client.take() {
-            Some(id) => self.render(RenderMsg::Detach(id)),
-            None => Ok(()),
-        }
     }
 
     fn render(&self, message: RenderMsg) -> Result<(), Stop> {
@@ -378,10 +511,27 @@ mod tests {
 
     impl Term {
         fn attach(server: &Server) -> Self {
+            Self::attach_sized(server, VIEW)
+        }
+
+        /// Joins the clients there with a terminal of `size`.
+        fn attach_sized(server: &Server, size: Size) -> Self {
             Self {
-                client: server.attach(VIEW),
+                client: server.attach(size, false),
+                host: Host::new(size),
+            }
+        }
+
+        /// Detaches the clients there.
+        fn take_over(server: &Server) -> Self {
+            Self {
+                client: server.attach(VIEW, true),
                 host: Host::new(VIEW),
             }
+        }
+
+        fn send(&self, bytes: &[u8]) {
+            self.client.input(bytes.to_vec());
         }
 
         fn text(&mut self) -> String {
@@ -608,13 +758,103 @@ mod tests {
         let mut second = Term::attach(&server);
         second.wait_for("marker");
         // Replaced without a detach of its own, then dropped.
-        let mut third = Term::attach(&server);
+        let mut third = Term::take_over(&server);
         third.wait_for("marker");
         assert_eq!(second.last_message(), ToClient::Detached);
         drop(third);
         Term::attach(&server).wait_for("marker");
 
         drop(server);
+    }
+
+    const SMALL: Size = Size { cols: 60, rows: 20 };
+
+    /// A session whose pane keeps printing its size.
+    fn sizing() -> Server {
+        let script = "stty -echo; while sleep 0.05; do stty size; done";
+        start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap()
+    }
+
+    /// Whether the size printed last is `wanted`.
+    fn last(wanted: &'static str) -> impl Fn(&str) -> bool {
+        move |text| {
+            let mut lines = text.lines().map(str::trim_end);
+            lines.rfind(|line| !line.is_empty()) == Some(wanted)
+        }
+    }
+
+    #[test]
+    fn typing_in_a_client_fits_the_view_to_it() {
+        let server = sizing();
+        let mut large = Term::attach(&server);
+        large.wait_until(last("24 80"));
+        let mut small = Term::attach_sized(&server, SMALL);
+        small.wait_until(last("20 60"));
+
+        large.send(b"x");
+        large.wait_until(last("24 80"));
+        small.send(b"x");
+        small.wait_until(last("20 60"));
+    }
+
+    #[test]
+    fn a_resize_or_a_departure_fits_the_view_to_the_active_client() {
+        let server = sizing();
+        let mut first = Term::attach(&server);
+        first.wait_until(last("24 80"));
+        let second = Term::attach_sized(&server, SMALL);
+        first.wait_until(last("20 60"));
+
+        // Kept for when it is the active one.
+        first.client.resize(Size { cols: 70, rows: 22 });
+        second.client.resize(Size { cols: 50, rows: 18 });
+        first.wait_until(last("18 50"));
+        drop(second);
+        first.wait_until(last("22 70"));
+    }
+
+    #[test]
+    fn the_detach_key_detaches_only_who_typed_it() {
+        let (server, first) = answering();
+        let mut second = Term::attach(&server);
+        second.wait_for("ready");
+
+        first.send(b"\x02d");
+        assert_eq!(first.last_message(), ToClient::Detached);
+        second.send(b"hello\r");
+        second.wait_for("got:hello");
+    }
+
+    #[test]
+    fn a_split_paste_is_not_mixed_with_what_others_type() {
+        let (server, mut first) = answering();
+        first.send(b"\x1b[200~pas");
+        // Joining must not end the paste either.
+        let second = Term::attach(&server);
+        second.send(b"typed\r");
+        first.send(b"ted\x1b[201~\r");
+        first.wait_until(|text| text.contains("got:pasted") && text.contains("got:typed"));
+    }
+
+    #[test]
+    fn leaving_in_the_middle_of_a_paste_frees_the_input_held_back() {
+        let (server, first) = answering();
+        let mut second = Term::attach(&server);
+        first.send(b"\x1b[200~lost ");
+        second.send(b"typed\r");
+        drop(first);
+        second.wait_for("got:lost typed");
+    }
+
+    #[test]
+    fn taking_over_detaches_every_client() {
+        let (server, first) = answering();
+        let second = Term::attach(&server);
+        let mut third = Term::take_over(&server);
+        assert_eq!(first.last_message(), ToClient::Detached);
+        assert_eq!(second.last_message(), ToClient::Detached);
+        third.send(b"hello\r");
+        third.wait_for("got:hello");
     }
 
     #[test]
@@ -649,7 +889,9 @@ mod tests {
             options: options("/bin/sh", &[]),
             state: State::new(VIEW, settings()).0,
             panes: HashMap::new(),
-            client: None,
+            clients: Vec::new(),
+            view: VIEW,
+            waiting: Vec::new(),
             core,
             render,
         };

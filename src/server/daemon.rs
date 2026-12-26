@@ -101,6 +101,7 @@ mod tests {
         let hello = ClientMsg::Hello {
             version: VERSION,
             size: VIEW,
+            takeover: false,
         };
         hello.write(&mut stream).unwrap();
         let mut host = Host::new(VIEW);

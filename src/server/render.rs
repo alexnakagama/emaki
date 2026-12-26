@@ -12,6 +12,7 @@ mod prompt;
 mod slide;
 mod style;
 mod theme;
+mod viewer;
 mod worker;
 
 pub use compose::compose;

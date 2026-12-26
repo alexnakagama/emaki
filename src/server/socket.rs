@@ -78,8 +78,12 @@ fn connect(stream: UnixStream, server: &Arc<Server>) -> io::Result<()> {
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     ServerMsg::Version(VERSION).write(&mut &stream)?;
-    let size = match ClientMsg::read(&mut &stream)? {
-        Some(ClientMsg::Hello { version, size }) if version == VERSION => size,
+    let (size, takeover) = match ClientMsg::read(&mut &stream)? {
+        Some(ClientMsg::Hello {
+            version,
+            size,
+            takeover,
+        }) if version == VERSION => (size, takeover),
         Some(ClientMsg::Kill) => {
             server.end();
             return Ok(());
@@ -90,7 +94,7 @@ fn connect(stream: UnixStream, server: &Arc<Server>) -> io::Result<()> {
     stream.set_read_timeout(None)?;
 
     let from = stream.try_clone()?;
-    let (input, messages) = server.attach(size).split();
+    let (input, messages) = server.attach(size, takeover).split();
     let session = Arc::clone(server);
     thread::Builder::new()
         .name("client reader".into())
@@ -169,8 +173,12 @@ mod tests {
             stream
         }
 
-        /// Connects and says hello.
+        /// Connects and says hello, joining any clients already there.
         fn attach(&self) -> Term {
+            self.hello(false)
+        }
+
+        fn hello(&self, takeover: bool) -> Term {
             let stream = self.connect();
             assert_eq!(receive(&stream), Some(ServerMsg::Version(VERSION)));
             let mut term = Term {
@@ -180,6 +188,7 @@ mod tests {
             term.send(ClientMsg::Hello {
                 version: VERSION,
                 size: VIEW,
+                takeover,
             });
             term
         }
@@ -271,11 +280,23 @@ mod tests {
     }
 
     #[test]
-    fn a_new_client_replaces_the_old_one() {
-        let served = Served::new("replace");
+    fn a_new_client_joins_the_old_one() {
+        let served = Served::new("join");
         let mut first = served.attach();
         first.wait_for("ready");
         let mut second = served.attach();
+        second.wait_for("ready");
+        second.send(ClientMsg::Input(b"hello\r".to_vec()));
+        second.wait_for("got:hello");
+        first.wait_for("got:hello");
+    }
+
+    #[test]
+    fn a_takeover_detaches_the_old_client() {
+        let served = Served::new("takeover");
+        let mut first = served.attach();
+        first.wait_for("ready");
+        let mut second = served.hello(true);
         second.wait_for("ready");
         assert_eq!(first.last_message(), ServerMsg::Detached);
     }
@@ -288,6 +309,7 @@ mod tests {
         let hello = ClientMsg::Hello {
             version: VERSION + 1,
             size: VIEW,
+            takeover: false,
         };
         hello.write(&mut stream).unwrap();
         assert_eq!(receive(&stream), None);

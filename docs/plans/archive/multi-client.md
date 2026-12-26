@@ -1,3 +1,5 @@
+Status: done 2026-12-25
+
 # Several clients on one session
 **Goal:** attaching joins the clients already there, all showing the same view; the latest active one sets the size, and `emaki -d` detaches the others first.
 **ADR:** new 0030 (task 9); amends [0010](../../decisions/0010-server-runtime.md) and [0011](../../decisions/0011-client-and-socket.md), where a new client replaces the old.

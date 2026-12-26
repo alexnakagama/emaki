@@ -8,13 +8,16 @@ use emaki::protocol::name::Name;
 use emaki::server::daemon;
 use emaki::term::{PaneOptions, Size};
 
-const USAGE: &str = "usage: emaki [<session> | ls | kill <session> | --version]";
+const USAGE: &str =
+    "usage: emaki [-d | --detach-others] [<session>]\n       emaki ls | kill <session> | --version";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|arg| arg.to_str()).collect();
     match args[..] {
-        [] => attach(&Name::default()),
+        [] => attach(&Name::default(), false),
+        [Some("-d" | "--detach-others")] => attach(&Name::default(), true),
+        [Some("-d" | "--detach-others"), Some(name)] => named(name, |name| attach(name, true)),
         [Some("--version")] => {
             println!("emaki {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -29,7 +32,7 @@ fn main() -> ExitCode {
         [Some("ls")] => list(),
         [Some("kill"), Some(name)] => named(name, kill),
         [Some("kill")] => usage(),
-        [Some(name)] => named(name, attach),
+        [Some(name)] => named(name, |name| attach(name, false)),
         _ => usage(),
     }
 }
@@ -65,9 +68,10 @@ fn kill(name: &Name) -> ExitCode {
     }
 }
 
-fn attach(name: &Name) -> ExitCode {
+/// `takeover` detaches the clients already there.
+fn attach(name: &Name, takeover: bool) -> ExitCode {
     // The terminal is restored by the time this returns.
-    match session_dir(name).and_then(|dir| client::run(&dir, name)) {
+    match session_dir(name).and_then(|dir| client::run(&dir, name, takeover)) {
         Ok(End::Detached) => println!("{}", ending("detached", name)),
         Ok(End::Exited) => println!("{}", ending("exited", name)),
         Ok(End::Lost) => return fail(io::Error::other("lost the connection to the server")),

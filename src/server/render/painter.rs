@@ -1,6 +1,6 @@
-//! Keeps what the next frame is drawn from, and draws it: the scene, the panes
-//! and what the client was last sent. Panes are copied only when in view and
-//! changed. It slides the panes when the workspace changes.
+//! Keeps what the next frame is composed from, and composes it: the scene and
+//! the panes. Panes are copied only when in view and changed. It slides the
+//! panes when the workspace changes.
 
 use std::collections::HashMap;
 use std::mem;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::compose::{draw_area, draw_overlays};
 use super::slide::{Slide, blend};
-use super::{Frame, Scene, Theme, diff};
+use super::{Frame, Scene, Theme};
 use crate::layout::PaneId;
 use crate::term::{Screen, Scroll, Size, Snapshot};
 
@@ -28,17 +28,15 @@ pub struct Painter {
     /// How long a slide takes; zero means none.
     animation: Duration,
     slide: Option<Slide>,
-    /// What the slide is leaving: the pane area as it was last on screen.
+    /// What the slide is leaving: the pane area as it was composed last.
     leaving: Frame,
-    /// The id of the workspace painted last, and its pane area as shown, without
-    /// what lies over it. `None` until the client has a frame.
+    /// The id of the workspace painted last, and its pane area as composed,
+    /// without what lies over it. `None` until there is one.
     painted: Option<u64>,
     area: Frame,
     panes: HashMap<PaneId, Pane>,
-    /// The frame the client's terminal shows.
-    shown: Option<Frame>,
-    /// Buffers for the next frame.
-    spare: Frame,
+    /// The frame composed last, and a buffer for sliding.
+    frame: Frame,
     blended: Frame,
 }
 
@@ -106,15 +104,14 @@ impl Painter {
         self.slide.is_some()
     }
 
-    /// Makes the next frame a full one, with no slide left over.
-    pub fn forget_frame(&mut self) {
-        self.shown = None;
+    /// Ends the slide, so that the next frame jumps to where things are.
+    pub fn reset(&mut self) {
         self.slide = None;
         self.painted = None;
     }
 
-    /// Appends what brings the client's terminal up to date at `now`.
-    pub fn paint(&mut self, now: Instant, out: &mut Vec<u8>) {
+    /// Composes what a client should see at `now`, at the size of the view.
+    pub fn paint(&mut self, now: Instant) -> &Frame {
         let Size { cols, rows } = self.scene.view;
         let in_view = self.scene.panes.iter();
         for placed in in_view.filter(|placed| placed.overlaps(cols, rows)) {
@@ -129,10 +126,10 @@ impl Painter {
             &self.scene,
             |pane| self.panes.get(&pane).map(|pane| &pane.snapshot),
             &self.theme,
-            &mut self.spare,
+            &mut self.frame,
         );
         self.slide_area(now);
-        draw_overlays(&self.scene, &self.theme, &mut self.spare);
+        draw_overlays(&self.scene, &self.theme, &mut self.frame);
         let modes = self
             .scene
             .panes
@@ -141,15 +138,13 @@ impl Painter {
             .and_then(|placed| self.panes.get(&placed.pane))
             .map(|pane| pane.snapshot.modes)
             .unwrap_or_default();
-        self.spare.app_cursor = modes.app_cursor;
-        self.spare.app_keypad = modes.app_keypad;
-        self.spare.mouse = self.mouse;
-        diff(self.shown.as_ref(), &self.spare, out);
-        let previous = self.shown.replace(mem::take(&mut self.spare));
-        self.spare = previous.unwrap_or_default();
+        self.frame.app_cursor = modes.app_cursor;
+        self.frame.app_keypad = modes.app_keypad;
+        self.frame.mouse = self.mouse;
+        &self.frame
     }
 
-    /// Takes the new pane area in `spare` and turns it into what the slide shows
+    /// Takes the new pane area in `frame` and turns it into what the slide shows
     /// at `now`, starting one if the workspace changed.
     fn slide_area(&mut self, now: Instant) {
         let workspace = self.scene.workspace;
@@ -157,7 +152,7 @@ impl Painter {
             && painted != workspace
         {
             // Ids increase downwards, so a higher one arrives from below.
-            let rows = i32::from(self.spare.size.rows);
+            let rows = i32::from(self.frame.size.rows);
             let from = if workspace > painted { rows } else { -rows };
             mem::swap(&mut self.leaving, &mut self.area);
             self.slide = Slide::new(from, now, self.animation);
@@ -165,15 +160,15 @@ impl Painter {
         if let Some(slide) = self.slide {
             match slide.offset(now) {
                 // A view of another size ends it.
-                Some(offset) if self.leaving.size == self.spare.size => {
-                    blend(&self.leaving, &self.spare, offset, &mut self.blended);
-                    mem::swap(&mut self.spare, &mut self.blended);
+                Some(offset) if self.leaving.size == self.frame.size => {
+                    blend(&self.leaving, &self.frame, offset, &mut self.blended);
+                    mem::swap(&mut self.frame, &mut self.blended);
                 }
                 _ => self.slide = None,
             }
         }
-        self.area.size = self.spare.size;
-        self.area.cells.clone_from(&self.spare.cells);
+        self.area.size = self.frame.size;
+        self.area.cells.clone_from(&self.frame.cells);
     }
 }
 
@@ -184,6 +179,7 @@ mod tests {
 
     use super::*;
     use crate::layout::{Workspace, Workspaces};
+    use crate::server::render::diff;
     use crate::server::render::{Bar, BarMode};
     use crate::term::testing::Host;
     use crate::term::{Cell, Cursor};
@@ -236,11 +232,21 @@ mod tests {
         fn search(&mut self, _: &str) {}
     }
 
+    /// What takes a terminal from `shown` to the frame painted at `now`.
+    fn update(painter: &mut Painter, shown: &mut Option<Frame>, now: Instant) -> Vec<u8> {
+        let frame = painter.paint(now);
+        let mut out = Vec::new();
+        diff(shown.as_ref(), frame, &mut out);
+        *shown = Some(frame.clone());
+        out
+    }
+
     /// Three panes side by side in a view too small for the last of them.
     struct Rig {
         painter: Painter,
         ws: Workspace,
         copies: [Arc<AtomicUsize>; 3],
+        shown: Option<Frame>,
     }
 
     impl Rig {
@@ -264,13 +270,12 @@ mod tests {
                 painter,
                 ws,
                 copies,
+                shown: None,
             }
         }
 
         fn paint(&mut self) -> Vec<u8> {
-            let mut out = Vec::new();
-            self.painter.paint(Instant::now(), &mut out);
-            out
+            update(&mut self.painter, &mut self.shown, Instant::now())
         }
 
         fn copies(&self) -> [usize; 3] {
@@ -316,14 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forgotten_frame_is_sent_whole() {
-        let mut rig = Rig::new();
-        let first = rig.paint();
-        rig.painter.forget_frame();
-        assert_eq!(rig.paint(), first);
-    }
-
-    #[test]
     fn modes_follow_the_focused_pane() {
         let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
         let mut painter = Painter::default();
@@ -336,11 +333,10 @@ mod tests {
             painter.open(pane, Box::new(Fed(program)));
         }
         let mut host = Host::new(VIEW);
+        let mut shown = None;
         let mut show = |painter: &mut Painter, ws: &Workspace| {
             painter.set_scene(Scene::from(ws));
-            let mut out = Vec::new();
-            painter.paint(Instant::now(), &mut out);
-            host.feed(&out);
+            host.feed(&update(painter, &mut shown, Instant::now()));
             let modes = host.snapshot().modes;
             (modes.app_cursor, modes.app_keypad, modes.bracketed_paste)
         };
@@ -357,11 +353,8 @@ mod tests {
 
         // A new client's terminal has none of them on.
         show(&mut painter, &ws);
-        painter.forget_frame();
-        let mut out = Vec::new();
-        painter.paint(Instant::now(), &mut out);
         let mut fresh = Host::new(VIEW);
-        fresh.feed(&out);
+        fresh.feed(&update(&mut painter, &mut None, Instant::now()));
         let modes = fresh.snapshot().modes;
         assert!(modes.app_cursor && modes.app_keypad && modes.bracketed_paste);
     }
@@ -370,8 +363,7 @@ mod tests {
     fn frames_ask_for_the_mouse_only_if_set() {
         for mouse in [false, true] {
             let mut painter = Painter::new(mouse, Theme::default(), Duration::ZERO);
-            let mut out = Vec::new();
-            painter.paint(Instant::now(), &mut out);
+            let out = update(&mut painter, &mut None, Instant::now());
             let on = out.windows(8).any(|bytes| bytes == b"\x1b[?1002h");
             assert_eq!(on, mouse);
         }
@@ -445,6 +437,7 @@ mod tests {
         painter: Painter,
         all: Workspaces,
         host: Host,
+        shown: Option<Frame>,
     }
 
     impl Stack {
@@ -464,6 +457,7 @@ mod tests {
                 painter,
                 all,
                 host: Host::new(Size { cols: 20, rows: 5 }),
+                shown: None,
             };
             stack.set_scene();
             stack
@@ -491,8 +485,7 @@ mod tests {
 
         /// The first letter of each row of the pane area, after painting.
         fn paint(&mut self, now: Instant) -> String {
-            let mut out = Vec::new();
-            self.painter.paint(now, &mut out);
+            let out = update(&mut self.painter, &mut self.shown, now);
             self.host.feed(&out);
             let cells = self.host.snapshot().cells;
             cells.chunks(20).take(4).map(|row| row[0].ch).collect()
@@ -596,21 +589,34 @@ mod tests {
     }
 
     #[test]
-    fn a_forgotten_frame_jumps() {
+    fn a_reset_jumps() {
         let mut stack = Stack::new();
         let start = Instant::now();
         stack.paint(start);
         stack.switch_to(1);
         stack.paint(start);
-        stack.painter.forget_frame();
+        stack.painter.reset();
         assert!(!stack.painter.sliding());
         assert_eq!(stack.paint(start), "bbbb");
 
         // A switch made with no frame to leave from does not slide either.
-        stack.painter.forget_frame();
+        stack.painter.reset();
         stack.switch_to(2);
         assert_eq!(stack.paint(start), "cccc");
         assert!(!stack.painter.sliding());
+    }
+
+    #[test]
+    fn painting_twice_at_one_time_gives_equal_frames() {
+        let mut stack = Stack::new();
+        let start = Instant::now();
+        stack.paint(start);
+        stack.switch_to(1);
+        stack.paint(start);
+        for now in [start + 50 * MS, start + 100 * MS] {
+            let first = stack.painter.paint(now).clone();
+            assert_eq!(stack.painter.paint(now), &first);
+        }
     }
 
     #[test]
