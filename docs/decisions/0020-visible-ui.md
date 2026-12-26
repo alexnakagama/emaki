@@ -2,7 +2,7 @@
 
 Status: accepted (2026-12-25); the bar's content and the help's list are superseded by
 [0021](0021-readable-ui.md); amended by [0029](0029-bell-and-activity.md), which forwards and
-marks bells
+marks bells; amended by [0039](0039-clickable-bar.md), which makes the bar clickable
 
 **Context.** Only the colour of the lines beside a pane showed the focus, nothing showed
 where the view was in the strip or among the workspaces, and the keys could only be learned

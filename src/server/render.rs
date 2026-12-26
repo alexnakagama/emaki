@@ -17,13 +17,14 @@ mod upload;
 mod viewer;
 mod worker;
 
+pub(super) use bar::{BarTarget, bar_target};
 pub use compose::compose;
 pub use diff::diff;
 pub use theme::Theme;
 pub use worker::{ClientId, ToClient};
 pub(super) use worker::{RenderMsg, run};
 
-use crate::layout::{Line, Placement, Workspace};
+use crate::layout::{Line, PaneId, Placement, Workspace};
 use crate::server::core::{HelpLine, KeyHint};
 use crate::term::{Cell, Cursor, CursorStyle, Size};
 
@@ -75,6 +76,7 @@ pub struct Bar {
 /// A pane, as the status bar names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarPane {
+    pub pane: PaneId,
     /// Its title, without control characters, or `shell`.
     pub name: String,
     pub focused: bool,

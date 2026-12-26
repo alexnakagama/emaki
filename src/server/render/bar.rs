@@ -4,6 +4,7 @@
 use unicode_width::UnicodeWidthChar;
 
 use super::{Bar, BarMode, Frame, Mark, Theme};
+use crate::layout::PaneId;
 use crate::server::core::KeyHint;
 use crate::term::{Cell, CellWidth, Color};
 
@@ -19,6 +20,16 @@ pub(super) struct Span {
     text: String,
     fg: Color,
     bg: Color,
+    /// What a click on it goes to.
+    target: Option<BarTarget>,
+}
+
+/// What an item of the bar stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarTarget {
+    /// The workspace at this index, from 0.
+    Workspace(usize),
+    Pane(PaneId),
 }
 
 /// How much the left end says of the panes.
@@ -68,9 +79,34 @@ pub(super) fn draw_bar(bar: &Bar, theme: &Theme, into: &mut Frame) {
     }
 }
 
+/// What the item at column `col` of a bar `cols` wide stands for, or `None`
+/// off any item and while the hints show.
+pub fn bar_target(bar: &Bar, cols: u16, col: u16) -> Option<BarTarget> {
+    if bar.mode == BarMode::Prefix || col >= cols {
+        return None;
+    }
+    // Colours do not change widths.
+    let (left, _) = ends(bar, &Theme::default(), usize::from(cols));
+    let mut end = 0;
+    for span in &left {
+        end += width(std::slice::from_ref(span));
+        if usize::from(col) < end {
+            return span.target;
+        }
+    }
+    None
+}
+
 /// The workspaces and panes on the left of `row`, the mode or help on the right.
 fn draw_ends(bar: &Bar, theme: &Theme, row: &mut [Cell]) {
     let cols = row.len();
+    let (left, right) = ends(bar, theme, cols);
+    write(&left, 0, row);
+    write(&right, cols - width(&right).min(cols), row);
+}
+
+/// The two ends of a bar of `cols` cells, as much of them as is shown.
+fn ends(bar: &Bar, theme: &Theme, cols: usize) -> (Vec<Span>, Vec<Span>) {
     let mut right = right(bar, theme);
     let end = match width(&right) {
         0 => 0,
@@ -95,8 +131,7 @@ fn draw_ends(bar: &Bar, theme: &Theme, row: &mut [Cell]) {
     if width(&left) + end > cols {
         right.clear();
     }
-    write(&left, 0, row);
-    write(&right, cols - width(&right).min(cols), row);
+    (left, right)
 }
 
 /// An active item, filled with the accent.
@@ -162,7 +197,10 @@ fn workspaces(bar: &Bar, word: bool, theme: &Theme) -> Vec<Span> {
         spans.push(plain("Workspace "));
     }
     for (index, &mark) in bar.workspaces.iter().enumerate() {
-        spans.push(item(index + 1, mark, "", index == bar.active, theme));
+        spans.push(Span {
+            target: Some(BarTarget::Workspace(index)),
+            ..item(index + 1, mark, "", index == bar.active, theme)
+        });
     }
     spans
 }
@@ -181,7 +219,10 @@ fn panes(bar: &Bar, names: Names, theme: &Theme) -> Vec<Span> {
         if index == 0 {
             spans.push(colored(DIVIDER, theme.separator));
         }
-        spans.push(item(index + 1, pane.mark, &name, pane.focused, theme));
+        spans.push(Span {
+            target: Some(BarTarget::Pane(pane.pane)),
+            ..item(index + 1, pane.mark, &name, pane.focused, theme)
+        });
     }
     spans
 }
@@ -236,6 +277,7 @@ pub(super) fn colored(text: &str, fg: Color) -> Span {
         text: text.to_string(),
         fg,
         bg: Color::Default,
+        target: None,
     }
 }
 
@@ -255,7 +297,7 @@ pub(super) fn width(spans: &[Span]) -> usize {
 pub(super) fn write(spans: &[Span], mut at: usize, row: &mut [Cell]) {
     // Where the last character went, for the marks that combine with it.
     let mut last = None;
-    for Span { text, fg, bg } in spans {
+    for Span { text, fg, bg, .. } in spans {
         for ch in text.chars() {
             // Control characters have no width and are left out.
             let Some(width) = ch.width() else {
@@ -319,24 +361,29 @@ mod tests {
 
     fn pane(name: &str, focused: bool) -> BarPane {
         BarPane {
+            pane: PaneId(0),
             name: name.into(),
             focused,
             mark: None,
         }
     }
 
-    /// Two workspaces and four panes, the third focused.
+    /// Two workspaces and four panes, the third focused, with ids from 1.
     fn bar() -> Bar {
+        let mut panes = vec![
+            pane("sh", false),
+            pane("nvim", false),
+            pane("cargo test", true),
+            pane("top", false),
+        ];
+        for (id, pane) in (1..).zip(&mut panes) {
+            pane.pane = PaneId(id);
+        }
         Bar {
             session: None,
             workspaces: vec![None; 2],
             active: 0,
-            panes: vec![
-                pane("sh", false),
-                pane("nvim", false),
-                pane("cargo test", true),
-                pane("top", false),
-            ],
+            panes,
             hints: Vec::new(),
             mode: BarMode::Normal,
             help_key: Some("ctrl-b ?".into()),
@@ -643,5 +690,134 @@ mod tests {
         assert_eq!(frame.cells[17].width, CellWidth::Wide);
         assert_eq!(frame.cells[18].width, CellWidth::Spacer);
         assert_eq!(frame.cells[19].zerowidth.as_deref(), Some(&['\u{301}'][..]));
+    }
+
+    /// Each run of columns that stands for something, as its first and last.
+    fn targets(bar: &Bar, cols: u16) -> Vec<(u16, u16, BarTarget)> {
+        let mut runs: Vec<(u16, u16, BarTarget)> = Vec::new();
+        for col in 0..cols {
+            let Some(target) = bar_target(bar, cols, col) else {
+                continue;
+            };
+            match runs.last_mut() {
+                Some((_, last, of)) if *of == target && *last + 1 == col => *last = col,
+                _ => runs.push((col, col, target)),
+            }
+        }
+        runs
+    }
+
+    const fn workspace(at: usize) -> BarTarget {
+        BarTarget::Workspace(at)
+    }
+
+    const fn at_pane(id: u64) -> BarTarget {
+        BarTarget::Pane(PaneId(id))
+    }
+
+    #[test]
+    fn an_item_is_clicked_on_its_text_and_the_space_on_each_side() {
+        // "Workspace  1  2 │ 1 sh  2 nvim  3 cargo test  4 top   ctrl-b ? help"
+        assert_eq!(
+            targets(&bar(), 80),
+            [
+                (10, 12, workspace(0)),
+                (13, 15, workspace(1)),
+                (17, 22, at_pane(1)),
+                (23, 30, at_pane(2)),
+                (31, 44, at_pane(3)),
+                (45, 51, at_pane(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn targets_follow_every_narrow_form() {
+        let long = Bar {
+            workspaces: vec![None],
+            panes: vec![pane(&"x".repeat(30), true)],
+            help_key: None,
+            ..bar()
+        };
+        let one = (10, 12, workspace(0));
+        // Names of 24 cells, then of 12.
+        assert_eq!(targets(&long, 60), [one, (14, 41, at_pane(0))]);
+        assert_eq!(targets(&long, 40), [one, (14, 29, at_pane(0))]);
+        // Numbers only.
+        assert_eq!(
+            targets(&bar(), 66),
+            [
+                (10, 12, workspace(0)),
+                (13, 15, workspace(1)),
+                (17, 19, at_pane(1)),
+                (20, 22, at_pane(2)),
+                (23, 25, at_pane(3)),
+                (26, 28, at_pane(4)),
+            ]
+        );
+        // No panes, then no word.
+        let workspaces = [(10, 12, workspace(0)), (13, 15, workspace(1))];
+        assert_eq!(targets(&bar(), 43), workspaces);
+        let bare = [(0, 2, workspace(0)), (3, 5, workspace(1))];
+        assert_eq!(targets(&bar(), 30), bare);
+        // Cut off.
+        assert_eq!(targets(&bar(), 2), [(0, 1, workspace(0))]);
+        assert_eq!(targets(&bar(), 0), []);
+    }
+
+    #[test]
+    fn a_wide_character_counts_both_its_cells() {
+        let wide = Bar {
+            workspaces: vec![None],
+            panes: vec![
+                pane("漢字", true),
+                BarPane {
+                    pane: PaneId(1),
+                    ..pane("sh", false)
+                },
+            ],
+            help_key: None,
+            ..bar()
+        };
+        assert_eq!(
+            targets(&wide, 40),
+            [
+                (10, 12, workspace(0)),
+                (14, 21, at_pane(0)),
+                (22, 27, at_pane(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_session_is_no_target_and_moves_the_rest() {
+        let work = Bar {
+            session: Some("work".into()),
+            ..bar()
+        };
+        assert_eq!(targets(&work, 80)[0], (18, 20, workspace(0)));
+        assert_eq!(targets(&work, 28)[0], (7, 9, workspace(0)));
+    }
+
+    #[test]
+    fn the_right_end_and_past_the_bar_are_no_target() {
+        let zoomed = Bar {
+            zoomed: true,
+            ..bar()
+        };
+        for col in 52..80 {
+            assert_eq!(bar_target(&zoomed, 80, col), None, "{col}");
+        }
+        assert_eq!(bar_target(&bar(), 11, 11), None);
+    }
+
+    #[test]
+    fn hints_are_no_target() {
+        let prefix = Bar {
+            mode: BarMode::Prefix,
+            hints: Bindings::default().hints(),
+            ..bar()
+        };
+        assert_eq!(targets(&prefix, 80), []);
     }
 }

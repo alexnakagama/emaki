@@ -14,7 +14,7 @@ use keys::{Action, Keys};
 use mouse::{Kind, Mouse};
 
 use crate::layout::{PaneId, Placement, Workspace, Workspaces};
-use crate::server::render::{Bar, BarMode, BarPane, Mark, Scene, Theme};
+use crate::server::render::{Bar, BarMode, BarPane, BarTarget, Mark, Scene, Theme, bar_target};
 use crate::term::{MouseModes, Paste, Reports, Scroll, Size};
 
 /// What the user can choose about a session.
@@ -375,9 +375,16 @@ impl State {
         }
     }
 
-    /// A button went down. The left one focuses the pane under it.
+    /// A button went down. The left one focuses the pane under it, or the one
+    /// named where it is in the bar.
     fn press(&mut self, effects: &mut Vec<Effect>, mouse: Mouse, button: u8) {
         self.grab = None;
+        if button == 0
+            && let Some(target) = self.bar_under(mouse)
+        {
+            self.click_bar(effects, target);
+            return;
+        }
         let Some(at) = self.pane_under(mouse) else {
             return;
         };
@@ -403,6 +410,41 @@ impl State {
         }
     }
 
+    /// What the bar last drawn shows where the event was.
+    fn bar_under(&self, mouse: Mouse) -> Option<BarTarget> {
+        let bar = self.scene.bar.as_ref()?;
+        // The search prompt is drawn over the bar.
+        if self.scene.prompt.is_some() || mouse.row != self.scene.view.rows {
+            return None;
+        }
+        bar_target(bar, self.scene.view.cols, mouse.col)
+    }
+
+    /// Goes to what was clicked in the bar.
+    fn click_bar(&mut self, effects: &mut Vec<Effect>, target: BarTarget) {
+        match target {
+            BarTarget::Workspace(at) => {
+                if at != self.workspaces.position().0 {
+                    self.leave_history(effects);
+                    // Switching changes no pane's size.
+                    self.workspaces.switch_to(at);
+                    self.tell_focus(effects);
+                }
+            }
+            BarTarget::Pane(pane) => {
+                // A zoom hides panes the bar still names.
+                let other = self
+                    .workspaces
+                    .active()
+                    .panes()
+                    .any(|at| at.pane == pane && !at.focused);
+                if other {
+                    self.focus(effects, pane);
+                }
+            }
+        }
+    }
+
     /// Focuses `pane`, returning the one left to its live output.
     fn focus(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
         // A selection being dragged over the pane left behind ends with it: its
@@ -410,16 +452,25 @@ impl State {
         if matches!(self.grab, Some(Grab::Select { .. })) {
             self.grab = None;
         }
-        if self.keys.scrolling()
-            && let Some(old) = self.workspaces.active().focused()
-        {
-            let scroll = Scroll::Stop;
-            effects.push(Effect::Scroll { pane: old, scroll });
-            self.keys.focus_lost();
-        }
-        self.workspaces.change(|workspace| workspace.focus(pane));
+        self.leave_history(effects);
+        // Ends a zoom, which gives the pane that had it its size back.
+        self.resize(effects, |workspaces| {
+            workspaces.change(|workspace| workspace.focus(pane));
+        });
         // Before anything the program is told of the click or the wheel.
         self.tell_focus(effects);
+    }
+
+    /// Returns the focused pane to its live output, if its history is being
+    /// read, as it is about to lose the focus.
+    fn leave_history(&mut self, effects: &mut Vec<Effect>) {
+        if self.keys.scrolling()
+            && let Some(pane) = self.workspaces.active().focused()
+        {
+            let scroll = Scroll::Stop;
+            effects.push(Effect::Scroll { pane, scroll });
+            self.keys.focus_lost();
+        }
     }
 
     /// Tells the pane that lost the focus, then the one that gained it.
@@ -617,6 +668,7 @@ impl State {
             let (active, workspaces) = self.workspaces.position();
             let panes = self.workspaces.active().panes();
             let panes = panes.map(|placed| BarPane {
+                pane: placed.pane,
                 name: (self.titles.get(&placed.pane)).map_or_else(|| "shell".into(), String::clone),
                 focused: placed.focused,
                 mark: self.marks.get(&placed.pane).copied(),
@@ -2245,12 +2297,172 @@ mod tests {
         }
 
         #[test]
-        fn a_click_on_the_bar_focuses_nothing() {
+        fn a_click_on_the_word_of_the_bar_focuses_nothing() {
             let (mut state, _) = started(VIEW);
             read(&mut state, b"\x02c");
-            let click = format!("\x1b[<0;1;{}M", VIEW.rows);
-            assert_eq!(read(&mut state, click.as_bytes()), []);
+            assert_eq!(click(&mut state, 0, 0), []);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
+        }
+
+        /// A press of `button` at column `col` of the bar, both from 0.
+        fn click(state: &mut State, button: u8, col: u16) -> Vec<Effect> {
+            let report = format!("\x1b[<{button};{};{}M", col + 1, VIEW.rows);
+            read(state, report.as_bytes())
+        }
+
+        /// Two panes, the second focused. The bar reads
+        /// `Workspace  1 │ 1 shell  2 shell `.
+        fn two() -> State {
+            let (mut state, _) = started(VIEW);
+            read(&mut state, b"\x02s");
+            state
+        }
+
+        /// The first column of the first pane's name in [`two`]'s bar.
+        const FIRST: u16 = 14;
+
+        fn focused(state: &State) -> Option<PaneId> {
+            state.workspaces.active().focused()
+        }
+
+        #[test]
+        fn a_click_on_a_pane_in_the_bar_focuses_it() {
+            for col in [FIRST, 22] {
+                let mut state = two();
+                let effects = click(&mut state, 0, col);
+                assert_eq!(effects, [Effect::Draw(state.scene.clone())], "{col}");
+                assert_eq!(focused(&state), Some(PaneId(0)), "{col}");
+                assert!(state.grab.is_none());
+            }
+            // The divider, the focused pane and past the last one.
+            for col in [13, 23, 31, 32] {
+                let mut state = two();
+                assert_eq!(click(&mut state, 0, col), [], "{col}");
+                assert_eq!(focused(&state), Some(PaneId(1)), "{col}");
+            }
+        }
+
+        #[test]
+        fn a_click_in_the_bar_on_a_pane_a_zoom_hides_ends_the_zoom() {
+            let mut state = two();
+            read(&mut state, b"\x02z");
+            assert_eq!(click(&mut state, 0, 23), []);
+            assert!(state.workspaces.active().is_zoomed());
+
+            update(&mut state, Event::HostFocus(true));
+            let effects = click(&mut state, 0, FIRST);
+            let size = Size {
+                cols: 39,
+                rows: ROWS,
+            };
+            let resize = Effect::Resize {
+                pane: PaneId(1),
+                size,
+            };
+            let lost = Effect::Focus {
+                pane: PaneId(1),
+                focused: false,
+            };
+            let gained = Effect::Focus {
+                pane: PaneId(0),
+                focused: true,
+            };
+            let draw = Effect::Draw(state.scene.clone());
+            assert_eq!(effects, [resize, lost, gained, draw]);
+            assert!(!state.workspaces.active().is_zoomed());
+        }
+
+        #[test]
+        fn a_click_in_the_bar_leaves_the_history_being_read() {
+            let mut state = two();
+            read(&mut state, b"\x02[");
+            let effects = click(&mut state, 0, FIRST);
+            let stop = Effect::Scroll {
+                pane: PaneId(1),
+                scroll: Scroll::Stop,
+            };
+            assert_eq!(effects, [stop, Effect::Draw(state.scene.clone())]);
+            assert_eq!(focused(&state), Some(PaneId(0)));
+            assert!(!state.keys.scrolling());
+        }
+
+        #[test]
+        fn a_click_in_the_bar_does_nothing_over_the_hints_or_the_prompt() {
+            for input in [&b"\x02"[..], b"\x02[/"] {
+                let mut state = two();
+                read(&mut state, input);
+                let effects = click(&mut state, 0, FIRST);
+                assert!(matches!(effects[..], [] | [Effect::Draw(_)]), "{effects:?}");
+                assert_eq!(focused(&state), Some(PaneId(1)), "{input:?}");
+            }
+        }
+
+        #[test]
+        fn only_the_left_button_acts_on_the_bar() {
+            for button in [1, 2, 64, 65] {
+                let mut state = two();
+                assert_eq!(click(&mut state, button, FIRST), [], "{button}");
+                assert_eq!(focused(&state), Some(PaneId(1)), "{button}");
+            }
+        }
+
+        /// Two workspaces of one pane each, the second active. The bar reads
+        /// `Workspace  1  2 `.
+        fn two_workspaces() -> State {
+            let (mut state, _) = started(VIEW);
+            read(&mut state, b"\x02J");
+            read(&mut state, b"\x02c");
+            state
+        }
+
+        fn active(state: &State) -> usize {
+            state.workspaces.position().0
+        }
+
+        #[test]
+        fn a_click_on_a_workspace_in_the_bar_switches_to_it() {
+            for col in [10, 12] {
+                let mut state = two_workspaces();
+                update(&mut state, Event::HostFocus(true));
+                let effects = click(&mut state, 0, col);
+                let lost = Effect::Focus {
+                    pane: PaneId(1),
+                    focused: false,
+                };
+                let gained = Effect::Focus {
+                    pane: PaneId(0),
+                    focused: true,
+                };
+                // No pane changes size.
+                let watch = Effect::Watch(PaneId(1));
+                let draw = Effect::Draw(state.scene.clone());
+                assert_eq!(effects, [lost, gained, watch, draw], "{col}");
+                assert_eq!(active(&state), 0, "{col}");
+            }
+        }
+
+        #[test]
+        fn a_click_on_a_workspace_leaves_the_history_being_read() {
+            let mut state = two_workspaces();
+            read(&mut state, b"\x02[");
+            let effects = click(&mut state, 0, 10);
+            let stop = Effect::Scroll {
+                pane: PaneId(1),
+                scroll: Scroll::Stop,
+            };
+            let watch = Effect::Watch(PaneId(1));
+            let draw = Effect::Draw(state.scene.clone());
+            assert_eq!(effects, [stop, watch, draw]);
+            assert!(!state.keys.scrolling());
+        }
+
+        #[test]
+        fn a_click_on_the_active_workspace_changes_nothing() {
+            let mut state = two_workspaces();
+            read(&mut state, b"\x02[");
+            assert_eq!(click(&mut state, 0, 13), []);
+            assert_eq!(active(&state), 1);
+            assert!(state.keys.scrolling());
         }
     }
 }

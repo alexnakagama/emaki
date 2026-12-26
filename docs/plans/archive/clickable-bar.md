@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Clickable status bar
 **Goal:** A left click on a workspace or pane in the status bar goes to it.
 **ADR:** builds on [0019](../../decisions/0019-mouse.md), [0020](../../decisions/0020-visible-ui.md), [0025](../../decisions/0025-theme.md); new 0039 at the end
