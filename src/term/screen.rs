@@ -473,6 +473,19 @@ mod tests {
     }
 
     #[test]
+    fn underline_colors() {
+        let (mut screen, _rx) = screen(10, 1);
+        feed(&screen, "\x1b[4;58;5;200ma\x1b[58:2::1:2:3mb\x1b[59mc");
+        let got = snapshot(&mut screen);
+        let colors: Vec<_> = got.cells[..3]
+            .iter()
+            .map(|cell| cell.attrs.underline_color)
+            .collect();
+        let want = [Color::Indexed(200), Color::Rgb(1, 2, 3), Color::Default];
+        assert_eq!(colors, want);
+    }
+
+    #[test]
     fn hyperlinks() {
         let (mut screen, _rx) = screen(10, 1);
         feed(

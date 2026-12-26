@@ -269,6 +269,8 @@ pub struct Attrs {
     pub hidden: bool,
     pub strikeout: bool,
     pub underline: Option<Underline>,
+    /// `Default` is the colour of the text. Unset without an underline.
+    pub underline_color: Color,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

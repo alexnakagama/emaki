@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use emaki::protocol::{ClientMsg, SOCKET};
 use emaki::term::{
-    ColourId, Colours, CursorShape, CursorStyle, Modes, MouseModes, PaneEvent, PaneInput,
-    PaneOptions, PaneScreen, Reports, Rgb, Screen, Size, Snapshot, spawn,
+    Color, ColourId, Colours, CursorShape, CursorStyle, Modes, MouseModes, PaneEvent, PaneInput,
+    PaneOptions, PaneScreen, Reports, Rgb, Screen, Size, Snapshot, Underline, spawn,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -407,6 +407,37 @@ fn a_link_of_a_pane_reaches_the_host() {
         assert!(
             Instant::now() < deadline,
             "no link on screen:\n{}",
+            host.text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
+}
+
+#[test]
+fn an_underline_colour_of_a_pane_reaches_the_host() {
+    let runtime = Runtime::new("underline");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in(concat!(
+        r"printf '\033[4:3;58:2::1:2:3mwavy\033[0m\n'",
+        "\r",
+    ));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let mut snapshot = Snapshot::default();
+        host.screen.snapshot(&mut snapshot);
+        let coloured = snapshot.cells.iter().filter(|cell| {
+            cell.attrs.underline == Some(Underline::Curly)
+                && cell.attrs.underline_color == Color::Rgb(1, 2, 3)
+        });
+        if coloured.map(|cell| cell.ch).collect::<String>() == "wavy" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no coloured underline on screen:\n{}",
             host.text()
         );
         thread::sleep(Duration::from_millis(10));

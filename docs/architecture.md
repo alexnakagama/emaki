@@ -168,8 +168,8 @@ that must not block. `Mouse` carries what the program wants of the mouse, when t
 `PaneInput` is also told the host terminal's colours, with which the pane answers its program's
 colour queries, holding those asked too early for up to a second
 ([ADR 0032](decisions/0032-colour-queries.md)).
-Not supported yet: reading the clipboard, underline
-colour, palette changes and replies to pixel-size queries.
+Not supported yet: reading the clipboard, palette
+changes and replies to pixel-size queries.
 
 ## Core
 
@@ -226,7 +226,8 @@ Composing and diffing in `server::render` are pure
   program asked for ([ADR 0031](decisions/0031-cursor-shape.md)), and whether the host should
   report the mouse ([ADR 0019](decisions/0019-mouse.md)). Cells keep their links, which it
   sends as OSC 8 and closes before the update ends
-  ([ADR 0033](decisions/0033-hyperlinks.md)).
+  ([ADR 0033](decisions/0033-hyperlinks.md)). An underline's colour is part of the style, sent
+  in the colon form of SGR 58 ([ADR 0034](decisions/0034-underline-colour.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
 and composes one frame, which it crops or pads to each client's terminal and diffs against

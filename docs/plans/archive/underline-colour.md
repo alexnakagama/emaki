@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Underline colour (SGR 58/59)
 **Goal:** The underline colour a program in a pane sets reaches every client's terminal, so an editor's diagnostics keep their coloured underlines.
 **ADR:** to write, `docs/decisions/0034-underline-colour.md`. Extends [ADR 0008](../../decisions/0008-render-frames.md).

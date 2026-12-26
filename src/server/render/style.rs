@@ -27,6 +27,7 @@ pub(super) fn write_style(out: &mut Vec<u8>, fg: Color, bg: Color, attrs: Attrs)
             Underline::Dotted => b";4:4",
             Underline::Dashed => b";4:5",
         });
+        write_underline_color(out, attrs.underline_color);
     }
     write_color(out, fg, 30);
     write_color(out, bg, 40);
@@ -42,6 +43,16 @@ fn write_color(out: &mut Vec<u8>, color: Color, base: u8) {
         Color::Indexed(index @ 8..16) => write!(out, ";{}", base + 60 + index - 8),
         Color::Indexed(index) => write!(out, ";{};5;{index}", base + 8),
         Color::Rgb(r, g, b) => write!(out, ";{};2;{r};{g};{b}", base + 8),
+    };
+}
+
+/// Uses colons, so a host that does not know 58 skips the whole parameter.
+fn write_underline_color(out: &mut Vec<u8>, color: Color) {
+    // Writing to a `Vec` cannot fail.
+    let _ = match color {
+        Color::Default => Ok(()),
+        Color::Indexed(index) => write!(out, ";58:5:{index}"),
+        Color::Rgb(r, g, b) => write!(out, ";58:2::{r}:{g}:{b}"),
     };
 }
 
@@ -87,9 +98,33 @@ mod tests {
             hidden: true,
             strikeout: true,
             underline: Some(Underline::Single),
+            underline_color: Color::Default,
         };
         let got = style(Color::Default, Color::Default, all);
         assert_eq!(got, "\x1b[0;1;2;3;7;8;9;4m");
+    }
+
+    #[test]
+    fn underline_colors() {
+        for (underline, underline_color, codes) in [
+            (Some(Underline::Curly), Color::Indexed(1), ";4:3;58:5:1"),
+            (Some(Underline::Single), Color::Indexed(200), ";4;58:5:200"),
+            (
+                Some(Underline::Single),
+                Color::Rgb(1, 2, 3),
+                ";4;58:2::1:2:3",
+            ),
+            (Some(Underline::Single), Color::Default, ";4"),
+            (None, Color::Indexed(1), ""),
+        ] {
+            let attrs = Attrs {
+                underline,
+                underline_color,
+                ..Attrs::default()
+            };
+            let got = style(Color::Default, Color::Default, attrs);
+            assert_eq!(got, format!("\x1b[0{codes}m"));
+        }
     }
 
     #[test]

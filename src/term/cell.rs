@@ -25,7 +25,7 @@ pub(super) fn convert(cell: &GridCell) -> Cell {
             .map(Box::from),
         fg: color(cell.fg),
         bg: color(cell.bg),
-        attrs: attrs(flags),
+        attrs: attrs(cell),
         width,
         link: cell.hyperlink().map(Link::from_backend),
     }
@@ -66,7 +66,8 @@ fn named(name: NamedColor) -> Color {
     Color::Indexed(index)
 }
 
-fn attrs(flags: Flags) -> Attrs {
+fn attrs(cell: &GridCell) -> Attrs {
+    let flags = cell.flags;
     let underline = [
         (Flags::UNDERLINE, Underline::Single),
         (Flags::DOUBLE_UNDERLINE, Underline::Double),
@@ -84,6 +85,10 @@ fn attrs(flags: Flags) -> Attrs {
         hidden: flags.contains(Flags::HIDDEN),
         strikeout: flags.contains(Flags::STRIKEOUT),
         underline,
+        // Invisible without an underline, so it would only cost redraws.
+        underline_color: underline
+            .and(cell.underline_color())
+            .map_or(Color::Default, color),
     }
 }
 
@@ -121,7 +126,8 @@ mod tests {
 
     #[test]
     fn attributes() {
-        let got = attrs(Flags::DIM_BOLD | Flags::UNDERCURL | Flags::STRIKEOUT);
+        let flags = Flags::DIM_BOLD | Flags::UNDERCURL | Flags::STRIKEOUT;
+        let got = attrs(&grid_cell('x', flags));
         let want = Attrs {
             bold: true,
             dim: true,
@@ -130,6 +136,19 @@ mod tests {
             ..Attrs::default()
         };
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn underline_colors() {
+        let underlined = |flags, color| {
+            let mut cell = grid_cell('x', flags);
+            cell.set_underline_color(color);
+            attrs(&cell).underline_color
+        };
+        let red = Some(GridColor::Indexed(1));
+        assert_eq!(underlined(Flags::UNDERCURL, red), Color::Indexed(1));
+        assert_eq!(underlined(Flags::UNDERCURL, None), Color::Default);
+        assert_eq!(underlined(Flags::empty(), red), Color::Default);
     }
 
     #[test]
