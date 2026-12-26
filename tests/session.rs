@@ -545,3 +545,19 @@ fn zoom_fills_the_screen_with_one_pane_and_gives_the_split_back() {
     host.wait_for("left-42");
     host.wait_until_gone("ZOOM");
 }
+
+#[test]
+fn a_workspace_out_of_sight_is_marked_until_it_is_shown() {
+    let runtime = Runtime::new("marks");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    // A bell outranks the prompt that is printed after it.
+    for (command, mark) in [("printf '\\a'", "1!"), ("echo", "1*")] {
+        host.type_in(&format!("sleep 1; {command}\r"));
+        host.wait_for(&format!("sleep 1; {command}"));
+        host.type_in("\x02J");
+        host.wait_for(mark);
+        host.type_in("\x02K");
+        host.wait_until_gone(mark);
+    }
+}

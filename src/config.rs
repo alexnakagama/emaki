@@ -131,6 +131,8 @@ fn parse(text: &str) -> Result<Config, String> {
             animation: file
                 .animation
                 .map_or(defaults.settings.animation, |time| time.0),
+            bell: file.bell.unwrap_or(defaults.settings.bell),
+            activity: file.activity.unwrap_or(defaults.settings.activity),
             // Not the file's to choose: the server is started with it.
             session: None,
         },
@@ -153,6 +155,7 @@ fn theme(accent: Option<ThemeColor>, table: ThemeTable, defaults: Theme) -> Resu
         separator: pick(table.separator, defaults.separator),
         muted: pick(table.muted, defaults.muted),
         bar_text: pick(table.bar_text, defaults.bar_text),
+        alert: pick(table.alert, defaults.alert),
         bar_background: pick(table.bar_background, defaults.bar_background),
     })
 }
@@ -180,6 +183,8 @@ struct File {
     accent: Option<ThemeColor>,
     status_bar: Option<bool>,
     animation: Option<Animation>,
+    bell: Option<bool>,
+    activity: Option<bool>,
     #[serde(default)]
     theme: ThemeTable,
     #[serde(default)]
@@ -194,6 +199,7 @@ struct ThemeTable {
     separator: Option<ThemeColor>,
     muted: Option<ThemeColor>,
     bar_text: Option<ThemeColor>,
+    alert: Option<ThemeColor>,
     bar_background: Option<ThemeColor>,
     match_text: Option<ThemeColor>,
     match_background: Option<ThemeColor>,
@@ -342,6 +348,8 @@ mod tests {
             accent = "bright-blue"
             status-bar = false
             animation = 0
+            bell = false
+            activity = false
             [keys]
             n = "open"
             c = "none"
@@ -364,6 +372,8 @@ mod tests {
             },
             status_bar: false,
             animation: Duration::ZERO,
+            bell: false,
+            activity: false,
             session: None,
         };
         assert_eq!(config.settings, expected);
@@ -408,6 +418,7 @@ mod tests {
             muted = "bright-black"
             bar-text = "default"
             bar-background = "blue"
+            alert = "bright-red"
             "##,
         )
         .unwrap();
@@ -418,6 +429,7 @@ mod tests {
             muted: Color::Indexed(8),
             bar_text: Color::Default,
             bar_background: Color::Indexed(4),
+            alert: Color::Indexed(9),
         };
         assert_eq!(config.settings.theme, expected);
     }

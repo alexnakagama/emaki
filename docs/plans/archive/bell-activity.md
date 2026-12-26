@@ -1,3 +1,5 @@
+Status: done 2026-12-25
+
 # Bells and activity marks
 **Goal:** the bar marks panes and workspaces that rang the bell or printed output while out of sight, and a bell reaches the host terminal.
 **ADR:** new 0029 (task 8); amends [0020](../../decisions/0020-visible-ui.md), which says bells are dropped.

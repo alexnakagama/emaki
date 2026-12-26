@@ -29,6 +29,12 @@ impl Workspaces {
         &self.list[self.active]
     }
 
+    /// Every workspace from the top one down, the empty one at the bottom
+    /// included.
+    pub fn iter(&self) -> impl Iterator<Item = &Workspace> {
+        self.list.iter()
+    }
+
     /// The active workspace's index and how many there are. The empty one at
     /// the bottom counts only while it is active.
     pub fn position(&self) -> (usize, usize) {
@@ -190,6 +196,16 @@ mod tests {
         open(&mut workspaces, A);
         assert!(!workspaces.is_empty());
         assert_eq!(state(&workspaces), (vec![vec![A], vec![]], 0));
+    }
+
+    #[test]
+    fn workspaces_are_yielded_from_the_top() {
+        let workspaces = two();
+        let panes: Vec<Vec<PaneId>> = workspaces
+            .iter()
+            .map(|ws| ws.panes().map(|p| p.pane).collect())
+            .collect();
+        assert_eq!(panes, [vec![A], vec![B], vec![]]);
     }
 
     #[test]

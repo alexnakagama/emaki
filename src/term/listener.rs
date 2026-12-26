@@ -18,6 +18,10 @@ pub(super) struct Listener {
     on_event: OnEvent,
     /// Set from a `Dirty` until the next snapshot, so a flood queues only one.
     dirty: Arc<AtomicBool>,
+    /// Set from a `Bell` until the owner has heard it, so a flood queues only one.
+    rung: Arc<AtomicBool>,
+    /// Set while the owner waits to be told of output.
+    watched: Arc<AtomicBool>,
     /// Whether the program asked for bracketed paste, as of the last snapshot.
     bracketed: Arc<AtomicBool>,
     /// Empty until the event loop exists, which needs the listener first.
@@ -29,6 +33,8 @@ impl Listener {
         Self {
             on_event,
             dirty: Arc::default(),
+            rung: Arc::default(),
+            watched: Arc::default(),
             bracketed: Arc::default(),
             sender: Arc::default(),
         }
@@ -37,6 +43,16 @@ impl Listener {
     /// The flag to clear before reading the screen.
     pub(super) fn dirty(&self) -> Arc<AtomicBool> {
         self.dirty.clone()
+    }
+
+    /// The flag to clear once a bell is handled.
+    pub(super) fn rung(&self) -> Arc<AtomicBool> {
+        self.rung.clone()
+    }
+
+    /// The flag to set to hear of the next output.
+    pub(super) fn watched(&self) -> Arc<AtomicBool> {
+        self.watched.clone()
     }
 
     /// The flag a snapshot refreshes and a paste reads.
@@ -63,10 +79,18 @@ impl EventListener for Listener {
                 if !self.dirty.swap(true, Ordering::AcqRel) {
                     (self.on_event)(PaneEvent::Dirty);
                 }
+                // Not under `dirty`, which stays set until a snapshot is taken.
+                if self.watched.swap(false, Ordering::AcqRel) {
+                    (self.on_event)(PaneEvent::Activity);
+                }
             }
             Event::Title(title) => (self.on_event)(PaneEvent::Title(Some(title))),
             Event::ResetTitle => (self.on_event)(PaneEvent::Title(None)),
-            Event::Bell => (self.on_event)(PaneEvent::Bell),
+            Event::Bell => {
+                if !self.rung.swap(true, Ordering::AcqRel) {
+                    (self.on_event)(PaneEvent::Bell);
+                }
+            }
             // The primary selection is not forwarded.
             Event::ClipboardStore(ClipboardType::Clipboard, text) => {
                 (self.on_event)(PaneEvent::Copy(text));
@@ -105,6 +129,30 @@ mod tests {
         listener.dirty().store(false, Ordering::Release);
         listener.send_event(Event::Wakeup);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [PaneEvent::Dirty]);
+    }
+
+    #[test]
+    fn a_bell_is_sent_once_until_heard() {
+        let (listener, rx) = listener();
+        listener.send_event(Event::Bell);
+        listener.clone().send_event(Event::Bell);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [PaneEvent::Bell]);
+
+        listener.rung().store(false, Ordering::Release);
+        listener.send_event(Event::Bell);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [PaneEvent::Bell]);
+    }
+
+    #[test]
+    fn activity_is_sent_once_per_watch_even_while_dirty() {
+        let (listener, rx) = listener();
+        listener.send_event(Event::Wakeup);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [PaneEvent::Dirty]);
+
+        listener.watched().store(true, Ordering::Release);
+        listener.send_event(Event::Wakeup);
+        listener.clone().send_event(Event::Wakeup);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [PaneEvent::Activity]);
     }
 
     #[test]

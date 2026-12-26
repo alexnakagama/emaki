@@ -42,6 +42,8 @@ pub(in crate::server) enum RenderMsg {
     Dirty(PaneId),
     /// Text for the client's clipboard.
     Copy(String),
+    /// A pane rang, for the client's terminal to ring too.
+    Bell,
     Scene(Box<Scene>),
     Attach(ClientId, Sender<ToClient>),
     Detach(ClientId),
@@ -56,6 +58,8 @@ struct Worker {
     client: Option<(ClientId, Sender<ToClient>)>,
     /// Goes out with the next frame.
     copied: Option<String>,
+    /// Whether a bell goes out with the next frame.
+    rung: bool,
 }
 
 impl Worker {
@@ -93,6 +97,12 @@ impl Worker {
                     self.pacer.request();
                 }
             }
+            RenderMsg::Bell => {
+                if self.client.is_some() {
+                    self.rung = true;
+                    self.pacer.request();
+                }
+            }
             RenderMsg::Scene(scene) => {
                 self.painter.set_scene(*scene);
                 self.pacer.request();
@@ -101,6 +111,7 @@ impl Worker {
                 self.let_go(ToClient::Detached);
                 self.client = Some((id, sender));
                 self.copied = None;
+                self.rung = false;
                 self.painter.forget_frame();
                 self.pacer.reset();
                 self.pacer.request();
@@ -147,6 +158,9 @@ impl Worker {
             // OSC 52: set the clipboard of the client's terminal.
             bytes.extend_from_slice(b"\x1b]52;c;");
             bytes.extend_from_slice(STANDARD.encode(text).as_bytes());
+            bytes.push(b'\x07');
+        }
+        if std::mem::take(&mut self.rung) {
             bytes.push(b'\x07');
         }
         let sent = !bytes.is_empty();
@@ -412,6 +426,45 @@ mod tests {
         assert_eq!(client.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
         rig.send(RenderMsg::Copy("a".repeat(MAX_COPY)));
         assert!(frame(&client).starts_with("\x1b]52;c;"));
+    }
+
+    #[test]
+    fn a_bell_is_sent_once() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.send(RenderMsg::Bell);
+        assert_eq!(frame(&client), "\x07");
+
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.show('b');
+        assert!(!frame(&client).contains('\x07'));
+    }
+
+    #[test]
+    fn bells_wait_for_the_ack_and_make_one() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Bell);
+        rig.send(RenderMsg::Bell);
+        assert_eq!(client.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+
+        rig.show('b');
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        let next = frame(&client);
+        // After what was painted.
+        assert!(next.contains("bbbbbbbbb") && next.ends_with('\x07'));
+        assert_eq!(next.matches('\x07').count(), 1);
+    }
+
+    #[test]
+    fn a_bell_without_a_client_is_dropped() {
+        let rig = Rig::new();
+        rig.send(RenderMsg::Bell);
+        let client = rig.attach(1);
+        assert!(!frame(&client).contains('\x07'));
     }
 
     #[test]

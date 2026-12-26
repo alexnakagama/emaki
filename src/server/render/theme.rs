@@ -12,6 +12,8 @@ pub struct Theme {
     /// Inactive names in the status bar.
     pub muted: Color,
     pub bar_text: Color,
+    /// A pane or workspace that rang the bell, in the status bar.
+    pub alert: Color,
     pub bar_background: Color,
 }
 
@@ -24,6 +26,7 @@ impl Default for Theme {
             separator: Color::Indexed(8),
             muted: Color::Indexed(8),
             bar_text: Color::Default,
+            alert: Color::Indexed(3),
             bar_background: Color::Default,
         }
     }

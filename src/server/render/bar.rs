@@ -3,7 +3,7 @@
 
 use unicode_width::UnicodeWidthChar;
 
-use super::{Bar, BarMode, Frame, Theme};
+use super::{Bar, BarMode, Frame, Mark, Theme};
 use crate::server::core::KeyHint;
 use crate::term::{Cell, CellWidth, Color};
 
@@ -107,12 +107,20 @@ fn badge(text: &str, theme: &Theme) -> Span {
     }
 }
 
-/// A workspace or pane, filled if it is the active one.
-fn item(text: &str, active: bool, theme: &Theme) -> Span {
+/// A workspace or pane, filled if it is the active one. Its mark follows its
+/// number, and colours it unless it is filled.
+fn item(number: usize, mark: Option<Mark>, name: &str, active: bool, theme: &Theme) -> Span {
+    let (sign, fg) = match mark {
+        None => ("", theme.muted),
+        Some(Mark::Activity) => ("*", theme.bar_text),
+        Some(Mark::Bell) => ("!", theme.alert),
+    };
+    let space = if name.is_empty() { "" } else { " " };
+    let text = format!("{number}{sign}{space}{name}");
     if active {
-        badge(text, theme)
+        badge(&text, theme)
     } else {
-        colored(&format!(" {text} "), theme.muted)
+        colored(&format!(" {text} "), fg)
     }
 }
 
@@ -153,9 +161,8 @@ fn workspaces(bar: &Bar, word: bool, theme: &Theme) -> Vec<Span> {
     if word {
         spans.push(plain("Workspace "));
     }
-    for index in 0..bar.workspaces {
-        let number = (index + 1).to_string();
-        spans.push(item(&number, index == bar.active, theme));
+    for (index, &mark) in bar.workspaces.iter().enumerate() {
+        spans.push(item(index + 1, mark, "", index == bar.active, theme));
     }
     spans
 }
@@ -169,15 +176,12 @@ fn panes(bar: &Bar, names: Names, theme: &Theme) -> Vec<Span> {
     };
     let mut spans = Vec::new();
     for (index, pane) in bar.panes.iter().enumerate() {
-        let mut label = (index + 1).to_string();
-        if let Some(limit) = limit {
-            label.push(' ');
-            label.push_str(&cut(&pane.name, limit));
-        }
+        let name = limit.map(|limit| cut(&pane.name, limit));
+        let name = name.unwrap_or_default();
         if index == 0 {
             spans.push(colored(DIVIDER, theme.separator));
         }
-        spans.push(item(&label, pane.focused, theme));
+        spans.push(item(index + 1, pane.mark, &name, pane.focused, theme));
     }
     spans
 }
@@ -317,6 +321,7 @@ mod tests {
         BarPane {
             name: name.into(),
             focused,
+            mark: None,
         }
     }
 
@@ -324,7 +329,7 @@ mod tests {
     fn bar() -> Bar {
         Bar {
             session: None,
-            workspaces: 2,
+            workspaces: vec![None; 2],
             active: 0,
             panes: vec![
                 pane("sh", false),
@@ -385,6 +390,45 @@ mod tests {
         assert_eq!(coloured(&frame, theme().on_accent), filled(&frame));
         assert_eq!(coloured(&frame, MUTED), " 2  1 sh  2 nvim  4 top ");
         assert_eq!(coloured(&frame, SEPARATOR), "│");
+    }
+
+    #[test]
+    fn marks_follow_the_numbers_in_every_narrow_form() {
+        let mut marked = Bar {
+            workspaces: vec![None, Some(Mark::Bell), Some(Mark::Activity)],
+            ..bar()
+        };
+        marked.panes[0].mark = Some(Mark::Activity);
+        marked.panes[1].mark = Some(Mark::Bell);
+        assert_eq!(
+            text(&marked, 80).trim_end(),
+            "Workspace  1  2!  3* │ 1* sh  2! nvim  3 cargo test  4 top         ctrl-b ? help"
+        );
+        let numbered = text(&marked, 60);
+        assert!(numbered.starts_with("Workspace  1  2!  3* │ 1*  2!  3  4 "));
+        assert!(text(&marked, 30).starts_with(" 1  2!  3* "));
+
+        let theme = Theme {
+            bar_text: Color::Indexed(1),
+            alert: Color::Indexed(4),
+            ..theme()
+        };
+        let frame = draw_in(&theme, &marked, 80);
+        assert_eq!(coloured(&frame, theme.alert), " 2!  2! nvim ");
+        assert!(coloured(&frame, MUTED).contains(" 4 top "));
+        assert!(!coloured(&frame, MUTED).contains('*'));
+    }
+
+    #[test]
+    fn an_active_item_keeps_its_mark_and_its_badge() {
+        let mut marked = Bar {
+            workspaces: vec![Some(Mark::Bell)],
+            ..bar()
+        };
+        marked.panes[2].mark = Some(Mark::Activity);
+        let frame = draw(&marked, 80);
+        assert_eq!(filled(&frame), " 1!  3* cargo test ");
+        assert_eq!(coloured(&frame, theme().on_accent), filled(&frame));
     }
 
     #[test]
@@ -507,7 +551,7 @@ mod tests {
         assert_eq!(cut("abe\u{301}fg", 4), "abe\u{301}…");
 
         let long = Bar {
-            workspaces: 1,
+            workspaces: vec![None],
             panes: vec![pane(&"x".repeat(30), true)],
             help_key: None,
             ..bar()
@@ -589,7 +633,7 @@ mod tests {
     #[test]
     fn wide_and_combining_characters_take_their_cells() {
         let wide = Bar {
-            workspaces: 1,
+            workspaces: vec![None],
             panes: vec![pane("漢e\u{301}", true)],
             help_key: None,
             ..bar()

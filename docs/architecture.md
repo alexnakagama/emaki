@@ -82,6 +82,8 @@ resize-step = 10            # cells, 1 to 255; default 5
 mouse = false               # default true
 status-bar = false          # default true
 animation = 150             # ms a workspace switch slides, 0 to 1000; 0 jumps
+bell = false                # ring your terminal when a pane does; default true
+activity = false            # mark output out of sight; default true
 
 [keys]                      # merged over the default keys
 n = "open"
@@ -96,6 +98,7 @@ on-accent = "black"         # text on the accent
 separator = "bright-black"  # lines between panes, and the bar's divider
 muted = "bright-black"      # inactive names in the bar
 bar-text = "default"
+alert = "yellow"            # a pane that rang the bell, in the bar
 bar-background = "default"
 match-text = "black"        # a search match
 match-background = "yellow"
@@ -155,8 +158,11 @@ Rules:
 process id without locking. A new pane starts there when the pane was focused
 ([ADR 0022](decisions/0022-pane-directory.md)).
 
-Pane events (`Dirty`, `Title`, `Bell`, `Copy`, `Mouse`, `Exited`) go to a callback that must
-not block. `Mouse` carries what the program wants of the mouse, when that changes.
+Pane events (`Dirty`, `Title`, `Bell`, `Activity`, `Copy`, `Mouse`, `Exited`) go to a callback
+that must not block. `Mouse` carries what the program wants of the mouse, when that changes.
+`Bell` is sent once until `PaneInput` is told it was heard, and `Activity` once for each time
+`PaneInput` asks to watch for output; neither call locks
+([ADR 0029](decisions/0029-bell-and-activity.md)).
 Not supported yet: reading the clipboard, hyperlinks, underline
 colour, palette changes and replies to colour or pixel-size queries.
 
@@ -165,8 +171,13 @@ colour, palette changes and replies to colour or pixel-size queries.
 `server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
 
 - Events are client input, a client attaching, a new view size, a pane's exit, a change
-  of its mouse modes and of its title. Mouse reports arrive in the input.
-- Effects spawn, write to, paste into, resize, scroll and close panes, draw a `Scene`, detach and exit.
+  of its mouse modes and of its title, its bell and its output while watched. Mouse reports
+  arrive in the input.
+- Effects spawn, write to, paste into, resize, scroll, watch and close panes, ring the bell,
+  draw a `Scene`, detach and exit.
+- The state keeps a mark for each pane that rang or printed out of sight, clears it once the
+  pane is seen, and watches panes as they leave the screen. The bar's data carries the marks
+  ([ADR 0029](decisions/0029-bell-and-activity.md)).
 - The state holds a `layout::Workspaces`. Only the active workspace is drawn, and the
   session exits when none has a pane.
 - With a status bar, panes are laid out in one row less than the view. The scene carries
@@ -190,7 +201,9 @@ Composing and diffing in `server::render` are pure
   scrolled pane. It dims the panes without the focus, then draws the hint of an empty
   workspace and the help over the panes, and the status bar in a row below it
   ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the panes, and after the prefix
-  holds key hints instead ([ADR 0021](decisions/0021-readable-ui.md)). It joins the lines
+  holds key hints instead ([ADR 0021](decisions/0021-readable-ui.md)). It marks the panes and
+  workspaces that rang or printed out of sight
+  ([ADR 0029](decisions/0029-bell-and-activity.md)). It joins the lines
   where they meet, fills the bar's active items and colours all of this from the theme
   ([ADR 0025](decisions/0025-theme.md)).
 - `diff` turns the previous and next frame into the bytes for the host terminal. A frame
@@ -202,7 +215,8 @@ The render thread owns the panes' screens, copies the ones that are in view and 
 and sends the client its frames. When the workspace changes, it slides the pane area up or
 down, leaving the bar, help and prompt still
 ([ADR 0027](decisions/0027-workspace-slide.md)). Copied text goes out with the next frame,
-as OSC 52 ([ADR 0017](decisions/0017-select-and-copy.md)). The next frame waits for the
+as OSC 52 ([ADR 0017](decisions/0017-select-and-copy.md)), and so does a bell
+([ADR 0029](decisions/0029-bell-and-activity.md)). The next frame waits for the
 client's ack ([ADR 0010](decisions/0010-server-runtime.md)).
 
 ## Modules

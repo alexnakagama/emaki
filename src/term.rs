@@ -31,7 +31,10 @@ pub enum PaneEvent {
     Dirty,
     /// The program set the title, or reset it with `None`.
     Title(Option<String>),
+    /// The bell rang. Sent once until [`PaneInput::heard`].
     Bell,
+    /// The pane printed something after [`PaneInput::watch`]. Sent once per call.
+    Activity,
     /// Text to put on the clipboard.
     Copy(String),
     /// What the program wants of the mouse changed since the last snapshot.

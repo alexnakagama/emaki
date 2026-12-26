@@ -51,8 +51,8 @@ pub struct Scene {
 pub struct Bar {
     /// The session's name, listed first, or `None` to leave it out.
     pub session: Option<String>,
-    /// How many workspaces are listed.
-    pub workspaces: usize,
+    /// The workspaces listed, top to bottom, by what each is marked with.
+    pub workspaces: Vec<Option<Mark>>,
     /// The index of the one shown, from 0.
     pub active: usize,
     /// Its panes, in the order of the layout.
@@ -72,6 +72,14 @@ pub struct BarPane {
     /// Its title, without control characters, or `shell`.
     pub name: String,
     pub focused: bool,
+    pub mark: Option<Mark>,
+}
+
+/// What happened in a pane while it was out of sight. A bell outranks activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mark {
+    Activity,
+    Bell,
 }
 
 /// How the next key is read.

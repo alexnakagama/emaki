@@ -5,7 +5,7 @@ mod bindings;
 mod keys;
 mod mouse;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint};
@@ -13,7 +13,7 @@ use keys::{Action, Keys};
 use mouse::{Kind, Mouse};
 
 use crate::layout::{PaneId, Placement, Workspace, Workspaces};
-use crate::server::render::{Bar, BarMode, BarPane, Scene, Theme};
+use crate::server::render::{Bar, BarMode, BarPane, Mark, Scene, Theme};
 use crate::term::{MouseModes, Paste, Reports, Scroll, Size};
 
 /// What the user can choose about a session.
@@ -30,6 +30,10 @@ pub struct Settings {
     pub status_bar: bool,
     /// How long switching workspaces slides. Zero jumps.
     pub animation: Duration,
+    /// Whether a pane's bell rings the client's terminal.
+    pub bell: bool,
+    /// Whether output out of sight is marked in the bar.
+    pub activity: bool,
     /// The session's name, shown in the bar. `None` for the default one.
     pub session: Option<String>,
 }
@@ -43,6 +47,8 @@ impl Default for Settings {
             theme: Theme::default(),
             status_bar: true,
             animation: Duration::from_millis(150),
+            bell: true,
+            activity: true,
             session: None,
         }
     }
@@ -63,6 +69,10 @@ pub enum Event {
     PaneMouse(PaneId, MouseModes),
     /// The pane's program set its title, or reset it with `None`.
     PaneTitle(PaneId, Option<String>),
+    /// The pane's program rang the bell.
+    PaneBell(PaneId),
+    /// A watched pane printed something.
+    PaneActivity(PaneId),
 }
 
 /// Something to be done, in the order returned.
@@ -102,6 +112,10 @@ pub enum Effect {
         pane: PaneId,
         text: String,
     },
+    /// Rings the client's terminal.
+    Bell,
+    /// Asks for the pane's next output to be reported.
+    Watch(PaneId),
     Draw(Scene),
     Detach,
     /// The last pane is gone.
@@ -135,6 +149,14 @@ pub struct State {
     /// The hints after the prefix, and what an empty workspace says.
     hints: Vec<KeyHint>,
     empty_hint: Vec<String>,
+    /// What happened in panes and has not been seen.
+    marks: HashMap<PaneId, Mark>,
+    /// The panes that were off screen after the last event.
+    hidden: HashSet<PaneId>,
+    /// Whether a bell is passed on to the client's terminal.
+    bell: bool,
+    /// Whether panes going out of sight are watched.
+    activity: bool,
 }
 
 /// Characters of a title that are kept.
@@ -188,6 +210,10 @@ impl State {
             mouse: HashMap::new(),
             titles: HashMap::new(),
             grab: None,
+            marks: HashMap::new(),
+            hidden: HashSet::new(),
+            bell: settings.bell,
+            activity: settings.activity,
         };
         let mut effects = Vec::new();
         state.open(&mut effects, Workspace::open);
@@ -282,6 +308,8 @@ impl State {
     fn close(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
         self.mouse.remove(&pane);
         self.titles.remove(&pane);
+        self.marks.remove(&pane);
+        self.hidden.remove(&pane);
         let mut closed = false;
         self.resize(effects, |workspaces| closed = workspaces.close(pane));
         if closed && self.workspaces.is_empty() {
@@ -503,6 +531,30 @@ impl State {
         }
     }
 
+    /// Forgets the marks of what is now seen, and watches the panes that just
+    /// went out of sight.
+    fn settle(&mut self, effects: &mut Vec<Effect>) {
+        let active = self.workspaces.active();
+        if let Some(pane) = active.focused() {
+            self.marks.remove(&pane);
+        }
+        let visible: HashSet<_> = active.visible().map(|at| at.pane).collect();
+        // A bell stays until its pane is focused.
+        self.marks
+            .retain(|pane, mark| *mark == Mark::Bell || !visible.contains(pane));
+        let mut hidden = HashSet::new();
+        for at in self.workspaces.panes() {
+            if visible.contains(&at.pane) {
+                continue;
+            }
+            hidden.insert(at.pane);
+            if self.activity && !self.hidden.contains(&at.pane) {
+                effects.push(Effect::Watch(at.pane));
+            }
+        }
+        self.hidden = hidden;
+    }
+
     /// Ends `effects` with the new scene, if there is one to show.
     fn draw(&mut self, effects: &mut Vec<Effect>) {
         if self.workspaces.is_empty() {
@@ -525,11 +577,20 @@ impl State {
             let panes = panes.map(|placed| BarPane {
                 name: (self.titles.get(&placed.pane)).map_or_else(|| "shell".into(), String::clone),
                 focused: placed.focused,
+                mark: self.marks.get(&placed.pane).copied(),
             });
             let mode = self.keys.bar_mode();
             Bar {
                 session: self.session.clone(),
-                workspaces,
+                workspaces: (self.workspaces.iter().take(workspaces).enumerate())
+                    .map(|(at, workspace)| {
+                        // The active one's panes are listed with their own.
+                        let panes = workspace.panes().filter(|_| at != active);
+                        panes
+                            .filter_map(|at| self.marks.get(&at.pane).copied())
+                            .max()
+                    })
+                    .collect(),
                 active,
                 panes: panes.collect(),
                 hints: match mode {
@@ -674,8 +735,23 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                 state.titles.insert(pane, title);
             }
         }
+        Event::PaneBell(pane) => {
+            if state.workspaces.panes().any(|at| at.pane == pane) {
+                if state.bell {
+                    effects.push(Effect::Bell);
+                }
+                // `settle` takes it off again if the pane is the focused one.
+                state.marks.insert(pane, Mark::Bell);
+            }
+        }
+        Event::PaneActivity(pane) => {
+            if state.workspaces.panes().any(|at| at.pane == pane) {
+                state.marks.entry(pane).or_insert(Mark::Activity);
+            }
+        }
     }
     state.drop_lost_grab();
+    state.settle(&mut effects);
     state.draw(&mut effects);
     effects
 }
@@ -695,6 +771,8 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             status_bar: false,
+            // Its `Watch` effects would show in every list asserted.
+            activity: false,
             ..Settings::default()
         }
     }
@@ -1194,6 +1272,136 @@ mod tests {
         }
     }
 
+    mod marks {
+        use super::*;
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        /// The defaults, with the bar and activity on.
+        fn start() -> State {
+            State::new(VIEW, Settings::default()).0
+        }
+
+        fn bar(state: &State) -> &Bar {
+            state.scene.bar.as_ref().expect("no bar")
+        }
+
+        fn pane_marks(state: &State) -> Vec<Option<Mark>> {
+            bar(state).panes.iter().map(|pane| pane.mark).collect()
+        }
+
+        fn watched(effects: &[Effect]) -> Vec<PaneId> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Watch(pane) => Some(*pane),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Pane 0 in the first workspace, pane 1 in the second, which is shown.
+        fn two_workspaces() -> State {
+            let mut state = start();
+            read(&mut state, b"\x02J");
+            read(&mut state, b"\x02c");
+            state
+        }
+
+        #[test]
+        fn a_bell_beats_activity_in_another_workspace() {
+            let mut state = two_workspaces();
+            update(&mut state, Event::PaneActivity(PaneId(0)));
+            assert_eq!(bar(&state).workspaces, [Some(Mark::Activity), None]);
+            let effects = update(&mut state, Event::PaneBell(PaneId(0)));
+            assert_eq!(effects, [Effect::Bell, Effect::Draw(state.scene.clone())]);
+            update(&mut state, Event::PaneActivity(PaneId(0)));
+            assert_eq!(bar(&state).workspaces, [Some(Mark::Bell), None]);
+
+            read(&mut state, b"\x02K");
+            assert_eq!(bar(&state).workspaces, [None, None]);
+            assert_eq!(pane_marks(&state), [None]);
+        }
+
+        #[test]
+        fn a_bell_from_the_focused_pane_only_rings_the_host() {
+            let mut state = start();
+            let effects = update(&mut state, Event::PaneBell(PaneId(0)));
+            assert_eq!(effects, [Effect::Bell]);
+            assert_eq!(pane_marks(&state), [None]);
+        }
+
+        #[test]
+        fn a_bell_in_sight_stays_until_its_pane_is_focused() {
+            let mut state = start();
+            read(&mut state, b"\x02s");
+            update(&mut state, Event::PaneBell(PaneId(0)));
+            assert_eq!(pane_marks(&state), [Some(Mark::Bell), None]);
+            update(&mut state, Event::PaneActivity(PaneId(1)));
+            read(&mut state, b"\x02h");
+            assert_eq!(pane_marks(&state), [None, None]);
+        }
+
+        #[test]
+        fn zoom_hides_the_other_panes() {
+            let mut state = start();
+            read(&mut state, b"\x02s");
+            assert_eq!(watched(&read(&mut state, b"\x02z")), [PaneId(0)]);
+            update(&mut state, Event::PaneActivity(PaneId(0)));
+            assert_eq!(pane_marks(&state), [Some(Mark::Activity), None]);
+            read(&mut state, b"\x02z");
+            assert_eq!(pane_marks(&state), [None, None]);
+        }
+
+        #[test]
+        fn leaving_again_watches_again() {
+            let mut state = two_workspaces();
+            assert_eq!(watched(&read(&mut state, b"\x02K")), [PaneId(1)]);
+            assert_eq!(watched(&read(&mut state, b"\x02J")), [PaneId(0)]);
+            // Still out of sight, so not asked twice.
+            let effects = update(&mut state, Event::Resize(VIEW));
+            assert_eq!(watched(&effects), []);
+            assert_eq!(watched(&read(&mut state, b"\x02K")), [PaneId(1)]);
+        }
+
+        #[test]
+        fn a_moved_pane_keeps_its_mark() {
+            let mut state = start();
+            read(&mut state, b"\x02s");
+            update(&mut state, Event::PaneBell(PaneId(0)));
+            // Takes the focused pane 1 down, leaving pane 0 behind.
+            read(&mut state, b"\x02}");
+            assert_eq!(bar(&state).workspaces, [Some(Mark::Bell), None]);
+        }
+
+        #[test]
+        fn a_closed_pane_is_forgotten() {
+            let mut state = two_workspaces();
+            update(&mut state, Event::PaneBell(PaneId(0)));
+            update(&mut state, Event::PaneExited(PaneId(0)));
+            assert!(state.marks.is_empty() && state.hidden.is_empty());
+            assert_eq!(update(&mut state, Event::PaneBell(PaneId(0))), []);
+            assert_eq!(update(&mut state, Event::PaneActivity(PaneId(0))), []);
+        }
+
+        #[test]
+        fn the_host_bell_and_activity_can_be_turned_off() {
+            let settings = Settings {
+                bell: false,
+                activity: false,
+                ..Settings::default()
+            };
+            let (mut state, _) = State::new(VIEW, settings);
+            read(&mut state, b"\x02s");
+            assert_eq!(watched(&read(&mut state, b"\x02z")), []);
+            let effects = update(&mut state, Event::PaneBell(PaneId(0)));
+            assert_eq!(effects, [Effect::Draw(state.scene.clone())]);
+            assert_eq!(pane_marks(&state), [Some(Mark::Bell), None]);
+        }
+    }
+
     mod pointer {
         use super::*;
 
@@ -1613,7 +1821,10 @@ mod tests {
                         assert_ne!(*scene, self.scene, "{history:?}");
                         self.scene = scene.clone();
                     }
-                    Effect::Detach => {}
+                    Effect::Watch(pane) => {
+                        assert!(self.panes.contains_key(&pane.0), "{history:?}");
+                    }
+                    Effect::Bell | Effect::Detach => {}
                     Effect::Exit => self.exited = true,
                 }
             }
@@ -1721,7 +1932,7 @@ mod tests {
             let scene = drawn(&effects);
             assert_eq!(scene.view, Size { rows: ROWS, ..VIEW });
             let bar = scene.bar.as_ref().unwrap();
-            assert_eq!((bar.active, bar.workspaces), (0, 1));
+            assert_eq!((bar.active, bar.workspaces.len()), (0, 1));
             assert_eq!(bar.panes.len(), 1);
             assert_eq!(bar.mode, BarMode::Normal);
             assert_eq!(bar.help_key.as_deref(), Some("ctrl-b ?"));

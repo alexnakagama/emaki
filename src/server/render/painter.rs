@@ -473,7 +473,7 @@ mod tests {
             let mut scene = Scene::from(self.all.active());
             scene.bar = Some(Bar {
                 session: None,
-                workspaces: 3,
+                workspaces: vec![None; 3],
                 active: self.all.position().0,
                 panes: Vec::new(),
                 hints: Vec::new(),

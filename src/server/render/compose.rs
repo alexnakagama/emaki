@@ -466,7 +466,7 @@ mod tests {
             panes: vec![placement(0, 3, 1)],
             bar: Some(Bar {
                 session: None,
-                workspaces: 1,
+                workspaces: vec![None],
                 active: 0,
                 panes: Vec::new(),
                 hints: Vec::new(),

@@ -24,6 +24,8 @@ enum CoreMsg {
     PaneExited(PaneId),
     PaneMouse(PaneId, MouseModes),
     PaneTitle(PaneId, Option<String>),
+    PaneBell(PaneId),
+    PaneActivity(PaneId),
     Shutdown,
 }
 
@@ -219,6 +221,14 @@ impl Core {
             }
             CoreMsg::PaneMouse(pane, modes) => self.apply(Event::PaneMouse(pane, modes)),
             CoreMsg::PaneTitle(pane, title) => self.apply(Event::PaneTitle(pane, title)),
+            CoreMsg::PaneBell(pane) => {
+                // Before it is handled, so that a later bell is not lost.
+                if let Some(input) = self.panes.get(&pane) {
+                    input.heard();
+                }
+                self.apply(Event::PaneBell(pane))
+            }
+            CoreMsg::PaneActivity(pane) => self.apply(Event::PaneActivity(pane)),
             CoreMsg::Shutdown => Err(Stop),
         }
     }
@@ -250,6 +260,12 @@ impl Core {
                 Effect::Search { pane, text } => {
                     self.render(RenderMsg::Search(pane, text))?;
                 }
+                Effect::Bell => self.render(RenderMsg::Bell)?,
+                Effect::Watch(pane) => {
+                    if let Some(input) = self.panes.get(&pane) {
+                        input.watch();
+                    }
+                }
                 Effect::Draw(scene) => self.render(RenderMsg::Scene(Box::new(scene)))?,
                 Effect::Detach => self.detach()?,
                 Effect::Exit => return Err(Stop),
@@ -268,7 +284,8 @@ impl Core {
             PaneEvent::Copy(text) => _ = render.send(RenderMsg::Copy(text)),
             PaneEvent::Mouse(modes) => _ = core.send(CoreMsg::PaneMouse(pane, modes)),
             PaneEvent::Title(title) => _ = core.send(CoreMsg::PaneTitle(pane, title)),
-            PaneEvent::Bell => {}
+            PaneEvent::Bell => _ = core.send(CoreMsg::PaneBell(pane)),
+            PaneEvent::Activity => _ = core.send(CoreMsg::PaneActivity(pane)),
         };
         let mut options = self.options.clone();
         if let Some(cwd) = from.and_then(|from| self.panes.get(&from)?.cwd()) {

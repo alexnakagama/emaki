@@ -20,6 +20,8 @@ use super::{PaneEvent, PaneOptions, Paste, Size};
 pub struct PaneInput {
     sender: EventLoopSender,
     bracketed: Arc<AtomicBool>,
+    rung: Arc<AtomicBool>,
+    watched: Arc<AtomicBool>,
     /// How the current paste is sent, chosen at its start.
     pasting: Pasting,
     /// The child's process id.
@@ -53,6 +55,16 @@ impl PaneInput {
     /// or else of the pane's child. `None` if neither can be read.
     pub fn cwd(&self) -> Option<PathBuf> {
         cwd::of(self.pid)
+    }
+
+    /// Lets the next bell be reported.
+    pub fn heard(&self) {
+        self.rung.store(false, Ordering::Release);
+    }
+
+    /// Asks for the next output to be reported as `Activity`.
+    pub fn watch(&self) {
+        self.watched.store(true, Ordering::Release);
     }
 
     /// Queues bytes for the program without blocking.
@@ -152,6 +164,8 @@ pub fn spawn(
     let input = PaneInput {
         sender,
         bracketed: listener.bracketed(),
+        rung: listener.rung(),
+        watched: listener.watched(),
         pasting: Pasting::default(),
         pid,
     };
