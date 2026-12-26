@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use emaki::protocol::{ClientMsg, SOCKET};
 use emaki::term::{
-    Modes, MouseModes, PaneEvent, PaneInput, PaneOptions, PaneScreen, Reports, Screen, Size,
-    Snapshot, spawn,
+    CursorShape, CursorStyle, Modes, MouseModes, PaneEvent, PaneInput, PaneOptions, PaneScreen,
+    Reports, Screen, Size, Snapshot, spawn,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -184,6 +184,25 @@ impl Host {
         snapshot.modes
     }
 
+    fn cursor_style(&mut self) -> Option<CursorStyle> {
+        let mut snapshot = Snapshot::default();
+        self.screen.snapshot(&mut snapshot);
+        snapshot.cursor_style
+    }
+
+    fn wait_for_cursor_style(&mut self, wanted: Option<CursorStyle>) {
+        let deadline = Instant::now() + WAIT;
+        while self.cursor_style() != wanted {
+            assert!(
+                Instant::now() < deadline,
+                "{:?}, not {wanted:?}, on screen:\n{}",
+                self.cursor_style(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// What the terminal was last asked to report of the mouse, and how.
     fn mouse(&mut self) -> (Reports, bool) {
         self.modes();
@@ -347,6 +366,22 @@ fn pastes_are_text_and_the_host_has_the_panes_modes_until_it_is_left() {
     host.wait_for_end("[detached]");
     assert_eq!(host.modes(), Modes::default());
     assert_eq!(host.mouse(), (Reports::Off, false));
+}
+
+#[test]
+fn cursor_style_is_the_panes_until_the_session_is_left() {
+    let runtime = Runtime::new("cursor");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    assert_eq!(host.cursor_style(), None);
+    host.type_in("printf '\\033[6 q'\r");
+    host.wait_for_cursor_style(Some(CursorStyle {
+        shape: CursorShape::Bar,
+        blinking: false,
+    }));
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
+    assert_eq!(host.cursor_style(), None);
 }
 
 #[test]

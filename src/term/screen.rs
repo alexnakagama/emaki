@@ -13,16 +13,23 @@ use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vi_mode::ViMotion;
-use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle as BackendCursorStyle};
 
 use super::listener::Listener;
 use super::{
-    Cursor, Highlight, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition, Size, Snapshot,
-    cell,
+    Cursor, CursorStyle, Highlight, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition,
+    Size, Snapshot, cell,
 };
 
 /// How far outside the view a wrapped line is followed to find its matches.
 const MAX_WRAPPED_LINES: i32 = 100;
+
+/// Stands for "no style asked for": no escape sequence can ask for this shape,
+/// and the backend otherwise reports an unset style as its default.
+const UNSET_CURSOR: BackendCursorStyle = BackendCursorStyle {
+    shape: CursorShape::HollowBlock,
+    blinking: false,
+};
 
 /// The handle that reads and resizes a pane's terminal. It locks the terminal,
 /// so it belongs on the render thread.
@@ -50,6 +57,9 @@ impl PaneScreen {
         let size = clamp(size);
         let config = Config {
             scrolling_history: scrollback,
+            default_cursor_style: UNSET_CURSOR,
+            // The cursor of scroll mode is ours, not the program's.
+            vi_mode_cursor_style: Some(UNSET_CURSOR),
             ..Config::default()
         };
         let term = Term::new(config, &term_size(size), listener.clone());
@@ -204,6 +214,20 @@ fn mouse_modes(mode: TermMode) -> MouseModes {
     }
 }
 
+fn cursor_style(style: BackendCursorStyle) -> Option<CursorStyle> {
+    let shape = match style.shape {
+        CursorShape::Block => super::CursorShape::Block,
+        CursorShape::Underline => super::CursorShape::Underline,
+        CursorShape::Beam => super::CursorShape::Bar,
+        // `HollowBlock` is `UNSET_CURSOR`; a style is never `Hidden`.
+        CursorShape::HollowBlock | CursorShape::Hidden => return None,
+    };
+    Some(CursorStyle {
+        shape,
+        blinking: style.blinking,
+    })
+}
+
 fn term_size(size: Size) -> TermSize {
     TermSize::new(size.cols.into(), size.rows.into())
 }
@@ -259,6 +283,8 @@ impl Screen for PaneScreen {
             col: point.column.0 as u16,
             row: (point.line.0 + content.display_offset as i32) as u16,
         });
+        // Not `content.cursor.shape`, which is `Hidden` while the cursor is.
+        into.cursor_style = cursor_style(term.cursor_style());
         into.modes = Modes {
             app_cursor: content.mode.contains(TermMode::APP_CURSOR),
             app_keypad: content.mode.contains(TermMode::APP_KEYPAD),
@@ -378,7 +404,7 @@ mod tests {
     use alacritty_terminal::vte::ansi::Processor;
 
     use super::*;
-    use crate::term::{CellWidth, Color, PaneEvent};
+    use crate::term::{CellWidth, Color, CursorShape, CursorStyle, PaneEvent};
 
     fn screen(cols: u16, rows: u16) -> (PaneScreen, Receiver<PaneEvent>) {
         let (tx, rx) = channel();
@@ -459,6 +485,50 @@ mod tests {
             focus_events: true,
         };
         assert_eq!(got.modes, all);
+    }
+
+    fn style(shape: CursorShape, blinking: bool) -> Option<CursorStyle> {
+        Some(CursorStyle { shape, blinking })
+    }
+
+    #[test]
+    fn cursor_style_follows_the_program() {
+        let (mut screen, _rx) = screen(10, 1);
+        assert_eq!(snapshot(&mut screen).cursor_style, None);
+        for (bytes, want) in [
+            ("\x1b[1 q", style(CursorShape::Block, true)),
+            ("\x1b[2 q", style(CursorShape::Block, false)),
+            ("\x1b[3 q", style(CursorShape::Underline, true)),
+            ("\x1b[4 q", style(CursorShape::Underline, false)),
+            ("\x1b[5 q", style(CursorShape::Bar, true)),
+            ("\x1b[6 q", style(CursorShape::Bar, false)),
+            ("\x1b[0 q", None),
+            ("\x1b[6 q\x1bc", None),
+            ("\x1b[?12l", None),
+        ] {
+            feed(&screen, bytes);
+            assert_eq!(snapshot(&mut screen).cursor_style, want, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn cursor_style_is_kept_while_hidden() {
+        let (mut screen, _rx) = screen(10, 1);
+        feed(&screen, "\x1b[6 q\x1b[?25l");
+        let got = snapshot(&mut screen);
+        assert_eq!(got.cursor, None);
+        assert_eq!(got.cursor_style, style(CursorShape::Bar, false));
+    }
+
+    #[test]
+    fn cursor_style_is_the_default_while_scrolling() {
+        let (mut screen, _rx) = screen(10, 1);
+        feed(&screen, "\x1b[5 q");
+        screen.scroll(Scroll::Start);
+        assert_eq!(snapshot(&mut screen).cursor_style, None);
+        screen.scroll(Scroll::Stop);
+        let got = snapshot(&mut screen).cursor_style;
+        assert_eq!(got, style(CursorShape::Bar, true));
     }
 
     #[test]

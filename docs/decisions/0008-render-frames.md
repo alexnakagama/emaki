@@ -36,4 +36,5 @@ holds and which bytes a difference becomes.
 - The host is assumed to support truecolor and styled underlines (`4:3`).
   Downgrading waits for client capabilities in `protocol`.
 - Cursor shape and scroll-region optimisations are deferred, so scrolling the
-  viewport repaints most cells. That byte cost has not been measured.
+  viewport repaints most cells. That byte cost has not been measured. The cursor shape is
+  settled in [0031](0031-cursor-shape.md).

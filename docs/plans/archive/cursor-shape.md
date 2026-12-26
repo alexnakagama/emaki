@@ -1,3 +1,4 @@
+Status: done 2026-12-25
 # Cursor shape passthrough
 **Goal:** Every client's terminal shows the cursor shape and blinking that the focused pane's program asked for (DECSCUSR), and its own default when none was asked for.
 Settles what [ADR 0008](../../decisions/0008-render-frames.md) deferred and [ADR 0018](../../decisions/0018-host-modes.md) left out.

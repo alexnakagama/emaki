@@ -130,14 +130,15 @@ impl Painter {
         );
         self.slide_area(now);
         draw_overlays(&self.scene, &self.theme, &mut self.frame);
-        let modes = self
+        let focused = self
             .scene
             .panes
             .iter()
             .find(|placed| placed.focused)
             .and_then(|placed| self.panes.get(&placed.pane))
-            .map(|pane| pane.snapshot.modes)
-            .unwrap_or_default();
+            .map(|pane| &pane.snapshot);
+        let modes = focused.map(|snapshot| snapshot.modes).unwrap_or_default();
+        self.frame.cursor_style = focused.and_then(|snapshot| snapshot.cursor_style);
         self.frame.app_cursor = modes.app_cursor;
         self.frame.app_keypad = modes.app_keypad;
         self.frame.mouse = self.mouse;
@@ -182,7 +183,7 @@ mod tests {
     use crate::server::render::diff;
     use crate::server::render::{Bar, BarMode};
     use crate::term::testing::Host;
-    use crate::term::{Cell, Cursor};
+    use crate::term::{Cell, Cursor, CursorShape, CursorStyle};
 
     const VIEW: Size = Size { cols: 20, rows: 2 };
     const MS: Duration = Duration::from_millis(1);
@@ -324,7 +325,7 @@ mod tests {
     fn modes_follow_the_focused_pane() {
         let mut ws = Workspace::new(VIEW.cols, VIEW.rows);
         let mut painter = Painter::default();
-        let modes = [&b"\x1b[?1h\x1b="[..], &b""[..]];
+        let modes = [&b"\x1b[?1h\x1b=\x1b[6 q"[..], &b""[..]];
         for (id, modes) in modes.into_iter().enumerate() {
             let pane = PaneId(id as _);
             ws.open(pane);
@@ -337,26 +338,39 @@ mod tests {
         let mut show = |painter: &mut Painter, ws: &Workspace| {
             painter.set_scene(Scene::from(ws));
             host.feed(&update(painter, &mut shown, Instant::now()));
-            let modes = host.snapshot().modes;
-            (modes.app_cursor, modes.app_keypad, modes.bracketed_paste)
+            let got = host.snapshot();
+            let modes = got.modes;
+            let style = got.cursor_style;
+            (
+                modes.app_cursor,
+                modes.app_keypad,
+                modes.bracketed_paste,
+                style,
+            )
         };
-        assert_eq!(show(&mut painter, &ws), (false, false, true));
+        let bar = Some(CursorStyle {
+            shape: CursorShape::Bar,
+            blinking: false,
+        });
+        assert_eq!(show(&mut painter, &ws), (false, false, true, None));
         ws.focus_left();
-        assert_eq!(show(&mut painter, &ws), (true, true, true));
+        assert_eq!(show(&mut painter, &ws), (true, true, true, bar));
         ws.focus_right();
-        assert_eq!(show(&mut painter, &ws), (false, false, true));
+        assert_eq!(show(&mut painter, &ws), (false, false, true, None));
 
         let empty = Workspace::new(VIEW.cols, VIEW.rows);
         ws.focus_left();
         show(&mut painter, &ws);
-        assert_eq!(show(&mut painter, &empty), (false, false, true));
+        assert_eq!(show(&mut painter, &empty), (false, false, true, None));
 
         // A new client's terminal has none of them on.
         show(&mut painter, &ws);
         let mut fresh = Host::new(VIEW);
         fresh.feed(&update(&mut painter, &mut None, Instant::now()));
-        let modes = fresh.snapshot().modes;
+        let got = fresh.snapshot();
+        let modes = got.modes;
         assert!(modes.app_cursor && modes.app_keypad && modes.bracketed_paste);
+        assert_eq!(got.cursor_style, bar);
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub(super) use worker::{RenderMsg, run};
 
 use crate::layout::{Line, Placement, Workspace};
 use crate::server::core::{HelpLine, KeyHint};
-use crate::term::{Cell, Cursor, Size};
+use crate::term::{Cell, Cursor, CursorStyle, Size};
 
 /// What a frame shows, detached from the workspace so it can change threads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -116,6 +116,9 @@ pub struct Frame {
     pub cells: Vec<Cell>,
     /// `None` while the cursor is hidden.
     pub cursor: Option<Cursor>,
+    /// The cursor style the focused pane asked for, or `None` for the host's
+    /// default.
+    pub cursor_style: Option<CursorStyle>,
     /// Whether the focused pane asked for application cursor keys.
     pub app_cursor: bool,
     /// Whether it asked for an application keypad.
@@ -132,6 +135,7 @@ impl Frame {
             size,
             cells: vec![Cell::default(); len],
             cursor: None,
+            cursor_style: None,
             app_cursor: false,
             app_keypad: false,
             mouse: false,

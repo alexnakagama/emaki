@@ -213,8 +213,9 @@ Composing and diffing in `server::render` are pure
   ([ADR 0025](decisions/0025-theme.md)).
 - `diff` turns the previous and next frame into the bytes for the host terminal. A frame
   also carries the focused pane's cursor-key and keypad modes, which the host takes on
-  ([ADR 0018](decisions/0018-host-modes.md)), and whether the host should report the mouse
-  ([ADR 0019](decisions/0019-mouse.md)).
+  ([ADR 0018](decisions/0018-host-modes.md)), the cursor's shape and blinking that its
+  program asked for ([ADR 0031](decisions/0031-cursor-shape.md)), and whether the host should
+  report the mouse ([ADR 0019](decisions/0019-mouse.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
 and composes one frame, which it crops or pads to each client's terminal and diffs against

@@ -36,6 +36,7 @@ pub(super) fn fit(frame: &Frame, size: Size, into: &mut Frame) {
     into.cursor = frame
         .cursor
         .filter(|cursor| cursor.col < size.cols && cursor.row < size.rows);
+    into.cursor_style = frame.cursor_style;
     into.app_cursor = frame.app_cursor;
     into.app_keypad = frame.app_keypad;
     into.mouse = frame.mouse;
@@ -103,7 +104,7 @@ mod tests {
     use std::sync::mpsc::{TryRecvError, channel};
 
     use super::*;
-    use crate::term::{Color, Cursor};
+    use crate::term::{Color, Cursor, CursorShape, CursorStyle};
 
     /// A frame of the given rows, where `漢` takes two columns.
     fn frame(rows: &[&str]) -> Frame {
@@ -193,7 +194,12 @@ mod tests {
 
     #[test]
     fn the_modes_are_kept() {
+        let style = Some(CursorStyle {
+            shape: CursorShape::Bar,
+            blinking: false,
+        });
         let full = Frame {
+            cursor_style: style,
             app_cursor: true,
             app_keypad: true,
             mouse: true,
@@ -201,6 +207,7 @@ mod tests {
         };
         let got = fitted(&full, 1, 1);
         assert!(got.app_cursor && got.app_keypad && got.mouse);
+        assert_eq!(got.cursor_style, style);
     }
 
     fn sent(client: &std::sync::mpsc::Receiver<ToClient>) -> String {

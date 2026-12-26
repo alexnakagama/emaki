@@ -4,7 +4,7 @@ use std::io::Write;
 
 use super::Frame;
 use super::style::write_style;
-use crate::term::{Cell, CellWidth};
+use crate::term::{Cell, CellWidth, CursorShape, CursorStyle};
 
 // Synchronized output, a hidden cursor, and their ends.
 const BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l";
@@ -61,6 +61,23 @@ fn write_modes(prev: Option<&Frame>, next: &Frame, out: &mut Vec<u8>) {
     if prev.map(|prev| prev.mouse) != Some(next.mouse) {
         out.extend_from_slice(MOUSE[usize::from(next.mouse)]);
     }
+    if prev.map(|prev| prev.cursor_style) != Some(next.cursor_style) {
+        write_cursor_style(next.cursor_style, out);
+    }
+}
+
+/// DECSCUSR, where 0 asks for the host's default.
+fn write_cursor_style(style: Option<CursorStyle>, out: &mut Vec<u8>) {
+    let param = style.map_or(0, |style| {
+        let steady = match style.shape {
+            CursorShape::Block => 2,
+            CursorShape::Underline => 4,
+            CursorShape::Bar => 6,
+        };
+        steady - u8::from(style.blinking)
+    });
+    // Writing to a `Vec` cannot fail.
+    let _ = write!(out, "\x1b[{param} q");
 }
 
 fn draw_changes(prev: &Frame, next: &Frame, out: &mut Vec<u8>) {
@@ -155,6 +172,7 @@ mod tests {
             },
             cells,
             cursor: None,
+            cursor_style: None,
             app_cursor: false,
             app_keypad: false,
             mouse: false,
@@ -188,7 +206,7 @@ mod tests {
         let got = run(None, &frame(" a"));
         assert_eq!(
             got,
-            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\x1b[?1006l\x1b[?1002l\
+            "\x1b[?2026h\x1b[?25l\x1b[?2004h\x1b[?1l\x1b>\x1b[?1006l\x1b[?1002l\x1b[0 q\
              \x1b[0m\x1b[2J\x1b[1;2H\x1b[0ma\x1b[0m\x1b[?2026l"
         );
     }
@@ -208,6 +226,19 @@ mod tests {
         next.mouse = true;
         assert_eq!(body(&plain, &next), "\x1b[?1002h\x1b[?1006h");
         assert_eq!(body(&next, &plain), "\x1b[?1006l\x1b[?1002l");
+        next.mouse = false;
+        for (shape, blinking, want) in [
+            (CursorShape::Block, true, "\x1b[1 q"),
+            (CursorShape::Block, false, "\x1b[2 q"),
+            (CursorShape::Underline, true, "\x1b[3 q"),
+            (CursorShape::Underline, false, "\x1b[4 q"),
+            (CursorShape::Bar, true, "\x1b[5 q"),
+            (CursorShape::Bar, false, "\x1b[6 q"),
+        ] {
+            next.cursor_style = Some(CursorStyle { shape, blinking });
+            assert_eq!(body(&plain, &next), want);
+            assert_eq!(body(&next, &plain), "\x1b[0 q");
+        }
     }
 
     #[test]

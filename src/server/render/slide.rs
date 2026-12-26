@@ -34,7 +34,8 @@ impl Slide {
 
 /// Puts `to` into `into`, `offset` rows below its place, with `from` moving out
 /// ahead of it. A negative `offset` puts `to` above. Both frames have the same
-/// size. The cursor is hidden; the key and mouse modes are those of `to`.
+/// size. The cursor is hidden; its style and the key and mouse modes are those
+/// of `to`.
 pub fn blend(from: &Frame, to: &Frame, offset: i32, into: &mut Frame) {
     debug_assert_eq!(from.size, to.size);
     let rows = offset.unsigned_abs().min(u32::from(to.size.rows));
@@ -43,6 +44,7 @@ pub fn blend(from: &Frame, to: &Frame, offset: i32, into: &mut Frame) {
 
     into.size = to.size;
     into.cursor = None;
+    into.cursor_style = to.cursor_style;
     into.app_cursor = to.app_cursor;
     into.app_keypad = to.app_keypad;
     into.mouse = to.mouse;
@@ -59,7 +61,7 @@ pub fn blend(from: &Frame, to: &Frame, offset: i32, into: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::term::{Cursor, Size};
+    use crate::term::{Cursor, CursorShape, CursorStyle, Size};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -130,9 +132,14 @@ mod tests {
         let mut to = frame("xyz");
         to.cursor = Some(Cursor { col: 0, row: 0 });
         (to.app_cursor, to.app_keypad, to.mouse) = (true, true, true);
+        to.cursor_style = Some(CursorStyle {
+            shape: CursorShape::Bar,
+            blinking: false,
+        });
         let mut into = Frame::default();
         blend(&frame("abc"), &to, 1, &mut into);
         assert_eq!(into.cursor, None);
         assert!(into.app_cursor && into.app_keypad && into.mouse);
+        assert_eq!(into.cursor_style, to.cursor_style);
     }
 }

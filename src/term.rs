@@ -86,6 +86,9 @@ pub struct Snapshot {
     pub cells: Vec<Cell>,
     /// `None` while the cursor is hidden.
     pub cursor: Option<Cursor>,
+    /// The cursor style the program asked for, kept while the cursor is hidden.
+    /// `None` is the host terminal's default, and always so while scrolling.
+    pub cursor_style: Option<CursorStyle>,
     pub modes: Modes,
     /// `Some` only while scrolling.
     pub scroll: Option<ScrollPosition>,
@@ -168,6 +171,20 @@ pub struct ScrollPosition {
 pub struct Cursor {
     pub col: u16,
     pub row: u16,
+}
+
+/// How the cursor is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorStyle {
+    pub shape: CursorShape,
+    pub blinking: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Underline,
+    Bar,
 }
 
 /// Terminal modes that change how input is encoded.
