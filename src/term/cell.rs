@@ -5,6 +5,10 @@ use alacritty_terminal::vte::ansi::{Color as GridColor, NamedColor};
 
 use super::{Attrs, Cell, CellWidth, Color, Link, Underline};
 
+/// Stands for a part of an image, in the kitty graphics protocol.
+pub(super) const PLACEHOLDER: char = '\u{10EEEE}';
+
+/// A placeholder is blank until its image is looked up.
 pub(super) fn convert(cell: &GridCell) -> Cell {
     let flags = cell.flags;
     let width = if flags.contains(Flags::WIDE_CHAR) {
@@ -15,7 +19,9 @@ pub(super) fn convert(cell: &GridCell) -> Cell {
         CellWidth::Narrow
     };
     // A leading spacer pads a line whose wide character wrapped to the next.
-    let blank = width == CellWidth::Spacer || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+    let blank = width == CellWidth::Spacer
+        || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        || cell.c == PLACEHOLDER;
     Cell {
         // The grid keeps tabs as '\t', which would move the host's cursor.
         ch: if blank || cell.c == '\t' { ' ' } else { cell.c },
@@ -28,10 +34,11 @@ pub(super) fn convert(cell: &GridCell) -> Cell {
         attrs: attrs(cell),
         width,
         link: cell.hyperlink().map(Link::from_backend),
+        image: None,
     }
 }
 
-fn color(color: GridColor) -> Color {
+pub(super) fn color(color: GridColor) -> Color {
     match color {
         GridColor::Indexed(index) => Color::Indexed(index),
         GridColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),

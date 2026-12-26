@@ -10,6 +10,7 @@ use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::term::ClipboardType;
 use alacritty_terminal::vte::ansi::{NamedColor, Rgb as TermRgb};
 
+use super::graphics::SharedImages;
 use super::screen::window_size;
 use super::{CellSize, ColourId, Colours, MouseModes, PaneEvent, Size};
 
@@ -124,6 +125,8 @@ pub(super) struct Listener {
     bracketed: Arc<AtomicBool>,
     /// Whether the program asked for focus reports, as of the last snapshot.
     focus_events: Arc<AtomicBool>,
+    /// Whether images work, without which graphics commands get no reply.
+    graphics: Arc<AtomicBool>,
     /// Never held while taking the terminal lock, so the owner may take it.
     queries: Arc<Mutex<Queries>>,
     /// Never held while taking the terminal lock, as with `queries`.
@@ -141,6 +144,7 @@ impl Listener {
             watched: Arc::default(),
             bracketed: Arc::default(),
             focus_events: Arc::default(),
+            graphics: Arc::default(),
             queries: Arc::default(),
             geometry: Arc::default(),
             sender: Arc::default(),
@@ -181,6 +185,24 @@ impl Listener {
     /// Where replies to the program are written.
     pub(super) fn sender(&self) -> &OnceLock<EventLoopSender> {
         &self.sender
+    }
+
+    /// Whether to reply to graphics commands from now on.
+    pub(super) fn set_graphics(&self, supported: bool) {
+        self.graphics.store(supported, Ordering::Release);
+    }
+
+    /// Acts on a graphics command. It is called between reads of the PTY, so
+    /// the reply precedes those to what follows the command.
+    pub(super) fn command(&self, images: &SharedImages, body: &[u8]) {
+        let mut images = images.lock().unwrap_or_else(PoisonError::into_inner);
+        let reply = images.command(body, self.graphics.load(Ordering::Acquire));
+        drop(images);
+        if let Some(reply) = reply {
+            self.reply(reply);
+        }
+        // The backend may have parsed nothing, and then says nothing.
+        self.send_event(Event::Wakeup);
     }
 
     /// Answers colour queries from `colours` from now on, and those waiting.

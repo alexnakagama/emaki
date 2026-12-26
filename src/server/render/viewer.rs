@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use super::compose::half;
 use super::pacer::Pacer;
+use super::upload::Uploads;
 use super::{ClientId, Frame, ToClient, diff};
 use crate::server::host;
 use crate::term::{Cell, CellWidth, Size};
@@ -55,6 +56,10 @@ pub(super) struct Viewer {
     pub shown: Option<Frame>,
     /// The buffer for the next one.
     pub spare: Frame,
+    /// Whether its terminal shows images.
+    pub graphics: bool,
+    /// The images its terminal holds.
+    pub uploads: Uploads,
     /// Goes out with the next frame.
     pub copied: Option<String>,
     /// Whether a bell goes out with the next frame.
@@ -73,6 +78,8 @@ impl Viewer {
             pacer,
             shown: None,
             spare: Frame::default(),
+            graphics: false,
+            uploads: Uploads::default(),
             copied: None,
             rung: false,
         }
@@ -83,6 +90,15 @@ impl Viewer {
     pub fn send(&mut self, frame: &Frame, now: Instant) -> bool {
         fit(frame, self.size, &mut self.spare);
         let mut bytes = Vec::new();
+        // Ahead of the cells that show them.
+        let unfinished = if self.graphics {
+            self.uploads.prepare(&mut self.spare, &mut bytes)
+        } else {
+            for cell in &mut self.spare.cells {
+                cell.image = None;
+            }
+            false
+        };
         diff(self.shown.as_ref(), &self.spare, &mut bytes);
         if self.shown.is_none() {
             // Asked once; the replies come back as input.
@@ -101,6 +117,9 @@ impl Viewer {
         }
         let sent = !bytes.is_empty();
         self.pacer.drawn(now, sent);
+        if unfinished {
+            self.pacer.request();
+        }
         !sent || self.sender.send(ToClient::Frame(bytes)).is_ok()
     }
 }
@@ -253,7 +272,7 @@ mod tests {
         viewer.rung = true;
         let now = Instant::now();
         assert!(viewer.send(&frame(&["ab"]), now));
-        assert!(sent(&client).ends_with("\x1b\\\x1b]52;c;aGk=\x07\x07"));
+        assert!(sent(&client).ends_with("\x1b[>q\x1b]52;c;aGk=\x07\x07"));
         assert!(viewer.send(&frame(&["ab"]), now));
         assert_eq!(client.try_recv(), Err(TryRecvError::Empty));
     }

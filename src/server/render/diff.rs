@@ -4,12 +4,16 @@ use std::io::Write;
 
 use super::Frame;
 use super::link;
-use super::style::write_style;
-use crate::term::{Cell, CellWidth, CursorShape, CursorStyle, Link};
+use super::style::{write_image_style, write_style};
+use crate::term::{
+    Attrs, Cell, CellWidth, Color, CursorShape, CursorStyle, ImageCell, Link, diacritic,
+};
 
 // Synchronized output, a hidden cursor, and their ends.
 const BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l";
 const END: &[u8] = b"\x1b[?2026l";
+/// kitty's Unicode placeholder for a cell of an image.
+const PLACEHOLDER: char = '\u{10EEEE}';
 const RESET: &[u8] = b"\x1b[0m";
 const CLEAR: &[u8] = b"\x1b[0m\x1b[2J";
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
@@ -112,9 +116,9 @@ fn draw_changes(prev: &Frame, next: &Frame, out: &mut Vec<u8>) {
         if at != Some((col, row)) {
             move_to(out, col, row);
         }
-        let wanted = (cell.fg, cell.bg, cell.attrs);
+        let wanted = Style::of(cell);
         if style != Some(wanted) {
-            write_style(out, cell.fg, cell.bg, cell.attrs);
+            wanted.write(out);
             style = Some(wanted);
         }
         links.switch(cell.link.as_ref(), out);
@@ -123,6 +127,46 @@ fn draw_changes(prev: &Frame, next: &Frame, out: &mut Vec<u8>) {
         at = write_text(out, cell).then_some((col + 1, row));
     }
     links.switch(None, out);
+}
+
+/// What one SGR sequence selects.
+#[derive(Clone, Copy)]
+enum Style<'a> {
+    Text(Color, Color, Attrs),
+    /// Of an image, over this background.
+    Image(&'a ImageCell, Color),
+}
+
+impl<'a> Style<'a> {
+    fn of(cell: &'a Cell) -> Self {
+        match &cell.image {
+            Some(image) => Self::Image(image, cell.bg),
+            None => Self::Text(cell.fg, cell.bg, cell.attrs),
+        }
+    }
+
+    fn write(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Text(fg, bg, attrs) => write_style(out, fg, bg, attrs),
+            Self::Image(image, bg) => write_image_style(out, image, bg),
+        }
+    }
+}
+
+impl PartialEq for Style<'_> {
+    /// The cells of one placement share a style, whichever part they show.
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Text(fg, bg, attrs), Self::Text(other_fg, other_bg, other_attrs)) => {
+                (fg, bg, attrs) == (other_fg, other_bg, other_attrs)
+            }
+            (Self::Image(image, bg), Self::Image(other, other_bg)) => {
+                (image.image.id, image.placement.id, bg)
+                    == (other.image.id, other.placement.id, other_bg)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The link state of the host, which neither a move nor SGR changes.
@@ -163,6 +207,19 @@ impl<'a> Links<'a> {
 /// Writes a cell's characters, control characters as spaces. Returns whether
 /// that moved the cursor by exactly one column.
 fn write_text(out: &mut Vec<u8>, cell: &Cell) -> bool {
+    if let Some(image) = &cell.image {
+        match (diacritic(image.row), diacritic(image.col)) {
+            (Some(row), Some(col)) => {
+                for ch in [PLACEHOLDER, row, col] {
+                    push_char(out, ch);
+                }
+                return false;
+            }
+            // Too far in for a placeholder to say.
+            _ => out.push(b' '),
+        }
+        return true;
+    }
     if cell.ch.is_control() {
         // A space for each column the character covered.
         out.push(b' ');
@@ -192,7 +249,9 @@ fn move_to(out: &mut Vec<u8>, col: usize, row: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::term::{Color, Cursor, Size};
+    use std::sync::Arc;
+
+    use crate::term::{Cursor, Image, Size, VirtualPlacement};
 
     /// A one-row frame, where `漢` takes two columns.
     fn frame(row: &str) -> Frame {
@@ -427,5 +486,55 @@ mod tests {
         assert_eq!(got.matches("\x1b]8;id=").count(), MAX_LINKS / each);
         assert_eq!(got.matches("\x1b]8;;").count(), 1);
         assert_eq!(got.matches('x').count(), next.cells.len());
+    }
+
+    /// A cell of image `0x010203`, over red.
+    fn image_cell(placement: u32, row: u16, col: u16) -> Cell {
+        Cell {
+            bg: Color::Indexed(1),
+            image: Some(ImageCell {
+                image: Arc::new(Image {
+                    id: 0x0001_0203,
+                    format: 100,
+                    width: 0,
+                    height: 0,
+                    zlib: false,
+                    data: Vec::new(),
+                }),
+                placement: VirtualPlacement {
+                    id: placement,
+                    cols: 400,
+                    rows: 1,
+                },
+                row,
+                col,
+            }),
+            ..Cell::default()
+        }
+    }
+
+    #[test]
+    fn image_cells_are_placeholders() {
+        let mut next = frame("...");
+        next.cells[0] = image_cell(0, 0, 0);
+        next.cells[1] = image_cell(0, 0, 1);
+        next.cells[2] = image_cell(0x0004_0506, 1, 0);
+        assert_eq!(
+            body(&frame("..."), &next),
+            "\x1b[1;1H\x1b[0;58:2::0:0:0;38;2;1;2;3;41m\u{10eeee}\u{305}\u{305}\
+             \x1b[1;2H\u{10eeee}\u{305}\u{30d}\
+             \x1b[1;3H\x1b[0;58:2::4:5:6;38;2;1;2;3;41m\u{10eeee}\u{30d}\u{305}"
+        );
+    }
+
+    #[test]
+    fn an_image_cell_past_the_last_diacritic_is_a_space() {
+        let mut next = frame("..");
+        next.cells[0] = image_cell(0, 0, 297);
+        next.cells[1] = image_cell(0, 297, 0);
+        assert_eq!(
+            body(&frame(".."), &next),
+            "\x1b[1;1H\x1b[0;58:2::0:0:0;38;2;1;2;3;41m  "
+        );
     }
 }

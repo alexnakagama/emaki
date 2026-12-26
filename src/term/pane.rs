@@ -72,6 +72,12 @@ impl PaneInput {
         self.watched.store(true, Ordering::Release);
     }
 
+    /// Tells the pane whether its program's images can be shown, which they
+    /// cannot at first. A program is told of support only if so.
+    pub fn set_graphics(&self, supported: bool) {
+        self.listener.set_graphics(supported);
+    }
+
     /// Tells the pane the host terminal's colours, and answers the queries that
     /// have waited for them.
     pub fn set_colours(&self, colours: &Colours) {
@@ -182,10 +188,13 @@ pub fn spawn(
         options.highlight,
         listener.clone(),
     );
+    let images = screen.images();
+    let commands = listener.clone();
+    let on_command = Box::new(move |body: &[u8]| commands.command(&images, body));
     let event_loop = EventLoop::new(
         screen.term(),
         listener.clone(),
-        PanePty::new(pty, on_event),
+        PanePty::new(pty, on_event, on_command)?,
         tty_options.drain_on_exit,
         false,
     )?;
@@ -306,6 +315,21 @@ mod tests {
             seen.push(events.recv_timeout(TIMEOUT).expect("no exit"));
         }
         seen
+    }
+
+    #[test]
+    fn graphics_queries_are_answered_only_if_images_work() {
+        // A query for graphics, then one for the device's attributes. The reply
+        // to the first is as long as asked for, and comes first.
+        let ask = "stty raw -echo; read line; \
+            printf '\\033_Ga=q,i=9,e=T,U=1\\033\\\\\\033[casked '; \
+            head -c 5 | tr -d '\\033'; sleep 60";
+        for (supported, wanted) in [(true, "asked _Gi="), (false, "asked [?6c")] {
+            let (input, mut screen, _events) = start(ask);
+            input.set_graphics(supported);
+            input.write("\n");
+            wait_for(&mut screen, wanted);
+        }
     }
 
     #[test]

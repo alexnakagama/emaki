@@ -175,8 +175,16 @@ asked for ([ADR 0035](decisions/0035-kitty-keyboard.md)).
 `PaneInput` is told the size of a cell too, which with the pane's size gives the PTY's window
 size in pixels and the answer to `CSI 14 t`
 ([ADR 0037](decisions/0037-pixel-size.md)).
+
+A pane takes the kitty graphics commands out of its program's output before the backend reads
+it, and keeps the images, at most 64 MiB of them
+([ADR 0038](decisions/0038-images.md)). Its snapshot names the part of an image that each
+Unicode placeholder shows. `PaneInput` is told whether images work, without which the commands
+get no reply.
+
 Not supported yet: reading the clipboard, palette
-changes and replies to `CSI 16 t`, which asks for the size of a cell.
+changes, replies to `CSI 16 t`, which asks for the size of a cell, and images other than
+those sent directly and shown by placeholders.
 
 ## Core
 
@@ -214,6 +222,10 @@ The runtime takes a host terminal's replies about its colours out of the client'
 and tells the core when whether any client has the focus changes. A client has it from
 attaching until its terminal says otherwise ([ADR 0036](decisions/0036-focus-events.md)).
 
+It takes out what a terminal says of showing images too, tells the render thread which clients
+can, and tells the panes whether the active client's can
+([ADR 0038](decisions/0038-images.md)).
+
 A client says how large a cell of its terminal is, and the runtime tells the panes the active
 client's ([ADR 0037](decisions/0037-pixel-size.md)).
 
@@ -247,7 +259,9 @@ Composing and diffing in `server::render` are pure
   ([ADR 0035](decisions/0035-kitty-keyboard.md)). Cells keep their links, which it sends as
   OSC 8 and closes before the update ends
   ([ADR 0033](decisions/0033-hyperlinks.md)). An underline's colour is part of the style, sent
-  in the colon form of SGR 58 ([ADR 0034](decisions/0034-underline-colour.md)).
+  in the colon form of SGR 58 ([ADR 0034](decisions/0034-underline-colour.md)). A cell of an
+  image is sent as a placeholder whose colours name the image and placement
+  ([ADR 0038](decisions/0038-images.md)).
 
 The render thread owns the panes' screens, copies the ones that are in view and changed,
 and composes one frame, which it crops or pads to each client's terminal and diffs against
@@ -261,28 +275,34 @@ also asks its terminal for its colours ([ADR 0032](decisions/0032-colour-queries
 frame turns on the host's focus reports, whatever the panes asked for
 ([ADR 0036](decisions/0036-focus-events.md)).
 
+Each client's terminal holds its own images. Ahead of a frame's cells, `render` sends the ones
+it lacks, at most 1 MiB at a time, and blanks their cells until they are there. It deletes
+those that no pane has any more, and all of them before letting the client go
+([ADR 0038](decisions/0038-images.md)).
+
 ## Modules
 
 | Module     | Responsibility                                                       |
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: workspaces, split trees, focus, sizes (exists)                 |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
-| `server`   | `core` (state, input dispatch), `host` (the host terminal's colours and focus reports), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
+| `server`   | `core` (state, input dispatch), `host` (the host terminal's colours, image support and focus reports), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
 | `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |
 | `config`   | Reading and checking `config.toml` (exists)                          |
 | `protocol` | Length-prefixed, version-checked messages and the socket directory (exists) |
 
 ## Data flow
 
-- Output: child process -> PTY -> pane thread -> terminal grid -> render thread -> terminal bytes -> client -> host terminal.
-- Input: host terminal -> client -> runtime (takes out colour replies and focus reports) -> core -> prefix binding, or the focused pane's thread -> PTY.
+- Output: child process -> PTY -> pane thread (takes out graphics commands) -> terminal grid -> render thread -> terminal bytes -> client -> host terminal.
+- Input: host terminal -> client -> runtime (takes out colour and graphics replies and focus reports) -> core -> prefix binding, or the focused pane's thread -> PTY.
 
 ## Known hard parts
 
 - Panes clipped by a terminal too small for them can cut a wide character in half; `compose`
   draws a space.
 - Scrolling repaints most of the screen; use synchronized output to avoid tearing.
-- Images (kitty graphics protocol) are deferred.
+- Images are shown only on host terminals with Unicode placeholders, and programs that use
+  classic placements show nothing ([ADR 0038](decisions/0038-images.md)).
 
 ## Milestones
 

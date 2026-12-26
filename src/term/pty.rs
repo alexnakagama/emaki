@@ -1,7 +1,8 @@
-//! The backend's PTY, wrapped for two things it does differently: a failed
-//! resize must not end the process, and the owner must hear that the pane is
-//! gone.
+//! The backend's PTY, wrapped for three things it does differently: a failed
+//! resize must not end the process, the owner must hear that the pane is gone,
+//! and graphics commands must be taken out of the output.
 
+use std::fs::File;
 use std::io;
 use std::process::ExitStatus;
 use std::sync::Arc;
@@ -12,22 +13,28 @@ use polling::{Event, PollMode, Poller};
 use rustix::termios::{Winsize, tcsetwinsize};
 
 use super::PaneEvent;
+use super::graphics::{Filter, OnCommand};
 use super::listener::OnEvent;
 
 pub(super) struct PanePty {
     pty: Pty,
+    /// Reads the PTY's file in place of `pty`.
+    reader: Filter<File>,
     on_event: OnEvent,
     /// The child's status, once the event loop has collected it.
     status: Option<ExitStatus>,
 }
 
 impl PanePty {
-    pub(super) fn new(pty: Pty, on_event: OnEvent) -> Self {
-        Self {
+    pub(super) fn new(pty: Pty, on_event: OnEvent, on_command: OnCommand) -> io::Result<Self> {
+        // A second descriptor of the same open file, so it does not block either.
+        let reader = Filter::new(pty.file().try_clone()?, on_command);
+        Ok(Self {
             pty,
+            reader,
             on_event,
             status: None,
-        }
+        })
     }
 }
 
@@ -41,7 +48,7 @@ impl Drop for PanePty {
 }
 
 impl EventedReadWrite for PanePty {
-    type Reader = <Pty as EventedReadWrite>::Reader;
+    type Reader = Filter<File>;
     type Writer = <Pty as EventedReadWrite>::Writer;
 
     unsafe fn register(
@@ -69,7 +76,7 @@ impl EventedReadWrite for PanePty {
     }
 
     fn reader(&mut self) -> &mut Self::Reader {
-        self.pty.reader()
+        &mut self.reader
     }
 
     fn writer(&mut self) -> &mut Self::Writer {
@@ -134,7 +141,7 @@ mod tests {
             // The test may drop the receiver before the PTY.
             let _ = tx.send(event);
         });
-        (PanePty::new(pty, on_event), rx)
+        (PanePty::new(pty, on_event, Box::new(|_| {})).unwrap(), rx)
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::layout::PaneId;
 use crate::server::core::{Effect, Event, Settings, State, update};
-use crate::server::host::{Replies, take_focus};
+use crate::server::host::{GraphicsReplies, Replies, take_focus};
 use crate::server::render::{self, ClientId, RenderMsg, ToClient};
 use crate::term::{self, CellSize, Colours, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
 
@@ -174,6 +174,7 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
         waiting: Vec::new(),
         colours: Colours::default(),
         cell: CellSize::default(),
+        graphics: false,
         hosts: HashMap::new(),
         focused: false,
         core: core.clone(),
@@ -194,6 +195,10 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
 struct Host {
     /// What it has yet to say of its colours.
     replies: Replies,
+    /// What it has yet to say of showing images.
+    graphics_replies: GraphicsReplies,
+    /// Whether it has said that it can.
+    graphics: bool,
     focused: bool,
     /// The size of one of its cells, unknown until it says.
     cell: CellSize,
@@ -217,6 +222,8 @@ struct Core {
     colours: Colours,
     /// The active client's cell size, or the last one there was.
     cell: CellSize,
+    /// Whether the active client's terminal shows images, or the last one did.
+    graphics: bool,
     hosts: HashMap<ClientId, Host>,
     /// Whether any client's terminal has the focus, as last told the state.
     focused: bool,
@@ -238,6 +245,7 @@ impl Core {
             }
             // Any message may have changed which client is the active one.
             self.fit_cell();
+            self.fit_graphics();
         }
     }
 
@@ -250,7 +258,7 @@ impl Core {
             CoreMsg::Input(id, bytes) => {
                 // A terminal's replies are not typing: taken out first, they
                 // activate no client and reach no pane.
-                let typed = self.hear(id, bytes);
+                let typed = self.hear(id, bytes)?;
                 // Before the input, so a pane is told before what follows.
                 self.fit_focus()?;
                 if !typed.is_empty() {
@@ -302,6 +310,8 @@ impl Core {
         // Focused until its terminal says otherwise, which it may never do.
         let host = Host {
             replies: Replies::default(),
+            graphics_replies: GraphicsReplies::default(),
+            graphics: false,
             focused: true,
             cell: CellSize::default(),
         };
@@ -326,21 +336,29 @@ impl Core {
         self.render(attach)
     }
 
-    /// Takes what a client's terminal has said of its colours and its focus
-    /// out of its input, tells the panes any new colours, and returns the rest.
-    fn hear(&mut self, id: ClientId, bytes: Vec<u8>) -> Vec<u8> {
+    /// Takes what a client's terminal has said of its colours, images and focus
+    /// out of its input, tells the panes any new colours and the render thread
+    /// that the client shows images, and returns the rest.
+    fn hear(&mut self, id: ClientId, bytes: Vec<u8>) -> Result<Vec<u8>, Stop> {
         let Some(host) = self.hosts.get_mut(&id) else {
-            return bytes;
+            return Ok(bytes);
         };
         let before = self.colours.clone();
-        let (typed, focused) = take_focus(host.replies.take(bytes, &mut self.colours));
+        let rest = host.replies.take(bytes, &mut self.colours);
+        let (rest, graphics) = host.graphics_replies.take(rest);
+        let (typed, focused) = take_focus(rest);
+        let shows = graphics == Some(true) && !host.graphics;
+        host.graphics |= shows;
         host.focused = focused.unwrap_or(host.focused);
         if self.colours != before {
             for input in self.panes.values() {
                 input.set_colours(&self.colours);
             }
         }
-        typed
+        if shows {
+            self.render(RenderMsg::Graphics(id, true))?;
+        }
+        Ok(typed)
     }
 
     /// Applies what a client typed, or holds it back while another client's
@@ -458,6 +476,21 @@ impl Core {
         }
     }
 
+    /// Tells the panes if whether the active client's terminal shows images
+    /// changed. With no client they keep the last answer.
+    fn fit_graphics(&mut self) {
+        let active = self.clients.last();
+        let Some(host) = active.and_then(|(id, _)| self.hosts.get(id)) else {
+            return;
+        };
+        if host.graphics != self.graphics {
+            self.graphics = host.graphics;
+            for input in self.panes.values() {
+                input.set_graphics(self.graphics);
+            }
+        }
+    }
+
     /// Tells the state if whether any client's terminal has the focus changed.
     fn fit_focus(&mut self) -> Result<(), Stop> {
         let focused = self.hosts.values().any(|host| host.focused);
@@ -540,6 +573,7 @@ impl Core {
             Ok((input, screen)) => {
                 input.set_colours(&self.colours);
                 input.set_cell(self.cell);
+                input.set_graphics(self.graphics);
                 self.panes.insert(pane, input);
                 self.render(RenderMsg::Open(pane, Box::new(screen)))
             }
@@ -997,6 +1031,23 @@ mod tests {
         second.wait_for("[4;432;720t");
     }
 
+    #[test]
+    fn a_pane_learns_that_images_work_and_the_reply_is_not_typed() {
+        // After a byte, asks whether an image can be sent and shows the answer
+        // without its escapes, then the next byte it reads.
+        let script = "stty raw -echo; printf 'ready '; head -c 1 >/dev/null
+            printf '\\033_Gi=1,a=q,s=1,v=1,f=24;AAAA\\033\\\\'
+            head -c 11 | tr -d '\\033\\\\'; printf ' then:'; head -c 1; sleep 60";
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
+        let mut term = Term::attach(&server);
+        term.wait_for("ready");
+        term.send(b"\x1b_Gi=31,e=T,U=1;OK\x1b\\");
+        term.send(b"a");
+        term.wait_for("_Gi=1;OK");
+        term.send(b"b");
+        term.wait_for("then:b");
+    }
+
     /// A session whose pane asks to be told of its focus, and shows what it
     /// reads.
     fn told_of_focus() -> (Server, Term) {
@@ -1093,6 +1144,7 @@ mod tests {
             waiting: Vec::new(),
             colours: Colours::default(),
             cell: CellSize::default(),
+            graphics: false,
             hosts: HashMap::new(),
             focused: false,
             core,

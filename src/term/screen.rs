@@ -1,23 +1,25 @@
 //! The render side of a pane: copying and resizing its terminal.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll as GridScroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Cell as GridCell;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle as BackendCursorStyle};
 
+use super::graphics::{Images, SharedImages};
 use super::listener::Listener;
 use super::{
-    CellSize, Cursor, CursorStyle, Highlight, Modes, MouseModes, Reports, Screen, Scroll,
-    ScrollPosition, Size, Snapshot, cell,
+    Cell, CellSize, Color, Cursor, CursorStyle, Highlight, ImageCell, Modes, MouseModes, Reports,
+    Screen, Scroll, ScrollPosition, Size, Snapshot, cell, diacritic_index,
 };
 
 /// How far outside the view a wrapped line is followed to find its matches.
@@ -35,6 +37,8 @@ const UNSET_CURSOR: BackendCursorStyle = BackendCursorStyle {
 pub struct PaneScreen {
     term: Arc<FairMutex<Term<Listener>>>,
     listener: Listener,
+    /// Looked up for placeholders, and filled by the pane's thread.
+    images: SharedImages,
     /// Whether the view may be away from the live screen.
     scrolling: bool,
     /// The mouse modes the owner was last told of.
@@ -68,6 +72,7 @@ impl PaneScreen {
         Self {
             term: Arc::new(FairMutex::new(term)),
             listener,
+            images: SharedImages::default(),
             scrolling: false,
             mouse: MouseModes::default(),
             pattern: None,
@@ -79,6 +84,103 @@ impl PaneScreen {
     /// The terminal, for the thread that feeds it.
     pub(super) fn term(&self) -> Arc<FairMutex<Term<Listener>>> {
         self.term.clone()
+    }
+
+    /// The images, for the thread that receives them.
+    pub(super) fn images(&self) -> SharedImages {
+        self.images.clone()
+    }
+}
+
+/// A placeholder cell of a snapshot, as the program wrote it.
+struct Placeholder {
+    /// Its index in the cells.
+    at: usize,
+    fg: Color,
+    underline: Color,
+    bg: Color,
+    /// The row, the column and the most significant byte of the image's id.
+    written: [Option<u16>; 3],
+}
+
+impl Placeholder {
+    fn new(at: usize, cell: &GridCell) -> Self {
+        let mut written = [None; 3];
+        let marks = cell.zerowidth().unwrap_or_default();
+        for (slot, &mark) in written.iter_mut().zip(marks) {
+            *slot = diacritic_index(mark);
+        }
+        Self {
+            at,
+            fg: cell::color(cell.fg),
+            underline: cell.underline_color().map_or(Color::Default, cell::color),
+            bg: cell::color(cell.bg),
+            written,
+        }
+    }
+}
+
+/// An id written as a colour.
+fn colour_number(color: Color) -> Option<u32> {
+    match color {
+        Color::Default => None,
+        Color::Indexed(index) => Some(index.into()),
+        Color::Rgb(r, g, b) => Some(u32::from_be_bytes([0, r, g, b])),
+    }
+}
+
+/// Puts the image cells in place of the placeholders, which are in the order of
+/// their cells. What a placeholder leaves out, it takes from the one to its
+/// left; those of an unknown image or row stay blank.
+fn resolve(cells: &mut [Cell], cols: usize, placeholders: &[Placeholder], images: &Images) {
+    // The one before, with its row, column and most significant byte.
+    let mut before: Option<(&Placeholder, u16, u16, u16)> = None;
+    for placeholder in placeholders {
+        let left = before.filter(|(left, ..)| {
+            left.at + 1 == placeholder.at
+                && !placeholder.at.is_multiple_of(cols)
+                && left.fg == placeholder.fg
+                && left.underline == placeholder.underline
+        });
+        let [row, col, high] = placeholder.written;
+        let found = match (row, col, left) {
+            (None, _, Some((_, row, col, high))) => Some((row, col.saturating_add(1), high)),
+            (None, _, None) => None,
+            (Some(row), None, left) => Some(match left {
+                Some((_, last, col, high)) if last == row => (row, col.saturating_add(1), high),
+                _ => (row, 0, 0),
+            }),
+            (Some(row), Some(col), left) => {
+                let inherited = left
+                    .filter(|&(_, last, before, _)| {
+                        last == row && before.checked_add(1) == Some(col)
+                    })
+                    .map(|(_, _, _, high)| high);
+                Some((row, col, high.or(inherited).unwrap_or(0)))
+            }
+        };
+        before = found.map(|(row, col, high)| (placeholder, row, col, high));
+        let Some((row, col, high)) = found else {
+            continue;
+        };
+        let (Some(low), Ok(high)) = (colour_number(placeholder.fg), u8::try_from(high)) else {
+            continue;
+        };
+        // 256 colours and 24 bits both leave the top byte to the third mark.
+        let id = u32::from(high) << 24 | low;
+        let placement = colour_number(placeholder.underline).unwrap_or(0);
+        let Some((image, placement)) = images.get(id, placement) else {
+            continue;
+        };
+        let cell = &mut cells[placeholder.at];
+        // Without the highlights of scroll mode.
+        cell.bg = placeholder.bg;
+        cell.image = Some(ImageCell {
+            image,
+            placement,
+            row,
+            col,
+        });
     }
 }
 
@@ -268,24 +370,31 @@ impl Screen for PaneScreen {
         let selection = content.selection;
         let at = content.cursor.point;
         let highlight = self.highlight;
-        into.cells.extend(content.display_iter.map(|item| {
-            let mut cell = cell::convert(item.cell);
-            let next = matches.partition_point(|found| *found.end() < item.point);
-            if matches
-                .get(next)
-                .is_some_and(|found| found.contains(&item.point))
-            {
-                (cell.fg, cell.bg) = (highlight.text, highlight.background);
-            }
-            // A hidden cursor, so that the ends of the selection are included.
-            if selection.is_some_and(|range| range.contains_cell(&item, at, CursorShape::Hidden)) {
-                match highlight.selection {
-                    Some(color) => (cell.bg, cell.attrs.inverse) = (color, false),
-                    None => cell.attrs.inverse = !cell.attrs.inverse,
+        let mut placeholders = Vec::new();
+        into.cells
+            .extend(content.display_iter.enumerate().map(|(index, item)| {
+                if item.cell.c == cell::PLACEHOLDER {
+                    placeholders.push(Placeholder::new(index, item.cell));
                 }
-            }
-            cell
-        }));
+                let mut cell = cell::convert(item.cell);
+                let next = matches.partition_point(|found| *found.end() < item.point);
+                if matches
+                    .get(next)
+                    .is_some_and(|found| found.contains(&item.point))
+                {
+                    (cell.fg, cell.bg) = (highlight.text, highlight.background);
+                }
+                // A hidden cursor, so that the ends of the selection are included.
+                if selection
+                    .is_some_and(|range| range.contains_cell(&item, at, CursorShape::Hidden))
+                {
+                    match highlight.selection {
+                        Some(color) => (cell.bg, cell.attrs.inverse) = (color, false),
+                        None => cell.attrs.inverse = !cell.attrs.inverse,
+                    }
+                }
+                cell
+            }));
         let point = content.cursor.point;
         into.cursor = (content.cursor.shape != CursorShape::Hidden).then(|| Cursor {
             col: point.column.0 as u16,
@@ -311,6 +420,16 @@ impl Screen for PaneScreen {
         });
         let mouse = mouse_modes(content.mode);
         drop(term);
+        // Not locked before: the store is never held with the terminal.
+        if !placeholders.is_empty() {
+            let images = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+            resolve(
+                &mut into.cells,
+                into.size.cols.into(),
+                &placeholders,
+                &images,
+            );
+        }
         if mouse != self.mouse {
             self.mouse = mouse;
             self.listener.mouse(mouse);
@@ -513,6 +632,81 @@ mod tests {
         assert!(!unnamed.id().is_empty());
         assert_eq!(links[4], Some(unnamed));
         assert_eq!(links[5], None);
+    }
+
+    /// A screen holding image 42, or 42 + 2^25 for `high`, of 3 by 2 cells.
+    fn with_image(id: u32) -> PaneScreen {
+        let (screen, _rx) = screen(8, 3);
+        let body = format!("a=T,U=1,i={id},f=100,c=3,r=2;AAAA");
+        screen
+            .images()
+            .lock()
+            .unwrap()
+            .command(body.as_bytes(), false);
+        screen
+    }
+
+    /// The row and column of each image cell of the first line.
+    fn parts(snapshot: &Snapshot) -> Vec<Option<(u16, u16)>> {
+        snapshot.cells[..usize::from(snapshot.size.cols)]
+            .iter()
+            .map(|cell| cell.image.as_ref().map(|part| (part.row, part.col)))
+            .collect()
+    }
+
+    fn placeholder(marks: &[u16]) -> String {
+        let marks = marks.iter().map(|&n| crate::term::diacritic(n).unwrap());
+        std::iter::once('\u{10EEEE}').chain(marks).collect()
+    }
+
+    #[test]
+    fn placeholders_become_image_cells() {
+        let mut screen = with_image(42);
+        let row = [placeholder(&[1]), placeholder(&[]), placeholder(&[1, 2])].concat();
+        feed(&screen, &format!("\x1b[38;5;42;44m{row}\x1b[m|"));
+        let got = snapshot(&mut screen);
+        assert_eq!(
+            parts(&got)[..4],
+            [Some((1, 0)), Some((1, 1)), Some((1, 2)), None]
+        );
+        let first = &got.cells[0];
+        assert_eq!((first.ch, first.bg), (' ', Color::Indexed(4)));
+        assert_eq!(first.zerowidth, None);
+        assert_eq!(got.cells[3].ch, '|');
+    }
+
+    #[test]
+    fn an_image_id_is_the_colour_and_the_third_mark() {
+        let id = 2 << 24 | 0x010203;
+        let mut screen = with_image(id);
+        let row = [
+            placeholder(&[0, 0, 2]),
+            placeholder(&[0]),
+            placeholder(&[0, 2]),
+        ]
+        .concat();
+        feed(&screen, &format!("\x1b[38;2;1;2;3m{row}"));
+        let got = snapshot(&mut screen);
+        assert_eq!(parts(&got)[..3], [Some((0, 0)), Some((0, 1)), Some((0, 2))]);
+    }
+
+    #[test]
+    fn what_cannot_be_told_is_blank() {
+        let mut screen = with_image(42);
+        // Another image, no row and nothing to the left, another colour to the
+        // left, and no placement of that id.
+        let alone = placeholder(&[]);
+        let rows = [
+            format!("\x1b[38;5;41m{}", placeholder(&[0, 0])),
+            format!("\x1b[38;5;42m {alone}"),
+            format!("{}\x1b[38;5;41m{alone}", placeholder(&[0, 0])),
+            format!("\x1b[38;5;42;58;5;7m{}", placeholder(&[0, 0])),
+        ];
+        feed(&screen, &rows.concat());
+        let got = snapshot(&mut screen);
+        let want = [None, None, None, Some((0, 0)), None, None];
+        assert_eq!(parts(&got)[..6], want);
+        assert!(got.cells.iter().all(|cell| cell.ch == ' '));
     }
 
     #[test]

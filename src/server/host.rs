@@ -9,7 +9,8 @@ macro_rules! ask {
     };
 }
 
-/// Asks for the foreground, background, cursor and first 16 palette colours.
+/// Asks for the foreground, background, cursor and first 16 palette colours,
+/// whether images can be placed as placeholders, and the terminal's name.
 pub const QUERY: &[u8] = concat!(
     ask!("10"),
     ask!("11"),
@@ -30,6 +31,10 @@ pub const QUERY: &[u8] = concat!(
     ask!("4;13"),
     ask!("4;14"),
     ask!("4;15"),
+    // kitty's feature query, about `a=T,U=1`, and then XTVERSION, as older
+    // terminals with placeholders do not know the former.
+    "\x1b_Gi=31,a=q,e=T,U=1\x1b\\",
+    "\x1b[>q",
 )
 .as_bytes();
 
@@ -38,6 +43,16 @@ const ALL: u32 = (1 << 19) - 1;
 
 /// The most of a cut reply that is held back.
 const LIMIT: usize = 64;
+
+/// How the replies about images start: to the feature query, and to XTVERSION.
+const FEATURES: &[u8] = b"\x1b_Gi=";
+const NAME: &[u8] = b"\x1bP>|";
+
+/// The terminals known to draw placeholders, by the start of their names.
+const KNOWN: [&str; 2] = ["kitty", "ghostty"];
+
+/// The longest reply about images that is waited for; names can be long.
+const GRAPHICS_LIMIT: usize = 256;
 
 /// Takes every focus report out of `input`. Returns the rest, and what the
 /// last report said: whether the client's terminal has the focus. A report cut
@@ -97,6 +112,100 @@ impl Replies {
         typed.extend_from_slice(&bytes[at..]);
         typed
     }
+}
+
+/// What one client's terminal has said of showing images.
+#[derive(Debug, Default)]
+pub struct GraphicsReplies {
+    features: bool,
+    name: bool,
+    supported: bool,
+    /// The start of a reply whose end has not arrived.
+    held: Vec<u8>,
+}
+
+impl GraphicsReplies {
+    /// Takes the replies out of `input`. Returns the rest, in order, and, if
+    /// there was a reply, whether the terminal is now known to show images.
+    pub fn take(&mut self, input: Vec<u8>) -> (Vec<u8>, Option<bool>) {
+        if self.features && self.name {
+            return (input, None);
+        }
+        let mut bytes = std::mem::take(&mut self.held);
+        bytes.extend(input);
+        let mut typed = Vec::with_capacity(bytes.len());
+        let mut heard = false;
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &bytes[at..];
+            match (frame(rest, FEATURES), frame(rest, NAME)) {
+                (Framed::Whole(body, length), _) => {
+                    self.features = true;
+                    self.supported |= confirms(body);
+                    heard = true;
+                    at += length;
+                }
+                (_, Framed::Whole(body, length)) => {
+                    self.name = true;
+                    self.supported |= known(body);
+                    heard = true;
+                    at += length;
+                }
+                (Framed::Cut, _) | (_, Framed::Cut) => {
+                    self.held = bytes.split_off(at);
+                    break;
+                }
+                _ => {
+                    typed.push(rest[0]);
+                    at += 1;
+                }
+            }
+        }
+        (typed, heard.then_some(self.supported))
+    }
+}
+
+/// What some input starts with, looking for one kind of reply about images.
+enum Framed<'a> {
+    /// What lies between the reply's start and its `ST`, and its whole length.
+    Whole(&'a [u8], usize),
+    Cut,
+    Other,
+}
+
+fn frame<'a>(bytes: &'a [u8], start: &[u8]) -> Framed<'a> {
+    let common = bytes.len().min(start.len());
+    // Alt-_ and Alt-P are two of these bytes, so fewer than three are not held.
+    if common < 3 || bytes[..common] != start[..common] {
+        return Framed::Other;
+    }
+    let window = &bytes[..bytes.len().min(GRAPHICS_LIMIT)];
+    for (end, &byte) in window.iter().enumerate().skip(start.len()) {
+        match byte {
+            0x1b => match window.get(end + 1) {
+                Some(b'\\') => return Framed::Whole(&window[start.len()..end], end + 2),
+                Some(_) => return Framed::Other,
+                None => break,
+            },
+            b' '..=b'~' => {}
+            _ => return Framed::Other,
+        }
+    }
+    if bytes.len() < GRAPHICS_LIMIT {
+        Framed::Cut
+    } else {
+        Framed::Other
+    }
+}
+
+/// Whether the reply to the feature query says `U=1` is supported.
+fn confirms(body: &[u8]) -> bool {
+    body.strip_suffix(b";OK")
+        .is_some_and(|keys| keys.split(|&byte| byte == b',').any(|key| key == b"U=1"))
+}
+
+fn known(name: &[u8]) -> bool {
+    KNOWN.iter().any(|known| name.starts_with(known.as_bytes()))
 }
 
 /// What some input starts with.
@@ -214,7 +323,8 @@ mod tests {
     /// What a terminal sends back for `QUERY`.
     fn every_reply() -> Vec<u8> {
         let query = std::str::from_utf8(QUERY).expect("ASCII");
-        query.replace('?', "rgb:12/34/56").into_bytes()
+        let (colours, _) = query.split_once("\x1b_").expect("colours come first");
+        colours.replace('?', "rgb:12/34/56").into_bytes()
     }
 
     #[test]
@@ -329,5 +439,60 @@ mod tests {
         assert_eq!(take(&mut replies, &mut colours, &input), b"");
         let typed = take(&mut replies, &mut colours, b"1");
         assert_eq!(typed, [&input[..], b"1"].concat());
+    }
+
+    #[test]
+    fn a_terminal_shows_images_if_it_confirms_them_or_is_known() {
+        for (reply, shows) in [
+            (&b"\x1b_Gi=31,e=T,U=1;OK\x1b\\"[..], true),
+            (b"\x1b_Gi=31,e=T;OK\x1b\\", false),
+            (b"\x1b_Gi=31;OK\x1b\\", false),
+            (b"\x1b_Gi=31,e=T,U=1;EINVAL:x\x1b\\", false),
+            (b"\x1bP>|kitty(0.35.2)\x1b\\", true),
+            (b"\x1bP>|ghostty 1.0.0\x1b\\", true),
+            (b"\x1bP>|foot(1.20.0)\x1b\\", false),
+        ] {
+            let got = GraphicsReplies::default().take(reply.to_vec());
+            assert_eq!(got, (Vec::new(), Some(shows)));
+        }
+    }
+
+    #[test]
+    fn a_yes_is_not_undone_and_both_replies_end_the_search() {
+        let mut replies = GraphicsReplies::default();
+        let both = b"a\x1b_Gi=31,e=T,U=1;OK\x1b\\b\x1bP>|other\x1b\\c";
+        assert_eq!(replies.take(both.to_vec()), (b"abc".to_vec(), Some(true)));
+        assert_eq!(replies.take(both.to_vec()), (both.to_vec(), None));
+    }
+
+    #[test]
+    fn a_graphics_reply_cut_anywhere_is_not_typed() {
+        for reply in [
+            &b"\x1b_Gi=31,e=T,U=1;OK\x1b\\"[..],
+            b"\x1bP>|kitty(0.35.2)\x1b\\",
+        ] {
+            let input = [b"ab", reply, b"cd"].concat();
+            for cut in 0..=input.len() {
+                let mut replies = GraphicsReplies::default();
+                let (mut typed, first) = replies.take(input[..cut].to_vec());
+                let (rest, second) = replies.take(input[cut..].to_vec());
+                typed.extend(rest);
+                // One or two bytes of it cannot be told from a key.
+                if cut == 3 || cut == 4 {
+                    assert_eq!(typed, input, "cut at {cut}");
+                } else {
+                    assert_eq!(typed, b"abcd", "cut at {cut}");
+                    assert_eq!(first.or(second), Some(true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alt_underscore_and_alt_p_are_not_held() {
+        let mut replies = GraphicsReplies::default();
+        for input in [&b"\x1b_"[..], b"\x1bP", b"\x1b_x", b"\x1b_G\r", b"\x1bP>x"] {
+            assert_eq!(replies.take(input.to_vec()), (input.to_vec(), None));
+        }
     }
 }

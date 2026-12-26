@@ -1,6 +1,8 @@
+Status: done 2026-12-26
+
 # Images, first slice
 **Goal:** A program that shows images with kitty's Unicode placeholders works in a pane, on kitty
-and Ghostty hosts.   **ADR:** [0038](../../decisions/0038-images.md) (proposed)
+and Ghostty hosts.   **ADR:** [0038](../../decisions/0038-images.md) (accepted)
 ## Decisions
 - `Cell` carries an `Arc` to its image, as it does its `Link`, so compose, slides and `fit` need
   no change and a viewer finds the images to upload by scanning its frame.

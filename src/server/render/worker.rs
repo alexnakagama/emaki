@@ -48,6 +48,8 @@ pub(in crate::server) enum RenderMsg {
     ClientSize(ClientId, Size),
     /// Another client became the active one.
     Active(ClientId),
+    /// Whether a client's terminal shows images.
+    Graphics(ClientId, bool),
     Detach(ClientId),
     Ack(ClientId),
     Exit,
@@ -124,6 +126,12 @@ impl Worker {
                 }
             }
             RenderMsg::Active(id) => self.active = Some(id),
+            RenderMsg::Graphics(id, supported) => {
+                if let Some(viewer) = self.viewer(id) {
+                    viewer.graphics = supported;
+                    viewer.pacer.request();
+                }
+            }
             RenderMsg::Detach(id) => {
                 if let Some(at) = self.viewers.iter().position(|viewer| viewer.id == id) {
                     let_go(self.viewers.remove(at), ToClient::Detached);
@@ -185,8 +193,14 @@ impl Worker {
     }
 }
 
-/// Tells a client why it is dropped.
-fn let_go(viewer: Viewer, last: ToClient) {
+/// Takes the images back from a client's terminal and tells it why it is
+/// dropped.
+fn let_go(mut viewer: Viewer, last: ToClient) {
+    let mut bytes = Vec::new();
+    viewer.uploads.clear(&mut bytes);
+    if !bytes.is_empty() {
+        let _ = viewer.sender.send(ToClient::Frame(bytes));
+    }
     // It may be gone already.
     let _ = viewer.sender.send(last);
 }
@@ -232,13 +246,14 @@ pub(in crate::server) fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::mpsc::channel;
     use std::thread::{self, JoinHandle};
 
     use super::*;
     use crate::layout::{Workspace, Workspaces};
     use crate::term::testing::Host;
-    use crate::term::{Cell, Snapshot};
+    use crate::term::{Cell, Image, ImageCell, Snapshot, VirtualPlacement};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
     /// Long enough for a frame that should not come.
@@ -246,10 +261,23 @@ mod tests {
     const PANE: PaneId = PaneId(0);
     const VIEW: Size = Size { cols: 20, rows: 1 };
 
-    /// Fills the screen with the letter last sent to it.
+    /// Fills the screen with the letter last sent to it. After an `I` the first
+    /// cell shows an image.
     struct Fake {
         letters: Receiver<char>,
         letter: char,
+        image: Arc<Image>,
+    }
+
+    fn image() -> Arc<Image> {
+        Arc::new(Image {
+            id: 7,
+            format: 100,
+            width: 0,
+            height: 0,
+            zlib: false,
+            data: b"abcd".to_vec(),
+        })
     }
 
     impl Screen for Fake {
@@ -262,6 +290,18 @@ mod tests {
             into.size = Size { cols: 9, rows: 1 };
             into.cells.clear();
             into.cells.resize(9, cell);
+            if self.letter == 'I' {
+                into.cells[0].image = Some(ImageCell {
+                    image: self.image.clone(),
+                    placement: VirtualPlacement {
+                        id: 0,
+                        cols: 1,
+                        rows: 1,
+                    },
+                    row: 0,
+                    col: 0,
+                });
+            }
         }
 
         fn resize(&mut self, _: Size) {}
@@ -296,6 +336,7 @@ mod tests {
             let screen = Fake {
                 letters: fake,
                 letter: 'a',
+                image: image(),
             };
             let rig = Self {
                 render,
@@ -613,5 +654,34 @@ mod tests {
         assert!(is_blank(&mut host));
         rig.send(RenderMsg::Ack(ClientId(1)));
         assert_eq!(client.recv_timeout(QUIET), Err(RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn images_go_only_to_a_client_that_shows_them_and_are_taken_back() {
+        let rig = Rig::new();
+        let plain = rig.attach(1);
+        let shows = rig.attach(2);
+        frame(&plain);
+        frame(&shows);
+        rig.send(RenderMsg::Graphics(ClientId(2), true));
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.send(RenderMsg::Ack(ClientId(2)));
+        rig.show('I');
+
+        let got = frame(&plain);
+        assert!(!got.contains("\x1b_G") && !got.contains('\u{10eeee}'));
+        // The new setting alone may have drawn a frame first.
+        let mut got = frame(&shows);
+        if !got.contains("\x1b_G") {
+            rig.send(RenderMsg::Ack(ClientId(2)));
+            got = frame(&shows);
+        }
+        assert!(got.contains("\x1b_Ga=t,i=7,") && got.contains('\u{10eeee}'));
+
+        rig.send(RenderMsg::Detach(ClientId(2)));
+        assert_eq!(frame(&shows), "\x1b_Ga=d,d=I,i=7,q=2\x1b\\");
+        assert_eq!(shows.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
+        rig.send(RenderMsg::Detach(ClientId(1)));
+        assert_eq!(plain.recv_timeout(TIMEOUT), Ok(ToClient::Detached));
     }
 }

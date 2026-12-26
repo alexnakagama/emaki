@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use crate::term::{Attrs, Color, Underline};
+use crate::term::{Attrs, Color, ImageCell, Underline};
 
 /// Appends the sequence that selects this style, whatever was selected before.
 pub(super) fn write_style(out: &mut Vec<u8>, fg: Color, bg: Color, attrs: Attrs) {
@@ -30,6 +30,21 @@ pub(super) fn write_style(out: &mut Vec<u8>, fg: Color, bg: Color, attrs: Attrs)
         write_underline_color(out, attrs.underline_color);
     }
     write_color(out, fg, 30);
+    write_color(out, bg, 40);
+    out.push(b'm');
+}
+
+/// Appends the style that tells the host which image and placement the
+/// placeholder that follows belongs to: the foreground and the underline colour,
+/// 24 bits of id each.
+pub(super) fn write_image_style(out: &mut Vec<u8>, image: &ImageCell, bg: Color) {
+    let rgb = |id: u32| {
+        let [_, r, g, b] = id.to_be_bytes();
+        Color::Rgb(r, g, b)
+    };
+    out.extend_from_slice(b"\x1b[0");
+    write_underline_color(out, rgb(image.placement.id));
+    write_color(out, rgb(image.image.id), 30);
     write_color(out, bg, 40);
     out.push(b'm');
 }

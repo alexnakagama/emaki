@@ -13,6 +13,7 @@ mod prompt;
 mod slide;
 mod style;
 mod theme;
+mod upload;
 mod viewer;
 mod worker;
 

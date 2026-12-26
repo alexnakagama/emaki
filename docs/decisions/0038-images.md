@@ -1,6 +1,6 @@
 # 0038: Images
 
-Status: proposed (2026-12-26); would extend [0008](0008-render-frames.md) and
+Status: accepted (2026-12-26); extends [0008](0008-render-frames.md) and
 [0037](0037-pixel-size.md)
 
 **Context.** Programs in a pane cannot show images: vte 0.15 discards every APC string, which
@@ -39,31 +39,46 @@ PTY -> filter (term) -> backend grid: placeholder cells ---> snapshot -> compose
             \--------> image store: data, sizes ------------/      viewer: uploads --/
 ```
 
-- **Interception.** `PanePty`'s reader becomes a filter that takes `ESC _ G … ST` out of the
-  bytes before the backend parses them. It sees them in order, so its replies precede that to a
-  following `CSI c`, which programs rely on to detect support. It needs no terminal lock. After
-  a command it wakes render itself, as the backend may have parsed nothing.
+- **Interception.** `PanePty`'s reader is a filter that takes `ESC _ G … ST` out of the bytes
+  before the backend parses them, and passes every other byte unchanged. It sees them in order,
+  so its replies precede that to a following `CSI c`, which programs rely on to detect support.
+  It needs no terminal lock. A read that held only commands fails with `Interrupted`, as 0
+  would mean the end. After a command it wakes render itself, as the backend may have parsed
+  nothing.
 - **Store.** Each pane has one, behind its own mutex, shared by the pane's thread and its
-  `PaneScreen`. The lock is held briefly and never while taking the terminal's. The data stays
-  as the program sent it, in base64; emaki decodes no images. A pane keeps at most 64 MiB and
-  drops its oldest images first.
-- **Ids.** Programs in different panes pick the same ids, so each transmission gets a 24-bit id
-  unique in the server. Sending an id again makes a new one, so its cells count as changed.
-- **Cells.** `Cell` gains the image, placement, row and column, resolved in `snapshot`. They are
-  explicit because the protocol's inheritance from the left breaks when a pane is cut, and
-  apart from `fg` because search and selection recolour it.
+  `PaneScreen`. The lock is held briefly and never together with the terminal's. The data
+  stays as the program sent it, in base64; emaki decodes no images, but refuses data that is
+  not base64, as it goes on to host terminals. A pane keeps at most 64 MiB and 4096 images,
+  dropping the oldest first, and an image at most 64 placements. Images are stored whether or
+  not a host can show them; only replies depend on it.
+- **Ids.** Programs in different panes pick the same ids, so each transmission gets a 24-bit
+  id unique in the server. Sending an id again makes a new one, so its cells count as changed.
+- **Cells.** `Cell` gains an `Arc` to the image, with the placement, row and column, so compose,
+  slides and cropping need no change. `snapshot` resolves them from left to right in a row;
+  they are explicit because the protocol's inheritance from the left breaks when a pane is
+  cut, and apart from `fg` because search and selection recolour it. A placeholder that cannot
+  be resolved is blank.
+- **Drawing.** An image cell is sent as its placeholder, row and column, styled with the image
+  id as the foreground, the placement id as the underline colour and the cell's background.
+  Dim, inverse and highlights are left out. A row or column past the 297 that have a combining
+  character is a space.
 - **Clients.** `Viewer` tracks which images its terminal has. It uploads missing ones ahead of
   use, at most 1 MiB per frame so that typing is not held up, and draws their cells blank until
-  then. It deletes images that are gone, and all of its own before `Detached`. Uploads ask for
-  no replies (`q=2`). They travel in `Frame`, so the protocol version stays 4.
+  then. It keeps a `Weak` for each and deletes the images that no longer upgrade, so leaving a
+  workspace does not upload again; before the client is let go it deletes all of its own.
+  Uploads ask for no replies (`q=2`). They travel in `Frame`, so the protocol version stays 4.
 - **Host support.** The server asks each client's terminal with the feature query
   (`a=q,e=T,U=1`) and for its name (`CSI > q`), since older terminals with placeholders do not
-  know that query. A terminal counts if it confirms `U=1` or is a known one. Others get blanks.
-  Programs are told that images work only if the active client's terminal can show them.
+  know that query. A terminal counts if it confirms `U=1` or calls itself `kitty` or `ghostty`.
+  Others get blanks. Programs are told that images work only if the active client's terminal
+  can show them; with no client, the last answer holds.
 
 **First slice.** Direct transmission (`t=d`) in chunks, of `f=24`, `f=32` and `f=100`, with or
-without `o=z`; virtual placements (`U=1`); delete by id; support queries; upload to clients.
-Everything else is answered with an error, if the program gave an id and did not silence it.
+without `o=z`; virtual placements (`U=1`), made with the image or by `a=p`; deletion by id;
+support and feature queries; upload to clients. Deletes by position on the screen succeed and
+do nothing, as they never touch virtual placements. Image numbers, other deletes, classic
+placements, other transmissions and animation are answered with an error, if the program gave
+an id or number and did not silence it. There is no config option.
 
 **Follow-ups**, each its own plan, in this order:
 
@@ -78,17 +93,29 @@ Everything else is answered with an error, if the program gave an id and did not
 
 - Programs that only use classic placements show nothing until follow-up 1.
 - An image loses its cells when text overwrites them, as the protocol intends.
+- A cell that inherits its row or column is blank at the start of a line wrapped by a resize,
+  as inheritance does not cross lines.
+- The first shell can ask before its host has replied, and is then told nothing, so it takes
+  images as unsupported. Programs started later are unaffected.
+- A reply about graphics of which only one or two bytes arrive in a read reaches the pane as
+  typing, as those cannot be told from Alt-_ or Alt-P.
 - A client that is killed leaves its images in the host until the host's quota evicts them.
 - A session with many image panes can hold 64 MiB for each.
 
 **Checked.** alacritty_terminal 0.26 drops the APC and keeps placeholder cells, their combining
 characters and colour, through narrowing, widening and scrolling into history. The placeholder
-rules and the feature query are from kitty's `graphics-protocol.rst`.
+rules and the feature query are from kitty's `graphics-protocol.rst`. By hand on kitty, with
+`kitten icat --unicode-placeholder`: the image stays through scrolling, splits, zoom, a change
+of workspace, a resize of the window, and detaching and attaching, and typing stays responsive
+during an upload.
 
 **Not checked.**
 
+- Ghostty, which was not installed: its reply to `CSI > q`, and whether it keeps uploaded
+  images when the screen is cleared on a resize. Two different hosts attached at once were not
+  tried with it either.
 - Which programs use placeholders inside emaki, where `TERM` is `xterm-256color`.
-- Which host terminals beside kitty draw them. Yazi's documentation lists Ghostty, Rio and Rex.
+- Which other host terminals draw them. Yazi's documentation lists Ghostty, Rio and Rex.
 
 **Revisit if** the programs people use turn out to need exact classic behaviour, or the backend
 gains graphics support.

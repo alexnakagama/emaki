@@ -5,6 +5,8 @@
 mod cell;
 mod colours;
 mod cwd;
+mod graphics;
+mod image;
 mod link;
 mod listener;
 mod pane;
@@ -17,6 +19,7 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 
 pub use colours::{ColourId, Colours, Rgb};
+pub use image::{Image, ImageCell, VirtualPlacement, diacritic, diacritic_index};
 pub use link::Link;
 pub use pane::{PaneInput, spawn};
 pub use screen::PaneScreen;
@@ -243,6 +246,8 @@ pub struct Cell {
     pub attrs: Attrs,
     pub width: CellWidth,
     pub link: Option<Link>,
+    /// The part of an image shown here, over `bg`. The cell is otherwise blank.
+    pub image: Option<ImageCell>,
 }
 
 impl Default for Cell {
@@ -256,6 +261,7 @@ impl Default for Cell {
             attrs: Attrs::default(),
             width: CellWidth::Narrow,
             link: None,
+            image: None,
         }
     }
 }
