@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 
-use crate::term::Size;
+use crate::term::{CellSize, Size};
 
 /// Switches to the alternate screen.
 const ENTER: &[u8] = b"\x1b[?1049h";
@@ -95,6 +95,17 @@ pub(super) fn size_of(output: impl AsFd) -> io::Result<Size> {
         cols: size.ws_col,
         rows: size.ws_row,
     })
+}
+
+/// The size of a cell of the terminal behind `output`, 0 where it does not say.
+pub(super) fn cell_of(output: impl AsFd) -> CellSize {
+    let Ok(size) = tcgetwinsize(output) else {
+        return CellSize::default();
+    };
+    CellSize {
+        width: size.ws_xpixel.checked_div(size.ws_col).unwrap_or(0),
+        height: size.ws_ypixel.checked_div(size.ws_row).unwrap_or(0),
+    }
 }
 
 impl Drop for Terminal {
@@ -221,6 +232,27 @@ mod tests {
             rows: 30,
         };
         assert_eq!(set(100, 30), known);
+    }
+
+    #[test]
+    fn a_cell_is_the_window_in_pixels_over_its_cells() {
+        let (_master, tty) = pty();
+        let cell = |ws_col, ws_row, ws_xpixel, ws_ypixel| {
+            let size = Winsize {
+                ws_col,
+                ws_row,
+                ws_xpixel,
+                ws_ypixel,
+            };
+            tcsetwinsize(&tty, size).unwrap();
+            let cell = cell_of(&tty);
+            (cell.width, cell.height)
+        };
+        assert_eq!(cell(100, 30, 1005, 600), (10, 20));
+        assert_eq!(cell(100, 30, 0, 0), (0, 0));
+        assert_eq!(cell(0, 0, 1000, 600), (0, 0));
+        let null = File::open("/dev/null").unwrap();
+        assert_eq!(cell_of(&null), CellSize::default());
     }
 
     #[test]

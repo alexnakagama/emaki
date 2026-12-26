@@ -140,9 +140,14 @@ mod tests {
     #[test]
     fn resize_reaches_the_kernel() {
         let (mut pty, _events) = start("sleep 60");
-        pty.on_resize(size(100, 30));
+        pty.on_resize(WindowSize {
+            cell_width: 10,
+            cell_height: 20,
+            ..size(100, 30)
+        });
         let winsize = tcgetwinsize(pty.pty.file()).unwrap();
         assert_eq!((winsize.ws_col, winsize.ws_row), (100, 30));
+        assert_eq!((winsize.ws_xpixel, winsize.ws_ypixel), (1000, 600));
     }
 
     #[test]

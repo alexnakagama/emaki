@@ -20,7 +20,7 @@ use signal_hook::iterator::Signals;
 use crate::client::terminal::Terminal;
 use crate::protocol::name::Name;
 use crate::protocol::{ClientMsg, ServerMsg, VERSION};
-use crate::term::Size;
+use crate::term::{CellSize, Size};
 
 /// How long the server may take to greet us.
 const GREETING: Duration = Duration::from_secs(5);
@@ -48,7 +48,7 @@ pub fn run(dir: &Path, name: &Name, takeover: bool) -> io::Result<End> {
     let mut signals = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT])?;
     let size = terminal::size_of(io::stdout())?;
     let stream = connect::connect(dir, name, size)?;
-    greet(&stream, size, takeover)?;
+    greet(&stream, size, terminal::cell_of(io::stdout()), takeover)?;
 
     // Restores the terminal when dropped, on every way out of here.
     let _terminal = Terminal::enter()?;
@@ -65,6 +65,8 @@ pub fn run(dir: &Path, name: &Name, takeover: bool) -> io::Result<End> {
                 if signal != SIGWINCH {
                     leave(&to, &leaving);
                 } else if let Ok(size) = terminal::size_of(io::stdout()) {
+                    // First, so a pane's new size comes with the new cell.
+                    send(&to, &ClientMsg::Cell(terminal::cell_of(io::stdout())));
                     send(&to, &ClientMsg::Resize(size));
                 }
             }
@@ -93,15 +95,16 @@ fn check(is_terminal: bool, socket: Option<&OsStr>) -> io::Result<()> {
     Ok(())
 }
 
-/// Checks the server's version and tells it ours.
-fn greet(mut stream: &UnixStream, size: Size, takeover: bool) -> io::Result<()> {
+/// Checks the server's version, tells it ours and then the size of a cell.
+fn greet(mut stream: &UnixStream, size: Size, cell: CellSize, takeover: bool) -> io::Result<()> {
     check_version(stream)?;
     let hello = ClientMsg::Hello {
         version: VERSION,
         size,
         takeover,
     };
-    hello.write(&mut stream)
+    hello.write(&mut stream)?;
+    ClientMsg::Cell(cell).write(&mut stream)
 }
 
 /// Reads the server's greeting, which must name our version.
@@ -177,6 +180,10 @@ mod tests {
     use super::*;
 
     const SIZE: Size = Size { cols: 80, rows: 24 };
+    const CELL: CellSize = CellSize {
+        width: 10,
+        height: 20,
+    };
 
     fn read(from: &mut UnixStream) -> Option<ClientMsg> {
         ClientMsg::read(from).unwrap()
@@ -195,7 +202,7 @@ mod tests {
     fn a_server_of_another_version_is_refused() {
         let (client, mut server) = UnixStream::pair().unwrap();
         ServerMsg::Version(VERSION + 1).write(&mut server).unwrap();
-        let error = greet(&client, SIZE, false).unwrap_err();
+        let error = greet(&client, SIZE, CELL, false).unwrap_err();
         assert!(error.to_string().contains("protocol"), "{error}");
         drop(client);
         assert_eq!(read(&mut server), None);
@@ -205,13 +212,14 @@ mod tests {
     fn a_server_of_our_version_is_greeted() {
         let (client, mut server) = UnixStream::pair().unwrap();
         ServerMsg::Version(VERSION).write(&mut server).unwrap();
-        greet(&client, SIZE, true).unwrap();
+        greet(&client, SIZE, CELL, true).unwrap();
         let hello = ClientMsg::Hello {
             version: VERSION,
             size: SIZE,
             takeover: true,
         };
         assert_eq!(read(&mut server), Some(hello));
+        assert_eq!(read(&mut server), Some(ClientMsg::Cell(CELL)));
     }
 
     /// Shows what a server says before closing the connection.

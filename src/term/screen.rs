@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::event_loop::Msg;
 use alacritty_terminal::grid::{Dimensions, Scroll as GridScroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -17,8 +16,8 @@ use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle as BackendCursorSty
 
 use super::listener::Listener;
 use super::{
-    Cursor, CursorStyle, Highlight, Modes, MouseModes, Reports, Screen, Scroll, ScrollPosition,
-    Size, Snapshot, cell,
+    CellSize, Cursor, CursorStyle, Highlight, Modes, MouseModes, Reports, Screen, Scroll,
+    ScrollPosition, Size, Snapshot, cell,
 };
 
 /// How far outside the view a wrapped line is followed to find its matches.
@@ -64,6 +63,8 @@ impl PaneScreen {
             ..Config::default()
         };
         let term = Term::new(config, &term_size(size), listener.clone());
+        // There is no sender yet, so this only records the size.
+        listener.resize(size);
         Self {
             term: Arc::new(FairMutex::new(term)),
             listener,
@@ -89,13 +90,13 @@ pub(super) fn clamp(size: Size) -> Size {
     }
 }
 
-/// The size as the PTY takes it. Pixel sizes are unknown.
-pub(super) fn window_size(size: Size) -> WindowSize {
+/// The size as the PTY takes it.
+pub(super) fn window_size(size: Size, cell: CellSize) -> WindowSize {
     WindowSize {
         num_cols: size.cols,
         num_lines: size.rows,
-        cell_width: 0,
-        cell_height: 0,
+        cell_width: cell.width,
+        cell_height: cell.height,
     }
 }
 
@@ -319,10 +320,7 @@ impl Screen for PaneScreen {
     fn resize(&mut self, size: Size) {
         let size = clamp(size);
         self.term.lock().resize(term_size(size));
-        // Absent only without a PTY; a failed send means the pane is gone.
-        if let Some(sender) = self.listener.sender().get() {
-            let _ = sender.send(Msg::Resize(window_size(size)));
-        }
+        self.listener.resize(size);
     }
 
     fn scroll(&mut self, scroll: Scroll) {

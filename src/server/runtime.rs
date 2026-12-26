@@ -14,7 +14,7 @@ use crate::layout::PaneId;
 use crate::server::core::{Effect, Event, Settings, State, update};
 use crate::server::host::{Replies, take_focus};
 use crate::server::render::{self, ClientId, RenderMsg, ToClient};
-use crate::term::{self, Colours, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
+use crate::term::{self, CellSize, Colours, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
 
 /// What the core thread is told.
 enum CoreMsg {
@@ -22,6 +22,8 @@ enum CoreMsg {
     Attach(ClientId, Size, bool, Sender<ToClient>),
     Input(ClientId, Vec<u8>),
     Resize(ClientId, Size),
+    /// The size of a cell of a client's terminal.
+    Cell(ClientId, CellSize),
     Detach(ClientId),
     PaneExited(PaneId),
     PaneMouse(PaneId, MouseModes),
@@ -136,6 +138,11 @@ impl ClientInput {
         let _ = self.core.send(CoreMsg::Resize(self.id, size));
     }
 
+    /// Tells the session the size of a cell of the client's terminal.
+    pub fn set_cell(&self, cell: CellSize) {
+        let _ = self.core.send(CoreMsg::Cell(self.id, cell));
+    }
+
     /// Says that the last frame was written, so the next one can be sent.
     pub fn ack(&self) {
         let _ = self.render.send(RenderMsg::Ack(self.id));
@@ -166,6 +173,7 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
         view: size,
         waiting: Vec::new(),
         colours: Colours::default(),
+        cell: CellSize::default(),
         hosts: HashMap::new(),
         focused: false,
         core: core.clone(),
@@ -187,6 +195,8 @@ struct Host {
     /// What it has yet to say of its colours.
     replies: Replies,
     focused: bool,
+    /// The size of one of its cells, unknown until it says.
+    cell: CellSize,
 }
 
 /// The session has ended, or nothing can be drawn any more.
@@ -205,6 +215,8 @@ struct Core {
     waiting: Vec<(ClientId, Vec<u8>)>,
     /// The host terminals' colours, as last told by any client.
     colours: Colours,
+    /// The active client's cell size, or the last one there was.
+    cell: CellSize,
     hosts: HashMap<ClientId, Host>,
     /// Whether any client's terminal has the focus, as last told the state.
     focused: bool,
@@ -224,6 +236,8 @@ impl Core {
             if self.handle(message).is_err() {
                 return;
             }
+            // Any message may have changed which client is the active one.
+            self.fit_cell();
         }
     }
 
@@ -247,6 +261,12 @@ impl Core {
                 self.fit_focus()
             }
             CoreMsg::Resize(id, size) => self.client_resized(id, size),
+            CoreMsg::Cell(id, cell) => {
+                if let Some(host) = self.hosts.get_mut(&id) {
+                    host.cell = cell;
+                }
+                Ok(())
+            }
             CoreMsg::Detach(id) => {
                 self.leave(id)?;
                 self.release()?;
@@ -283,6 +303,7 @@ impl Core {
         let host = Host {
             replies: Replies::default(),
             focused: true,
+            cell: CellSize::default(),
         };
         self.hosts.insert(id, host);
         if !takeover
@@ -422,6 +443,21 @@ impl Core {
         }
     }
 
+    /// Tells the panes if the active client's cell size changed. With no
+    /// client they keep the last one.
+    fn fit_cell(&mut self) {
+        let active = self.clients.last();
+        let Some(host) = active.and_then(|(id, _)| self.hosts.get(id)) else {
+            return;
+        };
+        if host.cell != self.cell {
+            self.cell = host.cell;
+            for input in self.panes.values() {
+                input.set_cell(self.cell);
+            }
+        }
+    }
+
     /// Tells the state if whether any client's terminal has the focus changed.
     fn fit_focus(&mut self) -> Result<(), Stop> {
         let focused = self.hosts.values().any(|host| host.focused);
@@ -503,6 +539,7 @@ impl Core {
         match term::spawn(options, size, on_event) {
             Ok((input, screen)) => {
                 input.set_colours(&self.colours);
+                input.set_cell(self.cell);
                 self.panes.insert(pane, input);
                 self.render(RenderMsg::Open(pane, Box::new(screen)))
             }
@@ -937,6 +974,29 @@ mod tests {
         small.wait_for("then:x.");
     }
 
+    #[test]
+    fn a_pane_has_the_cell_size_of_the_active_client() {
+        // Asks for its size in pixels after two bytes, which are sent apart:
+        // the first makes its client active, whose cell the pane is then told.
+        let script = "stty raw -echo; printf 'ready '
+            while head -c 2 >/dev/null; do printf '\\033[14t'; head -c 12 | tr -d '\\033'; done";
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
+        let cell = |width, height| CellSize { width, height };
+        let mut first = Term::attach(&server);
+        first.client.input.set_cell(cell(10, 20));
+        first.wait_for("ready");
+        let mut second = Term::attach(&server);
+        second.client.input.set_cell(cell(9, 18));
+        second.wait_for("ready");
+
+        first.send(b"a");
+        first.send(b"b");
+        first.wait_for("[4;480;800t");
+        second.send(b"c");
+        second.send(b"d");
+        second.wait_for("[4;432;720t");
+    }
+
     /// A session whose pane asks to be told of its focus, and shows what it
     /// reads.
     fn told_of_focus() -> (Server, Term) {
@@ -1032,6 +1092,7 @@ mod tests {
             view: VIEW,
             waiting: Vec::new(),
             colours: Colours::default(),
+            cell: CellSize::default(),
             hosts: HashMap::new(),
             focused: false,
             core,

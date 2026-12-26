@@ -120,6 +120,7 @@ fn read(mut from: UnixStream, input: ClientInput, server: &Server) {
         match message {
             ClientMsg::Input(bytes) => input.input(bytes),
             ClientMsg::Resize(size) => input.resize(size),
+            ClientMsg::Cell(cell) => input.set_cell(cell),
             ClientMsg::Ack => input.ack(),
             // Returning here would detach before the client is told of the end.
             ClientMsg::Kill => server.end(),

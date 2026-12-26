@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Pixel size
 
 **Goal:** A pane's program can learn its size in pixels, from the PTY's window size

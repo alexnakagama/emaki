@@ -6,10 +6,10 @@ pub mod name;
 
 use std::io::{self, Read, Write};
 
-use crate::term::Size;
+use crate::term::{CellSize, Size};
 
 /// The version of this protocol. Both ends must have the same one.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The name of the server's socket in [`dir::runtime_dir`].
 pub const SOCKET: &str = "socket";
@@ -35,6 +35,8 @@ pub enum ClientMsg {
     Ack,
     /// End the session. May be sent in place of [`Self::Hello`].
     Kill,
+    /// A cell of the client's terminal has this size now, in pixels.
+    Cell(CellSize),
 }
 
 /// What the server tells a client.
@@ -67,6 +69,7 @@ impl ClientMsg {
             Self::Resize(size) => write_message(to, 2, &encode_size(*size)),
             Self::Ack => write_message(to, 3, &[]),
             Self::Kill => write_message(to, 4, &[]),
+            Self::Cell(cell) => write_message(to, 5, &encode_cell(*cell)),
         }
     }
 
@@ -98,6 +101,7 @@ impl ClientMsg {
                 let [] = exact(&payload)?;
                 Self::Kill
             }
+            5 => Self::Cell(decode_cell(exact(&payload)?)),
             _ => return Err(invalid("unknown message tag")),
         };
         Ok(Some(message))
@@ -184,6 +188,19 @@ fn decode_size([a, b, c, d]: [u8; 4]) -> Size {
     }
 }
 
+fn encode_cell(cell: CellSize) -> [u8; 4] {
+    let [a, b] = cell.width.to_le_bytes();
+    let [c, d] = cell.height.to_le_bytes();
+    [a, b, c, d]
+}
+
+fn decode_cell([a, b, c, d]: [u8; 4]) -> CellSize {
+    CellSize {
+        width: u16::from_le_bytes([a, b]),
+        height: u16::from_le_bytes([c, d]),
+    }
+}
+
 /// The payload of a message whose length is fixed.
 fn exact<const N: usize>(payload: &[u8]) -> io::Result<[u8; N]> {
     payload
@@ -227,6 +244,10 @@ mod tests {
             ClientMsg::Resize(SIZE),
             ClientMsg::Ack,
             ClientMsg::Kill,
+            ClientMsg::Cell(CellSize {
+                width: 300,
+                height: 20,
+            }),
         ];
         let mut stream = Vec::new();
         for message in &messages {

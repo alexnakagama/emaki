@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use emaki::protocol::{ClientMsg, SOCKET};
 use emaki::term::{
-    Color, ColourId, Colours, CursorShape, CursorStyle, Modes, MouseModes, PaneEvent, PaneInput,
-    PaneOptions, PaneScreen, Reports, Rgb, Screen, Size, Snapshot, Underline, spawn,
+    CellSize, Color, ColourId, Colours, CursorShape, CursorStyle, Modes, MouseModes, PaneEvent,
+    PaneInput, PaneOptions, PaneScreen, Reports, Rgb, Screen, Size, Snapshot, Underline, spawn,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -513,6 +513,27 @@ fn a_colour_query_gets_the_colour_of_the_host() {
     host.wait_for("]11;rgb:1212/3434/5656");
     // The host's own reply was not typed at the prompt.
     assert_eq!(host.text().matches("rgb:").count(), 1, "{}", host.text());
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
+}
+
+#[test]
+fn a_program_learns_its_size_in_pixels_from_the_hosts_cell() {
+    let runtime = Runtime::new("pixel");
+    let mut host = runtime.attach();
+    host.input.set_cell(CellSize {
+        width: 10,
+        height: 20,
+    });
+    host.wait_for(PROMPT);
+    // Shows the 12 bytes of the answer without its escape. The pane has a row
+    // less than the host, for the bar.
+    host.type_in(concat!(
+        r"stty raw -echo; printf '\033[14t'; ",
+        r"head -c 12 | tr -d '\033'; stty sane",
+        "\r",
+    ));
+    host.wait_for("[4;460;800t");
     host.type_in("\x02d");
     host.wait_for_end("[detached]");
 }

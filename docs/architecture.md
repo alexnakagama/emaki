@@ -172,8 +172,11 @@ colour queries, holding those asked too early for up to a second
 ([ADR 0032](decisions/0032-colour-queries.md)).
 A pane answers for the kitty keyboard protocol, and its snapshot carries the flags its program
 asked for ([ADR 0035](decisions/0035-kitty-keyboard.md)).
+`PaneInput` is told the size of a cell too, which with the pane's size gives the PTY's window
+size in pixels and the answer to `CSI 14 t`
+([ADR 0037](decisions/0037-pixel-size.md)).
 Not supported yet: reading the clipboard, palette
-changes and replies to pixel-size queries.
+changes and replies to `CSI 16 t`, which asks for the size of a cell.
 
 ## Core
 
@@ -210,6 +213,9 @@ The runtime takes a host terminal's replies about its colours out of the client'
 ([ADR 0032](decisions/0032-colour-queries.md)). It takes out the focus reports the same way,
 and tells the core when whether any client has the focus changes. A client has it from
 attaching until its terminal says otherwise ([ADR 0036](decisions/0036-focus-events.md)).
+
+A client says how large a cell of its terminal is, and the runtime tells the panes the active
+client's ([ADR 0037](decisions/0037-pixel-size.md)).
 
 Several clients may be attached, all showing the same view
 ([ADR 0030](decisions/0030-several-clients.md)). The one that typed or attached last is the

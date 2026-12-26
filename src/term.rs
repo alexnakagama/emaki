@@ -28,6 +28,13 @@ pub struct Size {
     pub rows: u16,
 }
 
+/// Size of one cell in pixels; 0 is unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CellSize {
+    pub width: u16,
+    pub height: u16,
+}
+
 /// Something a pane reports to its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEvent {

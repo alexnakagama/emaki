@@ -13,7 +13,7 @@ use super::cwd;
 use super::listener::{Listener, OnEvent};
 use super::pty::PanePty;
 use super::screen::{self, PaneScreen};
-use super::{Colours, PaneEvent, PaneOptions, Paste, Size};
+use super::{CellSize, Colours, PaneEvent, PaneOptions, Paste, Size};
 
 /// The handle that sends a pane its input. It never locks the terminal, so it
 /// belongs on the core thread. Dropping it closes the pane.
@@ -76,6 +76,11 @@ impl PaneInput {
     /// have waited for them.
     pub fn set_colours(&self, colours: &Colours) {
         self.listener.set_colours(colours);
+    }
+
+    /// Tells the pane the size of a cell, for programs that ask in pixels.
+    pub fn set_cell(&self, cell: CellSize) {
+        self.listener.set_cell(cell);
     }
 
     /// Queues bytes for the program without blocking.
@@ -162,7 +167,11 @@ pub fn spawn(
         env,
     };
     // The window id only fills variables meant for X11 clients.
-    let pty = tty::new(&tty_options, screen::window_size(size), 0)?;
+    let pty = tty::new(
+        &tty_options,
+        screen::window_size(size, CellSize::default()),
+        0,
+    )?;
 
     let pid = pty.child().id();
 
@@ -406,6 +415,28 @@ mod tests {
         });
         input.write("\n");
         wait_for(&mut screen, "30 100");
+    }
+
+    #[test]
+    fn the_size_in_pixels_is_answered() {
+        let script = "stty raw -echo; printf 'ready '; \
+            head -c 1 >/dev/null; printf '\\033[14t'; head -c 12 | tr -d '\\033'; \
+            head -c 1 >/dev/null; printf '\\033[14t'; head -c 13 | tr -d '\\033'; sleep 60";
+        let (input, mut screen, _events) = start(script);
+        wait_for(&mut screen, "ready");
+        input.set_cell(CellSize {
+            width: 10,
+            height: 20,
+        });
+        input.write("a");
+        wait_for(&mut screen, "[4;480;800t");
+
+        screen.resize(Size {
+            cols: 100,
+            rows: 30,
+        });
+        input.write("b");
+        wait_for(&mut screen, "[4;600;1000t");
     }
 
     #[test]

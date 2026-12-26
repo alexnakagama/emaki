@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::term::ClipboardType;
 use alacritty_terminal::vte::ansi::{NamedColor, Rgb as TermRgb};
 
-use super::{ColourId, Colours, MouseModes, PaneEvent};
+use super::screen::window_size;
+use super::{CellSize, ColourId, Colours, MouseModes, PaneEvent, Size};
 
 /// The owner's callback. It runs under the same rule: it must not block.
 pub(super) type OnEvent = Arc<dyn Fn(PaneEvent) + Send + Sync>;
@@ -72,6 +73,31 @@ fn reply(format: &Format, colour: super::Rgb) -> String {
     format(TermRgb { r, g, b })
 }
 
+/// The pane's size and the size of its cells.
+#[derive(Clone, Copy, Default)]
+struct Geometry {
+    size: Size,
+    cell: CellSize,
+}
+
+impl Geometry {
+    fn window_size(self) -> WindowSize {
+        window_size(self.size, self.cell)
+    }
+
+    /// The reply to a query for the size in pixels, or `None` if it is unknown
+    /// or does not fit what the backend multiplies it in.
+    fn answer(self, format: &dyn Fn(WindowSize) -> String) -> Option<String> {
+        let Self { size, cell } = self;
+        if cell.width == 0 || cell.height == 0 {
+            return None;
+        }
+        size.cols.checked_mul(cell.width)?;
+        size.rows.checked_mul(cell.height)?;
+        Some(format(self.window_size()))
+    }
+}
+
 /// The colour the backend means by an index, if it is one we answer for.
 fn colour_id(index: usize) -> Option<ColourId> {
     const FOREGROUND: usize = NamedColor::Foreground as usize;
@@ -100,6 +126,8 @@ pub(super) struct Listener {
     focus_events: Arc<AtomicBool>,
     /// Never held while taking the terminal lock, so the owner may take it.
     queries: Arc<Mutex<Queries>>,
+    /// Never held while taking the terminal lock, as with `queries`.
+    geometry: Arc<Mutex<Geometry>>,
     /// Empty until the event loop exists, which needs the listener first.
     sender: Arc<OnceLock<EventLoopSender>>,
 }
@@ -114,6 +142,7 @@ impl Listener {
             bracketed: Arc::default(),
             focus_events: Arc::default(),
             queries: Arc::default(),
+            geometry: Arc::default(),
             sender: Arc::default(),
         }
     }
@@ -163,6 +192,34 @@ impl Listener {
         }
     }
 
+    /// Tells the PTY the pane's new size.
+    pub(super) fn resize(&self, size: Size) {
+        // Held while sending, as the size and the cell come from two threads.
+        let mut geometry = self.geometry();
+        geometry.size = size;
+        self.send_size(*geometry);
+    }
+
+    /// Tells the PTY the new size of a cell, if it is one.
+    pub(super) fn set_cell(&self, cell: CellSize) {
+        let mut geometry = self.geometry();
+        if geometry.cell != cell {
+            geometry.cell = cell;
+            self.send_size(*geometry);
+        }
+    }
+
+    fn send_size(&self, geometry: Geometry) {
+        // Absent only without a PTY; a failed send means the pane is gone.
+        if let Some(sender) = self.sender.get() {
+            let _ = sender.send(Msg::Resize(geometry.window_size()));
+        }
+    }
+
+    fn geometry(&self) -> MutexGuard<'_, Geometry> {
+        self.geometry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn queries(&self) -> MutexGuard<'_, Queries> {
         self.queries.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -209,6 +266,11 @@ impl EventListener for Listener {
                     if let Some(reply) = queries.ask(id, format, Instant::now()) {
                         self.reply(reply);
                     }
+                }
+            }
+            Event::TextAreaSizeRequest(format) => {
+                if let Some(reply) = self.geometry().answer(&*format) {
+                    self.reply(reply);
                 }
             }
             // `Exited` comes from the PTY wrapper; the rest is not supported yet.
@@ -332,6 +394,27 @@ mod tests {
             queries.ask(ColourId::Foreground, format(), now);
         }
         assert_eq!(queries.set(&foreground(), now).len(), WAITING);
+    }
+
+    #[test]
+    fn the_size_in_pixels_is_answered_only_if_known_and_it_fits() {
+        let format = |size: WindowSize| {
+            let height = size.num_lines * size.cell_height;
+            let width = size.num_cols * size.cell_width;
+            format!("{height};{width}")
+        };
+        let size = Size { cols: 80, rows: 24 };
+        for (width, height, wanted) in [
+            (10, 20, Some("480;800")),
+            (0, 20, None),
+            (10, 0, None),
+            (820, 20, None),
+            (10, 2731, None),
+        ] {
+            let cell = CellSize { width, height };
+            let answer = Geometry { size, cell }.answer(&format);
+            assert_eq!(answer.as_deref(), wanted, "{cell:?}");
+        }
     }
 
     #[test]
