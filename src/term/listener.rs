@@ -2,16 +2,88 @@
 //! the terminal locked, so nothing here may block.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::event_loop::{EventLoopSender, Msg};
 use alacritty_terminal::term::ClipboardType;
+use alacritty_terminal::vte::ansi::{NamedColor, Rgb as TermRgb};
 
-use super::{MouseModes, PaneEvent};
+use super::{ColourId, Colours, MouseModes, PaneEvent};
 
 /// The owner's callback. It runs under the same rule: it must not block.
 pub(super) type OnEvent = Arc<dyn Fn(PaneEvent) + Send + Sync>;
+
+/// How long a query waits for its colour. A later reply would reach the program
+/// as if typed.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// The most queries that wait at once.
+const WAITING: usize = 64;
+
+/// Writes the reply to a query, given the colour.
+type Format = Arc<dyn Fn(TermRgb) -> String + Send + Sync>;
+
+/// The colours known, and the queries that wait for one.
+#[derive(Default)]
+struct Queries {
+    colours: Colours,
+    pending: Vec<(ColourId, Format, Instant)>,
+}
+
+impl Queries {
+    /// The reply to a query, or `None` after keeping it for later.
+    fn ask(&mut self, id: ColourId, format: Format, now: Instant) -> Option<String> {
+        if let Some(colour) = self.colours.get(id) {
+            return Some(reply(&format, colour));
+        }
+        self.expire(now);
+        if self.pending.len() < WAITING {
+            self.pending.push((id, format, now));
+        }
+        None
+    }
+
+    /// Takes new colours and returns the replies that waited for them.
+    fn set(&mut self, colours: &Colours, now: Instant) -> Vec<String> {
+        self.colours = colours.clone();
+        self.expire(now);
+        let mut replies = Vec::new();
+        self.pending.retain(|(id, format, _)| {
+            let Some(colour) = colours.get(*id) else {
+                return true;
+            };
+            replies.push(reply(format, colour));
+            false
+        });
+        replies
+    }
+
+    /// Drops the queries that have waited too long.
+    fn expire(&mut self, now: Instant) {
+        self.pending
+            .retain(|(_, _, asked)| now.duration_since(*asked) < PATIENCE);
+    }
+}
+
+fn reply(format: &Format, colour: super::Rgb) -> String {
+    let super::Rgb { r, g, b } = colour;
+    format(TermRgb { r, g, b })
+}
+
+/// The colour the backend means by an index, if it is one we answer for.
+fn colour_id(index: usize) -> Option<ColourId> {
+    const FOREGROUND: usize = NamedColor::Foreground as usize;
+    const BACKGROUND: usize = NamedColor::Background as usize;
+    const CURSOR: usize = NamedColor::Cursor as usize;
+    match index {
+        FOREGROUND => Some(ColourId::Foreground),
+        BACKGROUND => Some(ColourId::Background),
+        CURSOR => Some(ColourId::Cursor),
+        _ => u8::try_from(index).ok().map(ColourId::Palette),
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Listener {
@@ -24,6 +96,8 @@ pub(super) struct Listener {
     watched: Arc<AtomicBool>,
     /// Whether the program asked for bracketed paste, as of the last snapshot.
     bracketed: Arc<AtomicBool>,
+    /// Never held while taking the terminal lock, so the owner may take it.
+    queries: Arc<Mutex<Queries>>,
     /// Empty until the event loop exists, which needs the listener first.
     sender: Arc<OnceLock<EventLoopSender>>,
 }
@@ -36,6 +110,7 @@ impl Listener {
             rung: Arc::default(),
             watched: Arc::default(),
             bracketed: Arc::default(),
+            queries: Arc::default(),
             sender: Arc::default(),
         }
     }
@@ -70,6 +145,30 @@ impl Listener {
     pub(super) fn sender(&self) -> &OnceLock<EventLoopSender> {
         &self.sender
     }
+
+    /// Answers colour queries from `colours` from now on, and those waiting.
+    pub(super) fn set_colours(&self, colours: &Colours) {
+        // Held while sending, so a later query is not answered first.
+        let mut queries = self.queries();
+        for reply in queries.set(colours, Instant::now()) {
+            self.reply(reply);
+        }
+    }
+
+    fn queries(&self) -> MutexGuard<'_, Queries> {
+        self.queries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reply(&self, text: String) {
+        // The backend hangs on an empty write.
+        if text.is_empty() {
+            return;
+        }
+        if let Some(sender) = self.sender.get() {
+            // Fails only once the pane is gone, when no one is reading.
+            let _ = sender.send(Msg::Input(text.into_bytes().into()));
+        }
+    }
 }
 
 impl EventListener for Listener {
@@ -95,10 +194,13 @@ impl EventListener for Listener {
             Event::ClipboardStore(ClipboardType::Clipboard, text) => {
                 (self.on_event)(PaneEvent::Copy(text));
             }
-            Event::PtyWrite(text) if !text.is_empty() => {
-                if let Some(sender) = self.sender.get() {
-                    // Fails only once the pane is gone, when no one is reading.
-                    let _ = sender.send(Msg::Input(text.into_bytes().into()));
+            Event::PtyWrite(text) => self.reply(text),
+            Event::ColorRequest(index, format) => {
+                if let Some(id) = colour_id(index) {
+                    let mut queries = self.queries();
+                    if let Some(reply) = queries.ask(id, format, Instant::now()) {
+                        self.reply(reply);
+                    }
                 }
             }
             // `Exited` comes from the PTY wrapper; the rest is not supported yet.
@@ -180,6 +282,48 @@ mod tests {
             rx.try_iter().collect::<Vec<_>>(),
             [PaneEvent::Copy("c".into())]
         );
+    }
+
+    fn format() -> Format {
+        Arc::new(|colour| format!("{},{},{}", colour.r, colour.g, colour.b))
+    }
+
+    fn foreground() -> Colours {
+        let mut colours = Colours::default();
+        colours.set(ColourId::Foreground, super::super::Rgb { r: 1, g: 2, b: 3 });
+        colours
+    }
+
+    #[test]
+    fn indexes_name_colours() {
+        assert_eq!(colour_id(0), Some(ColourId::Palette(0)));
+        assert_eq!(colour_id(255), Some(ColourId::Palette(255)));
+        assert_eq!(colour_id(256), Some(ColourId::Foreground));
+        assert_eq!(colour_id(257), Some(ColourId::Background));
+        assert_eq!(colour_id(258), Some(ColourId::Cursor));
+        assert_eq!(colour_id(259), None);
+    }
+
+    #[test]
+    fn a_query_waits_for_its_colour_but_not_long() {
+        let asked = Instant::now();
+        let just_in_time = asked + PATIENCE - Duration::from_millis(1);
+        for (now, wanted) in [(just_in_time, vec!["1,2,3"]), (asked + PATIENCE, vec![])] {
+            let mut queries = Queries::default();
+            assert_eq!(queries.ask(ColourId::Foreground, format(), asked), None);
+            assert_eq!(queries.set(&foreground(), now), wanted);
+            assert!(queries.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_so_many_queries_wait() {
+        let now = Instant::now();
+        let mut queries = Queries::default();
+        for _ in 0..WAITING + 1 {
+            queries.ask(ColourId::Foreground, format(), now);
+        }
+        assert_eq!(queries.set(&foreground(), now).len(), WAITING);
     }
 
     #[test]

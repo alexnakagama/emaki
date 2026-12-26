@@ -11,6 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use super::compose::half;
 use super::pacer::Pacer;
 use super::{ClientId, Frame, ToClient, diff};
+use crate::server::host;
 use crate::term::{Cell, CellWidth, Size};
 
 /// Crops or pads `frame` to `size` from the top left. A wide character cut in
@@ -82,6 +83,10 @@ impl Viewer {
         fit(frame, self.size, &mut self.spare);
         let mut bytes = Vec::new();
         diff(self.shown.as_ref(), &self.spare, &mut bytes);
+        if self.shown.is_none() {
+            // Asked once; the replies come back as input.
+            bytes.extend_from_slice(host::QUERY);
+        }
         let previous = self.shown.replace(mem::take(&mut self.spare));
         self.spare = previous.unwrap_or_default();
         if let Some(text) = self.copied.take() {
@@ -245,9 +250,21 @@ mod tests {
         viewer.rung = true;
         let now = Instant::now();
         assert!(viewer.send(&frame(&["ab"]), now));
-        assert!(sent(&client).ends_with("\x1b]52;c;aGk=\x07\x07"));
+        assert!(sent(&client).ends_with("\x1b\\\x1b]52;c;aGk=\x07\x07"));
         assert!(viewer.send(&frame(&["ab"]), now));
         assert_eq!(client.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn the_colours_are_asked_for_with_the_first_frame() {
+        let (sender, client) = channel();
+        let mut viewer = Viewer::new(ClientId(1), Size { cols: 2, rows: 1 }, sender);
+        let query = std::str::from_utf8(host::QUERY).unwrap();
+        let now = Instant::now();
+        assert!(viewer.send(&frame(&["ab"]), now));
+        assert!(sent(&client).ends_with(query));
+        assert!(viewer.send(&frame(&["cd"]), now));
+        assert!(!sent(&client).contains(query));
     }
 
     #[test]

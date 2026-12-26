@@ -3,6 +3,7 @@
 //! This is the only module that may import `alacritty_terminal`.
 
 mod cell;
+mod colours;
 mod cwd;
 mod listener;
 mod pane;
@@ -14,6 +15,7 @@ pub(crate) mod testing;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
+pub use colours::{ColourId, Colours, Rgb};
 pub use pane::{PaneInput, spawn};
 pub use screen::PaneScreen;
 

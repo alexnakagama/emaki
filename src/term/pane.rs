@@ -13,7 +13,7 @@ use super::cwd;
 use super::listener::{Listener, OnEvent};
 use super::pty::PanePty;
 use super::screen::{self, PaneScreen};
-use super::{PaneEvent, PaneOptions, Paste, Size};
+use super::{Colours, PaneEvent, PaneOptions, Paste, Size};
 
 /// The handle that sends a pane its input. It never locks the terminal, so it
 /// belongs on the core thread. Dropping it closes the pane.
@@ -22,6 +22,8 @@ pub struct PaneInput {
     bracketed: Arc<AtomicBool>,
     rung: Arc<AtomicBool>,
     watched: Arc<AtomicBool>,
+    /// Answers the program's colour queries.
+    listener: Listener,
     /// How the current paste is sent, chosen at its start.
     pasting: Pasting,
     /// The child's process id.
@@ -65,6 +67,12 @@ impl PaneInput {
     /// Asks for the next output to be reported as `Activity`.
     pub fn watch(&self) {
         self.watched.store(true, Ordering::Release);
+    }
+
+    /// Tells the pane the host terminal's colours, and answers the queries that
+    /// have waited for them.
+    pub fn set_colours(&self, colours: &Colours) {
+        self.listener.set_colours(colours);
     }
 
     /// Queues bytes for the program without blocking.
@@ -166,6 +174,7 @@ pub fn spawn(
         bracketed: listener.bracketed(),
         rung: listener.rung(),
         watched: listener.watched(),
+        listener,
         pasting: Pasting::default(),
         pid,
     };
@@ -180,7 +189,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::term::{Screen, Snapshot};
+    use crate::term::{ColourId, Rgb, Screen, Snapshot};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -224,6 +233,42 @@ mod tests {
             assert!(Instant::now() < deadline, "no {wanted:?} on screen");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn background() -> Colours {
+        let mut colours = Colours::default();
+        let colour = Rgb {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+        };
+        colours.set(ColourId::Background, colour);
+        colours
+    }
+
+    /// Prints `asked`, sends an OSC 11 query and shows the 24 bytes of the reply
+    /// as text, without its escape.
+    const ASK: &str = "stty raw -echo; printf '\\033]11;?\\007asked '; \
+        head -c 24 | tr -d '\\033\\007'; sleep 60";
+
+    const ANSWER: &str = "]11;rgb:1212/3434/5656";
+
+    #[test]
+    fn a_colour_query_is_answered() {
+        // The colours are set before the query is sent.
+        let (input, mut screen, _events) = start(&format!("read line; {ASK}"));
+        input.set_colours(&background());
+        input.write("\n");
+        wait_for(&mut screen, ANSWER);
+    }
+
+    #[test]
+    fn a_colour_query_waits_for_the_colours() {
+        let (input, mut screen, _events) = start(ASK);
+        // Printed after the query, so it has been read by now.
+        wait_for(&mut screen, "asked");
+        input.set_colours(&background());
+        wait_for(&mut screen, ANSWER);
     }
 
     /// Everything sent up to and including `Exited`.

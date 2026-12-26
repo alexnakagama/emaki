@@ -163,8 +163,11 @@ that must not block. `Mouse` carries what the program wants of the mouse, when t
 `Bell` is sent once until `PaneInput` is told it was heard, and `Activity` once for each time
 `PaneInput` asks to watch for output; neither call locks
 ([ADR 0029](decisions/0029-bell-and-activity.md)).
+`PaneInput` is also told the host terminal's colours, with which the pane answers its program's
+colour queries, holding those asked too early for up to a second
+([ADR 0032](decisions/0032-colour-queries.md)).
 Not supported yet: reading the clipboard, hyperlinks, underline
-colour, palette changes and replies to colour or pixel-size queries.
+colour, palette changes and replies to pixel-size queries.
 
 ## Core
 
@@ -189,6 +192,10 @@ colour, palette changes and replies to colour or pixel-size queries.
 effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
 `Server::attach` an in-memory `Client`, which `server::socket` connects to a client
 process. `server::daemon` is the server process.
+
+The runtime takes a host terminal's replies about its colours out of the client's input, with
+`server::host`, before the core sees it, and tells the panes
+([ADR 0032](decisions/0032-colour-queries.md)).
 
 Several clients may be attached, all showing the same view
 ([ADR 0030](decisions/0030-several-clients.md)). The one that typed or attached last is the
@@ -224,7 +231,8 @@ down, leaving the bar, help and prompt still
 ([ADR 0027](decisions/0027-workspace-slide.md)). Copied text goes out with the active
 client's next frame, as OSC 52 ([ADR 0017](decisions/0017-select-and-copy.md)), and a bell
 with every client's ([ADR 0029](decisions/0029-bell-and-activity.md)). A client's next frame
-waits for its own ack ([ADR 0010](decisions/0010-server-runtime.md)).
+waits for its own ack ([ADR 0010](decisions/0010-server-runtime.md)). A client's first frame
+also asks its terminal for its colours ([ADR 0032](decisions/0032-colour-queries.md)).
 
 ## Modules
 
@@ -232,7 +240,7 @@ waits for its own ack ([ADR 0010](decisions/0010-server-runtime.md)).
 |------------|----------------------------------------------------------------------|
 | `layout`   | Pure data and operations: workspaces, split trees, focus, sizes (exists)                 |
 | `term`     | A pane's terminal and PTY, backed by `alacritty_terminal` (exists)   |
-| `server`   | `core` (state, input dispatch), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
+| `server`   | `core` (state, input dispatch), `host` (asking the host terminal its colours), `render` (compositing, diffing, pacing), `runtime` (threads), `socket` (connections) and `daemon` (the process) (exists) |
 | `client`   | Raw mode, input forwarding, writing frames, starting the server (exists) |
 | `config`   | Reading and checking `config.toml` (exists)                          |
 | `protocol` | Length-prefixed, version-checked messages and the socket directory (exists) |
@@ -240,7 +248,7 @@ waits for its own ack ([ADR 0010](decisions/0010-server-runtime.md)).
 ## Data flow
 
 - Output: child process -> PTY -> pane thread -> terminal grid -> render thread -> terminal bytes -> client -> host terminal.
-- Input: host terminal -> client -> core -> prefix binding, or the focused pane's thread -> PTY.
+- Input: host terminal -> client -> runtime (takes out colour replies) -> core -> prefix binding, or the focused pane's thread -> PTY.
 
 ## Known hard parts
 

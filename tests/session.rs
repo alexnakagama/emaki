@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use emaki::protocol::{ClientMsg, SOCKET};
 use emaki::term::{
-    CursorShape, CursorStyle, Modes, MouseModes, PaneEvent, PaneInput, PaneOptions, PaneScreen,
-    Reports, Screen, Size, Snapshot, spawn,
+    ColourId, Colours, CursorShape, CursorStyle, Modes, MouseModes, PaneEvent, PaneInput,
+    PaneOptions, PaneScreen, Reports, Rgb, Screen, Size, Snapshot, spawn,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -382,6 +382,33 @@ fn cursor_style_is_the_panes_until_the_session_is_left() {
     host.type_in("\x02d");
     host.wait_for_end("[detached]");
     assert_eq!(host.cursor_style(), None);
+}
+
+#[test]
+fn a_colour_query_gets_the_colour_of_the_host() {
+    let runtime = Runtime::new("colour");
+    let mut host = runtime.attach();
+    let mut colours = Colours::default();
+    let background = Rgb {
+        r: 0x12,
+        g: 0x34,
+        b: 0x56,
+    };
+    colours.set(ColourId::Background, background);
+    // What the client's query waits for.
+    host.input.set_colours(&colours);
+    host.wait_for(PROMPT);
+    // Shows the 24 bytes of the answer without its escape and BEL.
+    host.type_in(concat!(
+        r"stty raw -echo; printf '\033]11;?\007'; ",
+        r"head -c 24 | tr -d '\033\007'; stty sane",
+        "\r",
+    ));
+    host.wait_for("]11;rgb:1212/3434/5656");
+    // The host's own reply was not typed at the prompt.
+    assert_eq!(host.text().matches("rgb:").count(), 1, "{}", host.text());
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
 }
 
 #[test]

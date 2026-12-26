@@ -15,7 +15,7 @@ use crate::term::{Screen, Scroll, Size};
 const MAX_COPY: usize = 4 << 20;
 
 /// Tells one client from the ones before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientId(pub(in crate::server) u64);
 
 /// What a client is sent.

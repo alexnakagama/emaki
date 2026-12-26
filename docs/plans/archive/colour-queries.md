@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Colour query replies
 **Goal:** Programs in panes that ask for the foreground, background, cursor or palette colours
 (OSC 10/11/12/4 with `?`) get the colours of the host terminal.   **ADR:** 0032 (written last)

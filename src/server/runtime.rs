@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use crate::layout::PaneId;
 use crate::server::core::{Effect, Event, Settings, State, update};
+use crate::server::host::Replies;
 use crate::server::render::{self, ClientId, RenderMsg, ToClient};
-use crate::term::{self, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
+use crate::term::{self, Colours, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
 
 /// What the core thread is told.
 enum CoreMsg {
@@ -164,6 +165,8 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
         clients: Vec::new(),
         view: size,
         waiting: Vec::new(),
+        colours: Colours::default(),
+        replies: HashMap::new(),
         core: core.clone(),
         render: render.clone(),
     };
@@ -192,6 +195,10 @@ struct Core {
     view: Size,
     /// Input held back while another client's is incomplete, oldest first.
     waiting: Vec<(ClientId, Vec<u8>)>,
+    /// The host terminals' colours, as last told by any client.
+    colours: Colours,
+    /// What each client's terminal has yet to say of them.
+    replies: HashMap<ClientId, Replies>,
     /// Given to the panes, to report their exit.
     core: Sender<CoreMsg>,
     render: Sender<RenderMsg>,
@@ -215,7 +222,12 @@ impl Core {
         match message {
             CoreMsg::Attach(id, size, takeover, sender) => self.join(id, size, takeover, sender),
             CoreMsg::Input(id, bytes) => {
-                self.input(id, bytes)?;
+                // A terminal's replies are not typing: taken out first, they
+                // activate no client and reach no pane.
+                let typed = self.hear(id, bytes);
+                if !typed.is_empty() {
+                    self.input(id, typed)?;
+                }
                 self.release()
             }
             CoreMsg::Resize(id, size) => self.client_resized(id, size),
@@ -250,6 +262,7 @@ impl Core {
         sender: Sender<ToClient>,
     ) -> Result<(), Stop> {
         let attach = RenderMsg::Attach(id, size, sender);
+        self.replies.insert(id, Replies::default());
         if !takeover
             && self.state.mid_input()
             && let Some(&(active, _)) = self.clients.last()
@@ -268,6 +281,22 @@ impl Core {
         }
         self.clients.push((id, size));
         self.render(attach)
+    }
+
+    /// Takes the colours a client's terminal has sent out of its input, tells
+    /// the panes any that are new, and returns the rest.
+    fn hear(&mut self, id: ClientId, bytes: Vec<u8>) -> Vec<u8> {
+        let Some(replies) = self.replies.get_mut(&id) else {
+            return bytes;
+        };
+        let before = self.colours.clone();
+        let typed = replies.take(bytes, &mut self.colours);
+        if self.colours != before {
+            for input in self.panes.values() {
+                input.set_colours(&self.colours);
+            }
+        }
+        typed
     }
 
     /// Applies what a client typed, or holds it back while another client's
@@ -331,6 +360,7 @@ impl Core {
         };
         let active = at + 1 == self.clients.len();
         self.clients.remove(at);
+        self.replies.remove(&id);
         self.waiting.retain(|&(from, _)| from != id);
         self.render(RenderMsg::Detach(id))?;
         if active { self.take_over() } else { Ok(()) }
@@ -341,6 +371,7 @@ impl Core {
         let Some((id, _)) = self.clients.pop() else {
             return Ok(false);
         };
+        self.replies.remove(&id);
         self.waiting.retain(|&(from, _)| from != id);
         self.render(RenderMsg::Detach(id))?;
         Ok(true)
@@ -433,6 +464,7 @@ impl Core {
         }
         match term::spawn(options, size, on_event) {
             Ok((input, screen)) => {
+                input.set_colours(&self.colours);
                 self.panes.insert(pane, input);
                 self.render(RenderMsg::Open(pane, Box::new(screen)))
             }
@@ -847,6 +879,27 @@ mod tests {
     }
 
     #[test]
+    fn a_colour_reply_answers_the_pane_and_is_not_typed() {
+        // Shows the 24 bytes of the answer without its escape and BEL, then the
+        // size, then the next line it reads.
+        let script = "stty raw -echo; printf '\\033]11;?\\007asked '
+            head -c 24 | tr -d '\\033\\007'; stty sane -echo
+            sleep 0.2; echo; stty size; read line; echo then:$line.; sleep 60";
+        let server = start(options("/bin/sh", &["-c", script]), settings(), VIEW).unwrap();
+        let mut large = Term::attach(&server);
+        large.wait_for("asked");
+        let mut small = Term::attach_sized(&server, SMALL);
+        small.wait_for("asked");
+
+        large.send(b"\x1b]11;rgb:1212/3434/5656\x07");
+        small.wait_for("]11;rgb:1212/3434/5656");
+        // The view still has the size of the client that did not reply.
+        small.wait_for("20 60");
+        small.send(b"x\r");
+        small.wait_for("then:x.");
+    }
+
+    #[test]
     fn taking_over_detaches_every_client() {
         let (server, first) = answering();
         let second = Term::attach(&server);
@@ -892,6 +945,8 @@ mod tests {
             clients: Vec::new(),
             view: VIEW,
             waiting: Vec::new(),
+            colours: Colours::default(),
+            replies: HashMap::new(),
             core,
             render,
         };
