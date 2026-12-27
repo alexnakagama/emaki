@@ -1,5 +1,6 @@
 //! The keys that work after the prefix, and what they are called.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -7,6 +8,11 @@ use std::str::FromStr;
 use crate::term::Scroll;
 
 const ESC: u8 = 0x1b;
+
+/// The most characters of a program and its arguments that the help lists.
+const PROGRAM_WIDTH: usize = 40;
+
+const PREFIX_BOUND: &str = "the prefix cannot also be bound to a command";
 
 /// Commands that are named without a number.
 const NAMES: [(&str, Command); 29] = [
@@ -250,7 +256,10 @@ pub enum HelpLine {
         what: &'static str,
     },
     /// The keys bound to a few commands, and what they do.
-    Keys { keys: String, what: &'static str },
+    Keys {
+        keys: String,
+        what: Cow<'static, str>,
+    },
 }
 
 /// Keys that work after the prefix, and a word for what they do.
@@ -367,11 +376,22 @@ impl FromStr for Command {
     }
 }
 
+/// A program a key opens in a new pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// How the pane is opened.
+    pub open: Command,
+    /// The program and its arguments.
+    pub argv: Vec<String>,
+}
+
 /// The prefix and the keys bound after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bindings {
     prefix: u8,
     keys: BTreeMap<Key, Command>,
+    /// A key is here or in `keys`, never in both.
+    programs: BTreeMap<Key, Program>,
 }
 
 impl Bindings {
@@ -394,9 +414,29 @@ impl Bindings {
             }
         }
         if keys.contains_key(&prefix) {
-            return Err("the prefix cannot also be bound to a command".into());
+            return Err(PREFIX_BOUND.into());
         }
-        Ok(Bindings { prefix: byte, keys })
+        Ok(Bindings {
+            prefix: byte,
+            keys,
+            programs: BTreeMap::new(),
+        })
+    }
+
+    /// The same bindings with each key opening its program in place of what
+    /// it did before. The prefix cannot be one of them.
+    pub fn with_programs(
+        mut self,
+        programs: impl IntoIterator<Item = (Key, Program)>,
+    ) -> Result<Bindings, String> {
+        for (key, program) in programs {
+            if key == Key::Char(char::from(self.prefix)) {
+                return Err(PREFIX_BOUND.into());
+            }
+            self.keys.remove(&key);
+            self.programs.insert(key, program);
+        }
+        Ok(self)
     }
 
     /// The byte the prefix key sends.
@@ -409,12 +449,17 @@ impl Bindings {
         self.keys.get(&key).copied()
     }
 
+    /// The program `key` opens after the prefix.
+    pub fn program(&self, key: Key) -> Option<&Program> {
+        self.programs.get(&key)
+    }
+
     /// Each group under its heading, leaving out the commands without a key
-    /// and whatever that empties.
+    /// and whatever that empties. Programs end the first group.
     pub fn help(&self) -> Vec<HelpLine> {
         let mut help = Vec::new();
-        for group in &HELP {
-            let lines: Vec<HelpLine> = group
+        for (at, group) in HELP.iter().enumerate() {
+            let mut lines: Vec<HelpLine> = group
                 .lines
                 .iter()
                 .filter_map(|&(commands, what)| {
@@ -424,10 +469,13 @@ impl Bindings {
                         .collect();
                     (!keys.is_empty()).then(|| HelpLine::Keys {
                         keys: keys.join(" / "),
-                        what,
+                        what: what.into(),
                     })
                 })
                 .collect();
+            if at == 0 {
+                lines.extend(self.programs.iter().map(program_line));
+            }
             if !lines.is_empty() {
                 help.push(HelpLine::Heading {
                     name: group.name,
@@ -511,7 +559,26 @@ impl Default for Bindings {
         Bindings {
             prefix: 0x02,
             keys: defaults(),
+            programs: BTreeMap::new(),
         }
+    }
+}
+
+/// The line of the help for a program key.
+fn program_line((key, program): (&Key, &Program)) -> HelpLine {
+    let mut what: String = program
+        .argv
+        .join(" ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if what.chars().count() > PROGRAM_WIDTH {
+        what = what.chars().take(PROGRAM_WIDTH - 1).collect();
+        what.push('…');
+    }
+    HelpLine::Keys {
+        keys: key.to_string(),
+        what: what.into(),
     }
 }
 
@@ -665,7 +732,7 @@ mod tests {
     fn line(keys: &str, what: &'static str) -> HelpLine {
         HelpLine::Keys {
             keys: keys.into(),
-            what,
+            what: what.into(),
         }
     }
 
@@ -701,6 +768,50 @@ mod tests {
         assert!(help.contains(&line("J / tab", "above / below / last")));
         assert_eq!(bindings.help_key(), None);
         assert_eq!(Bindings::default().help_key().as_deref(), Some("ctrl-b ?"));
+    }
+
+    #[test]
+    fn help_lists_programs_after_the_panes() {
+        let (long, odd) = ("a".repeat(41), "b\x1b[2J\n");
+        let programs = [
+            (Key::Char('g'), program("lazygit")),
+            (Key::Char('m'), program(&long)),
+            (Key::Char('n'), program(odd)),
+        ];
+        let bindings = Bindings::default().with_programs(programs).unwrap();
+        let help = bindings.help();
+        let next = help
+            .iter()
+            .position(|at| *at == heading("Workspaces", "screens above and below"))
+            .unwrap();
+        let cut = format!("{}…", "a".repeat(39));
+        assert_eq!(
+            help[next - 3..next],
+            [
+                line("g", "lazygit"),
+                HelpLine::Keys {
+                    keys: "m".into(),
+                    what: cut.into(),
+                },
+                line("n", "b [2J "),
+            ]
+        );
+    }
+
+    #[test]
+    fn programs_alone_keep_their_heading() {
+        let unbound = defaults().into_keys().map(|key| (key, None));
+        let bindings = Bindings::new(Key::Char('\x01'), unbound)
+            .unwrap()
+            .with_programs([(Key::Char('g'), program("lazygit"))])
+            .unwrap();
+        assert_eq!(
+            bindings.help(),
+            [
+                heading("Panes", "splitting the screen"),
+                line("g", "lazygit"),
+            ]
+        );
     }
 
     fn hints(bindings: &Bindings) -> Vec<String> {
@@ -794,5 +905,33 @@ mod tests {
         let prefix = Key::Char('\x01');
         assert!(Bindings::new(prefix, [(prefix, Some(Command::Open))]).is_err());
         assert!(Bindings::new(prefix, [(prefix, None)]).is_ok());
+    }
+
+    fn program(name: &str) -> Program {
+        Program {
+            open: Command::Open,
+            argv: vec![name.to_string()],
+        }
+    }
+
+    #[test]
+    fn a_program_key_runs_no_command() {
+        let (taken, free) = (Key::Char('c'), Key::Char('g'));
+        let programs = [(taken, program("htop")), (free, program("lazygit"))];
+        let bindings = Bindings::default().with_programs(programs).unwrap();
+        assert_eq!(bindings.get(taken), None);
+        assert_eq!(bindings.program(taken), Some(&program("htop")));
+        assert_eq!(bindings.program(free), Some(&program("lazygit")));
+        assert_eq!(bindings.program(Key::Char('x')), None);
+    }
+
+    #[test]
+    fn the_prefix_cannot_open_a_program() {
+        let prefix = Key::Char('\x01');
+        let bindings = Bindings::new(prefix, []).unwrap();
+        assert_eq!(
+            bindings.with_programs([(prefix, program("htop"))]),
+            Err(Bindings::new(prefix, [(prefix, Some(Command::Open))]).unwrap_err())
+        );
     }
 }

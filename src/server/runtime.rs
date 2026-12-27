@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, PoisonError};
@@ -33,6 +34,8 @@ enum CoreMsg {
     PaneActivity(PaneId),
     /// What [`Load`] returned, when asked to reload.
     Reloaded(io::Result<Box<(PaneOptions, Settings)>>),
+    /// Why a pane that no command from outside waits for could not be started.
+    SpawnFailed(String),
     /// A command from outside the session, and where to say what came of it.
     Run(String, Option<Launch>, Sender<Result<(), String>>),
     Shutdown,
@@ -324,6 +327,7 @@ impl Core {
             }
             CoreMsg::PaneActivity(pane) => self.apply(Event::PaneActivity(pane)),
             CoreMsg::Reloaded(loaded) => self.reloaded(loaded),
+            CoreMsg::SpawnFailed(error) => self.apply(Event::SpawnFailed(error)),
             CoreMsg::Run(command, launch, reply) => {
                 let (result, next) = match self.command(&command, launch) {
                     Ok(result) => (result, Ok(())),
@@ -546,11 +550,7 @@ impl Core {
 
     /// Runs a command asked for from outside. The inner error says why it was
     /// refused or did not work.
-    fn command(
-        &mut self,
-        name: &str,
-        mut launch: Option<Launch>,
-    ) -> Result<Result<(), String>, Stop> {
+    fn command(&mut self, name: &str, launch: Option<Launch>) -> Result<Result<(), String>, Stop> {
         let command: Command = match name.parse() {
             Ok(command) => command,
             Err(error) => return Ok(Err(error)),
@@ -565,23 +565,25 @@ impl Core {
         if self.state.mid_input() {
             return Ok(Err("a paste is under way; try again".into()));
         }
-        let program = launch.as_ref().and_then(|launch| launch.argv.first());
-        let program = program.cloned();
+        let (mut argv, mut cwd) = launch
+            .filter(|launch| !launch.argv.is_empty())
+            .map(|launch| (launch.argv, launch.cwd))
+            .unzip();
+        let program = argv.as_ref().and_then(|argv| argv.first().cloned());
         let mut opened = None;
         for effect in update(&mut self.state, Event::Run(command)) {
             match effect {
-                Effect::Spawn { pane, size, from } => {
-                    opened = Some(self.spawn(pane, size, from, launch.take())?);
+                Effect::Spawn {
+                    pane, size, from, ..
+                } => {
+                    opened = Some(self.spawn(pane, size, from, argv.take(), cwd.take())?);
                 }
                 effect => self.carry_out(vec![effect])?,
             }
         }
         Ok(match opened {
             Some(Ok(())) => Ok(()),
-            Some(Err(error)) => {
-                let program = program.map_or("the shell".into(), |name| format!("`{name}`"));
-                Err(format!("could not start {program}: {error}"))
-            }
+            Some(Err(error)) => Err(could_not_start(program.as_deref(), &error)),
             None if command.opens() => Err("no room for another pane".into()),
             None => Ok(()),
         })
@@ -596,7 +598,19 @@ impl Core {
         for effect in effects {
             match effect {
                 // A pane that could not be started is closed like any other.
-                Effect::Spawn { pane, size, from } => _ = self.spawn(pane, size, from, None)?,
+                Effect::Spawn {
+                    pane,
+                    size,
+                    from,
+                    program,
+                } => {
+                    let name = program.as_ref().and_then(|argv| argv.first().cloned());
+                    if let Err(error) = self.spawn(pane, size, from, program, None)? {
+                        let error = could_not_start(name.as_deref(), &error);
+                        // After the pane's exit, which `spawn` queued.
+                        let _ = self.core.send(CoreMsg::SpawnFailed(error));
+                    }
+                }
                 Effect::Write { pane, bytes } => {
                     if let Some(input) = self.panes.get(&pane) {
                         input.write(bytes);
@@ -636,14 +650,16 @@ impl Core {
         Ok(())
     }
 
-    /// Starts the program of `pane`, or `launch` in its place. The inner error
-    /// is why it could not be started.
+    /// Starts the shell in `pane`, or `program` in its place, in `cwd` or
+    /// else the directory of `from`. The inner error is why it could not be
+    /// started.
     fn spawn(
         &mut self,
         pane: PaneId,
         size: Size,
         from: Option<PaneId>,
-        launch: Option<Launch>,
+        program: Option<Vec<String>>,
+        cwd: Option<PathBuf>,
     ) -> Result<io::Result<()>, Stop> {
         let core = self.core.clone();
         let render = self.render.clone();
@@ -658,15 +674,15 @@ impl Core {
             PaneEvent::Activity => _ = core.send(CoreMsg::PaneActivity(pane)),
         };
         let mut options = self.options.clone();
-        if let Some(cwd) = from.and_then(|from| self.panes.get(&from)?.cwd()) {
+        let from_cwd = || from.and_then(|from| self.panes.get(&from)?.cwd());
+        if let Some(cwd) = cwd.or_else(from_cwd) {
             options.cwd = Some(cwd);
         }
-        if let Some(Launch { mut argv, cwd }) = launch
+        if let Some(mut argv) = program
             && !argv.is_empty()
         {
             let program = argv.remove(0);
             options.command = Some((program, argv));
-            options.cwd = Some(cwd);
         }
         match term::spawn(options, size, on_event) {
             Ok((input, screen)) => {
@@ -740,11 +756,18 @@ impl Drop for Core {
     }
 }
 
+/// Says that `program`, or else the shell, could not be started.
+fn could_not_start(program: Option<&str>, error: &io::Error) -> String {
+    let program = program.map_or("the shell".into(), |name| format!("`{name}`"));
+    format!("could not start {program}: {error}")
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::server::core::{Bindings, Key, Program};
     use crate::term::testing::Host;
 
     /// The defaults without the status bar, so panes are as tall as the view.
@@ -933,6 +956,24 @@ mod tests {
         let error = server.run("close".into(), None).unwrap_err();
         assert_eq!(error, "the session has ended");
         wait(server);
+    }
+
+    #[test]
+    fn a_key_whose_program_cannot_be_started_says_why() {
+        let program = Program {
+            open: Command::Open,
+            argv: vec!["/nonexistent".into()],
+        };
+        let bindings = Bindings::default().with_programs([(Key::Char('g'), program)]);
+        let settings = Settings {
+            bindings: bindings.unwrap(),
+            ..settings()
+        };
+        let size = Size { cols: 80, rows: 24 };
+        let server = start(options("/bin/sh", &["-c", "read line"]), settings, size).unwrap();
+        let mut term = Term::attach_sized(&server, size);
+        term.client.input(b"\x02g".to_vec());
+        term.wait_for("could not start `/nonexistent`: ");
     }
 
     #[test]

@@ -91,9 +91,9 @@ mod tests {
     const ACCENT: Color = Color::Indexed(5);
 
     fn lines() -> Vec<HelpLine> {
-        let keys = |keys: &str, what| HelpLine::Keys {
+        let keys = |keys: &str, what: &'static str| HelpLine::Keys {
             keys: keys.into(),
-            what,
+            what: what.into(),
         };
         vec![
             keys("c", "open"),

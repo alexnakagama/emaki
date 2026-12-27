@@ -1,3 +1,4 @@
+Status: done 2026-12-27
 # Program keys
 **Goal:** a `[keys]` entry such as `g = { open = ["lazygit"] }` makes a key after the prefix open a pane running that program.
 **ADR:** new 0045; amends [0015](../../decisions/0015-configuration.md) (key values) and [0009](../../decisions/0009-core-behaviour.md) (failed spawns); builds on [0044](../../decisions/0044-cli-control.md).

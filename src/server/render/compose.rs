@@ -500,7 +500,7 @@ mod tests {
         let helped = Scene {
             help: Some(vec![HelpLine::Keys {
                 keys: "c".into(),
-                what: "open",
+                what: "open".into(),
             }]),
             ..scene
         };

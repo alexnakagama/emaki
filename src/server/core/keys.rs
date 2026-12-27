@@ -5,7 +5,7 @@
 //! The same goes for the marker that starts a paste. The one that ends it is
 //! reassembled, as it always follows, and so is a mouse report past `ESC[<`.
 
-use super::bindings::{Bindings, Command, Key};
+use super::bindings::{Bindings, Command, Key, Program};
 use super::kitty;
 use super::mouse::{self, Kind, Mouse, Read};
 use crate::server::render::BarMode;
@@ -22,6 +22,8 @@ const MOUSE_START: &[u8] = b"\x1b[<";
 pub(super) enum Action {
     Send(Vec<u8>),
     Run(Command),
+    /// Open a pane running the program of a key.
+    Launch(Program),
     Paste(Paste),
     Mouse(Mouse),
     /// Look for the text in the history.
@@ -255,7 +257,13 @@ impl Keys {
                 }
                 None => {
                     self.mode = Mode::Normal;
-                    key_len(input)
+                    match self.program(input) {
+                        Some((program, used)) => {
+                            actions.push(Action::Launch(program));
+                            used
+                        }
+                        None => key_len(input),
+                    }
                 }
             },
             Mode::Repeat => match self.binding(input) {
@@ -441,6 +449,12 @@ impl Keys {
     fn binding(&self, input: &[u8]) -> Option<(Command, usize)> {
         let (key, used) = Key::read(input)?;
         Some((self.bindings.get(key)?, used))
+    }
+
+    /// The program opened by the key at the start of `input`, and the key's length.
+    fn program(&self, input: &[u8]) -> Option<(Program, usize)> {
+        let (key, used) = Key::read(input)?;
+        Some((self.bindings.program(key)?.clone(), used))
     }
 
     fn run(&mut self, actions: &mut Vec<Action>, command: Command) {
@@ -1158,6 +1172,25 @@ mod tests {
         let mut keys = configured(&[('c', None)]);
         assert_eq!(keys.feed(b"\x01c"), []);
         assert_eq!(keys.feed(b"\x01lc"), [Action::Run(FocusRight), sent(b"c")]);
+    }
+
+    #[test]
+    fn a_program_key_opens_only_after_the_prefix() {
+        let program = Program {
+            open: OpenRight,
+            argv: vec!["lazygit".into()],
+        };
+        let bindings = Bindings::default()
+            .with_programs([(Key::Char('g'), program.clone())])
+            .unwrap();
+        let mut keys = Keys::new(bindings);
+        let launch = Action::Launch(program);
+        assert_eq!(keys.feed(b"\x02gg"), [launch.clone(), sent(b"g")]);
+        // Not while another command repeats.
+        assert_eq!(keys.feed(b"\x02lg"), [Action::Run(FocusRight), sent(b"g")]);
+        // As a kitty key.
+        assert_eq!(keys.feed(b"\x02"), []);
+        assert_eq!(keys.feed(b"\x1b[103u"), [launch]);
     }
 
     #[test]

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde::de::{self, Deserializer};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 
-use crate::server::core::{Bindings, Command, Key, Settings};
+use crate::server::core::{Bindings, Command, Key, Program, Settings};
 use crate::server::render::Theme;
 use crate::term::{Color, Highlight};
 
@@ -118,10 +118,18 @@ fn parse(text: &str) -> Result<Config, String> {
     let highlight = highlight(&file.theme, defaults.highlight);
     let theme = theme(file.accent, file.theme, defaults.settings.theme)?;
     let prefix = file.prefix.map_or(Key::Char('\x02'), |key| key.0);
-    let changes = file.keys.into_iter().map(|(key, bound)| (key.0, bound.0));
+    let mut changes = Vec::new();
+    let mut programs = Vec::new();
+    for (key, bound) in file.keys {
+        match bound {
+            Binding::Unbound => changes.push((key.0, None)),
+            Binding::Command(command) => changes.push((key.0, Some(command))),
+            Binding::Program(program) => programs.push((key.0, program)),
+        }
+    }
     Ok(Config {
         settings: Settings {
-            bindings: Bindings::new(prefix, changes)?,
+            bindings: Bindings::new(prefix, changes)?.with_programs(programs)?,
             resize_step: file
                 .resize_step
                 .map_or(defaults.settings.resize_step, |step| step.0),
@@ -216,18 +224,52 @@ impl<'de> Deserialize<'de> for KeyName {
     }
 }
 
-/// A command's name, or `none` to unbind the key.
-struct Binding(Option<Command>);
+/// A command's name, `none` to unbind the key, or a table of one entry such
+/// as `{ open = ["lazygit"] }`, naming how to open a pane and what to run.
+enum Binding {
+    Unbound,
+    Command(Command),
+    Program(Program),
+}
 
 impl<'de> Deserialize<'de> for Binding {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
+        deserializer.deserialize_any(BindingVisitor)
+    }
+}
+
+struct BindingVisitor;
+
+impl<'de> Visitor<'de> for BindingVisitor {
+    type Value = Binding;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a command's name, or a table such as `{ open = [\"lazygit\"] }`")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Binding, E> {
         if text == "none" {
-            return Ok(Binding(None));
+            return Ok(Binding::Unbound);
         }
-        text.parse()
-            .map(|command| Binding(Some(command)))
-            .map_err(de::Error::custom)
+        text.parse().map(Binding::Command).map_err(E::custom)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Binding, A::Error> {
+        let one_entry =
+            || de::Error::custom("a program takes one of `open`, `open-right` or `open-below`");
+        let name: String = map.next_key()?.ok_or_else(one_entry)?;
+        let open: Command = name.parse().map_err(de::Error::custom)?;
+        if !open.opens() {
+            return Err(de::Error::custom(format!("`{name}` takes no program")));
+        }
+        let argv: Vec<String> = map.next_value()?;
+        if argv.first().is_none_or(String::is_empty) {
+            return Err(de::Error::custom(format!("`{name}` needs a program")));
+        }
+        if map.next_key::<de::IgnoredAny>()?.is_some() {
+            return Err(one_entry());
+        }
+        Ok(Binding::Program(Program { open, argv }))
     }
 }
 
@@ -382,6 +424,34 @@ mod tests {
     }
 
     #[test]
+    fn a_table_binds_a_key_to_a_program() {
+        let config = parse(
+            r#"
+            [keys]
+            g = { open = ["lazygit"] }
+            c = { open-right = ["htop", "-d", "10"] }
+            [keys.m]
+            open-below = ["man", ""]
+            "#,
+        )
+        .unwrap();
+        let program = |open, argv: &[&str]| Program {
+            open,
+            argv: argv.iter().map(|word| word.to_string()).collect(),
+        };
+        let bindings = config.settings.bindings;
+        let expected = [
+            ('g', program(Command::Open, &["lazygit"])),
+            ('c', program(Command::OpenRight, &["htop", "-d", "10"])),
+            ('m', program(Command::OpenBelow, &["man", ""])),
+        ];
+        for (key, program) in expected {
+            assert_eq!(bindings.program(Key::Char(key)), Some(&program), "{key}");
+            assert_eq!(bindings.get(Key::Char(key)), None, "{key}");
+        }
+    }
+
+    #[test]
     fn an_accent_is_a_name_default_or_hex() {
         let cases = [
             ("black", 0),
@@ -459,6 +529,30 @@ mod tests {
         let cases = [
             ("\n[keys]\nesc = \"open\"", 3, "unknown key `esc`"),
             ("\n[keys]\nn = \"opne\"", 3, "unknown command `opne`"),
+            ("\n[keys]\nn = 1", 3, "a command's name, or a table"),
+            (
+                "\n[keys]\nn = { zoom = [\"a\"] }",
+                3,
+                "`zoom` takes no program",
+            ),
+            (
+                "\n[keys]\nn = { opne = [\"a\"] }",
+                3,
+                "unknown command `opne`",
+            ),
+            ("\n[keys]\nn = { open = [] }", 3, "`open` needs a program"),
+            (
+                "\n[keys]\nn = { open = [\"\"] }",
+                3,
+                "`open` needs a program",
+            ),
+            ("\n[keys]\nn = { open = \"a\" }", 3, "expected a sequence"),
+            ("\n[keys]\nn = {}", 3, "a program takes one of"),
+            (
+                "\n[keys]\nn = { open = [\"a\"], open-right = [\"b\"] }",
+                3,
+                "a program takes one of",
+            ),
             ("\n\nscrolback = 1", 3, "unknown field `scrolback`"),
             ("\nprefix = \"alt-a\"", 2, "unknown key `alt-a`"),
             ("\nscrollback = 1000001", 2, "at most 1000000"),
@@ -491,6 +585,8 @@ mod tests {
         assert!(error("prefix = \"a\"").contains("`ctrl-` key"));
         let bound = "prefix = \"ctrl-a\"\n[keys]\nctrl-a = \"open\"";
         assert!(error(bound).contains("cannot also be bound"));
+        let opens = "prefix = \"ctrl-a\"\n[keys]\nctrl-a = { open = [\"a\"] }";
+        assert!(error(opens).contains("cannot also be bound"));
     }
 
     #[test]

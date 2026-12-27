@@ -112,6 +112,7 @@ c = "none"                  # unbinds
 H = "shrink"
 L = "grow"
 "|" = "open-right"
+g = { open = ["lazygit"] }  # opens a pane running a program
 
 [theme]                     # colours; the values shown are the defaults
 accent = "green"            # marks the focus
@@ -140,6 +141,11 @@ The commands are `open`, `open-right`, `open-below`, `close`, `zoom`, `focus-lef
 `workspace-up`, `workspace-down`, `last-workspace`, `workspace-1` to `workspace-9`,
 `move-pane-up`, `move-pane-down`, `shrink`, `grow`, `shrink-height`, `grow-height`,
 `detach`, `reload`, `scroll`, `scroll-page-up`, `help`, `rename-pane` and `rename-workspace`.
+
+A key can open a pane running a program instead: a table with one of `open`, `open-right` or
+`open-below`, and the program and its arguments. It starts in the focused pane's directory,
+and is looked for only when the key is pressed. If it cannot be started, a notice says why
+until the next input, as for the shell ([ADR 0045](decisions/0045-program-keys.md)).
 
 ## Server threads
 
@@ -212,10 +218,13 @@ those sent directly and shown by placeholders.
 
 - Events are client input, a client attaching, a new view size, a pane's exit, a change
   of its mouse modes and of its title, its bell and its output while watched, and whether any
-  client's terminal has the focus, the settings or their error after a reload, and a command
-  from outside the session. Mouse reports arrive in the input.
+  client's terminal has the focus, the settings or their error after a reload, why a pane
+  could not be started, and a command from outside the session. Mouse reports arrive in the
+  input.
 - Effects spawn, write to, paste into, resize, scroll, watch and close panes, tell a pane it
   gained or lost the focus, ring the bell, draw a `Scene`, detach, reload and exit.
+- A spawn names the program of a program key, or none for the shell
+  ([ADR 0045](decisions/0045-program-keys.md)).
 - A pane has the focus if it is the active workspace's focused one and a client's terminal
   has it. The state compares this after every action, so a pane is told before what is typed
   next ([ADR 0036](decisions/0036-focus-events.md)).

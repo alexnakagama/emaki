@@ -9,7 +9,7 @@ mod mouse;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint};
+pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint, Program};
 use keys::{Action, Keys, Rename};
 use mouse::{Kind, Mouse};
 
@@ -80,6 +80,8 @@ pub enum Event {
     HostFocus(bool),
     /// The configuration file was read again, or why it could not be.
     Reloaded(Result<Box<Settings>, String>),
+    /// Why a pane opened by a key could not be started.
+    SpawnFailed(String),
     /// A command from outside the session, not typed at it.
     Run(Command),
 }
@@ -96,6 +98,8 @@ pub enum Effect {
         size: Size,
         /// The pane that was focused, whose directory the new one starts in.
         from: Option<PaneId>,
+        /// What to run in place of the shell, with its arguments.
+        program: Option<Vec<String>>,
     },
     Write {
         pane: PaneId,
@@ -264,7 +268,23 @@ impl State {
         });
         if let Some((pane, size)) = sizes(&self.workspaces).find(|&(id, _)| id == pane) {
             self.next += 1;
-            effects.push(Effect::Spawn { pane, size, from });
+            effects.push(Effect::Spawn {
+                pane,
+                size,
+                from,
+                program: None,
+            });
+        }
+    }
+
+    /// Opens a pane for a program key.
+    fn launch(&mut self, effects: &mut Vec<Effect>, launched: Program) {
+        let before = effects.len();
+        self.run(effects, launched.open);
+        for effect in &mut effects[before..] {
+            if let Effect::Spawn { program, .. } = effect {
+                *program = Some(launched.argv.clone());
+            }
         }
     }
 
@@ -880,6 +900,15 @@ fn set_name<K: std::hash::Hash + Eq>(names: &mut HashMap<K, String>, key: K, nam
     }
 }
 
+/// The lines of `text`, for a notice, which is drawn as it is.
+fn printable(text: &str) -> Vec<String> {
+    let printable = |c: char| if c.is_control() { ' ' } else { c };
+    let lines = text.lines();
+    lines
+        .map(|line| line.chars().map(printable).collect())
+        .collect()
+}
+
 /// Advances the session by one event. Nothing happens after [`Effect::Exit`].
 pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
     let mut effects = Vec::new();
@@ -903,6 +932,7 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                         }
                     }
                     Action::Run(command) => state.run(&mut effects, command),
+                    Action::Launch(program) => state.launch(&mut effects, program),
                     Action::Mouse(mouse) => state.mouse(&mut effects, mouse),
                     Action::Search(text) => {
                         if let Some(pane) = state.workspaces.active().focused() {
@@ -986,13 +1016,9 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
             state.apply(&mut effects, *settings);
             state.notice = vec!["Settings reloaded".into()];
         }
-        Event::Reloaded(Err(error)) => {
-            // It quotes the file, and is drawn as it is.
-            let printable = |c: char| if c.is_control() { ' ' } else { c };
-            let lines = error
-                .lines()
-                .map(|line| line.chars().map(printable).collect());
-            state.notice = lines.collect();
+        // It quotes the file, or the program's name.
+        Event::Reloaded(Err(error)) | Event::SpawnFailed(error) => {
+            state.notice = printable(&error);
         }
         Event::Run(command) => state.run_unasked(&mut effects, command),
     }
@@ -1048,6 +1074,7 @@ mod tests {
                 pane: PaneId(0),
                 size: VIEW,
                 from: None,
+                program: None,
             };
             assert_eq!(effects, [spawn, drawn(&state)]);
         }
@@ -1233,6 +1260,7 @@ mod tests {
                 pane: PaneId(1),
                 size: HALF,
                 from: Some(PaneId(0)),
+                program: None,
             };
             assert_eq!(effects, [resize, spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
@@ -1304,9 +1332,32 @@ mod tests {
                 pane: PaneId(2),
                 size: Size { rows: 11, ..HALF },
                 from: Some(PaneId(1)),
+                program: None,
             };
             assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(2)));
+        }
+
+        #[test]
+        fn a_program_key_opens_a_pane_for_its_program() {
+            let (mut state, _) = after(b"\x02c");
+            let argv = vec!["lazygit".to_string()];
+            let program = Program {
+                open: Command::OpenBelow,
+                argv: argv.clone(),
+            };
+            let bindings = Bindings::default()
+                .with_programs([(Key::Char('g'), program)])
+                .unwrap();
+            state.keys.rebind(bindings);
+            let effects = update(&mut state, Event::Input(b"\x02g".to_vec()));
+            let spawn = Effect::Spawn {
+                pane: PaneId(2),
+                size: Size { rows: 11, ..HALF },
+                from: Some(PaneId(1)),
+                program: Some(argv),
+            };
+            assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
         }
 
         #[test]
@@ -1501,6 +1552,7 @@ mod tests {
                 pane: PaneId(0),
                 size: VIEW,
                 from: None,
+                program: None,
             };
             assert_eq!(effects[0], spawn);
             update(&mut state, Event::Input(b"\x01c".to_vec()));
@@ -1693,6 +1745,17 @@ mod tests {
             assert_eq!(effects, [Effect::Draw(state.scene.clone())]);
             assert_eq!(state.scene.notice, ["line 2", " ^ [31m"]);
             assert!(state.scene.bar.is_none());
+        }
+
+        #[test]
+        fn a_failed_spawn_is_told_until_the_next_input() {
+            let (mut state, _) = State::new(VIEW, settings());
+            let error = "could not start `a\x1b[31m`: not found".to_string();
+            let effects = update(&mut state, Event::SpawnFailed(error));
+            assert_eq!(effects, [Effect::Draw(state.scene.clone())]);
+            assert_eq!(state.scene.notice, ["could not start `a [31m`: not found"]);
+            update(&mut state, Event::Input(b"a".to_vec()));
+            assert!(state.scene.notice.is_empty());
         }
 
         #[test]
@@ -2565,7 +2628,14 @@ mod tests {
             let size = Size { rows: ROWS, ..VIEW };
             let pane = PaneId(0);
             let from = None;
-            assert_eq!(effects[0], Effect::Spawn { pane, size, from });
+            let program = None;
+            let spawn = Effect::Spawn {
+                pane,
+                size,
+                from,
+                program,
+            };
+            assert_eq!(effects[0], spawn);
             let scene = drawn(&effects);
             assert_eq!(scene.view, Size { rows: ROWS, ..VIEW });
             let bar = scene.bar.as_ref().unwrap();
@@ -2586,7 +2656,14 @@ mod tests {
             let size = Size { rows: 1, ..VIEW };
             let pane = PaneId(0);
             let from = None;
-            assert_eq!(effects[0], Effect::Spawn { pane, size, from });
+            let program = None;
+            let spawn = Effect::Spawn {
+                pane,
+                size,
+                from,
+                program,
+            };
+            assert_eq!(effects[0], spawn);
             assert_eq!(drawn(&effects).bar, None);
 
             // Two rows leave the panes as tall, and make room for the bar.

@@ -629,6 +629,29 @@ fn the_configured_prefix_is_used() {
 }
 
 #[test]
+fn a_key_opens_its_program() {
+    let runtime = Runtime::new("program-keys");
+    // The pane stays, so that its output does.
+    runtime.configure(
+        "[keys]\n\
+         g = { open = [\"/bin/sh\", \"-c\", \"echo out-$((6 * 7)); sleep 60\"] }\n\
+         m = { open = [\"/nonexistent\"] }\n",
+    );
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.type_in("\x02g");
+    host.wait_for("out-42");
+
+    // Back to the shell, which the notice is then cleared by typing at.
+    host.type_in("\x02h");
+    host.type_in("\x02m");
+    host.wait_for("could not start");
+    host.type_in("echo typed-$((2 * 3))\r");
+    host.wait_until_gone("could not start");
+    host.wait_for("typed-6");
+}
+
+#[test]
 fn a_bad_file_stops_the_server_from_starting() {
     let runtime = Runtime::new("bad-config");
     runtime.configure("prefix = \"a\"\n");
