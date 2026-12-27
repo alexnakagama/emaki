@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Rename panes and workspaces
 **Goal:** After the prefix, `,` names the focused pane and `.` the active workspace, typed at a prompt over the bar. The bar shows the names.
 **ADR:** to write, `docs/decisions/0041-names.md`. Builds on 0021 (bar), 0023 (search prompt), 0039 (clickable bar).

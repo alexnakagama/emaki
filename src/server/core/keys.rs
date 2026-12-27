@@ -26,6 +26,15 @@ pub(super) enum Action {
     Mouse(Mouse),
     /// Look for the text in the history.
     Search(String),
+    /// Name it with the text, or forget its name if that is empty.
+    Rename(Rename, String),
+}
+
+/// What a name is being typed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rename {
+    Pane,
+    Workspace,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -38,6 +47,8 @@ enum Mode {
     Scroll,
     /// Keys write the text to look for, from scroll mode.
     Search,
+    /// Keys write a name.
+    Rename(Rename),
     /// The mouse moved through the history; the next key returns to live
     /// output and is then read as usual.
     Browse,
@@ -62,7 +73,7 @@ pub(super) struct Keys {
     /// What may be the start of the marker that ends the paste, or a mouse
     /// report that is not all here.
     held: Vec<u8>,
-    /// The text typed at the search prompt.
+    /// The text typed at the open prompt.
     query: String,
 }
 
@@ -114,12 +125,12 @@ impl Keys {
         let used = match mouse::read(input) {
             Read::Report(mouse, used) => {
                 // The wheel is reported as a press too. Releases, drags and
-                // bare motion leave the help open.
+                // bare motion leave the help and a rename open.
                 let pressed = matches!(
                     mouse.kind(),
                     Kind::Press(_) | Kind::WheelUp | Kind::WheelDown
                 );
-                if pressed && self.helping() {
+                if pressed && (self.helping() || self.renaming().is_some()) {
                     self.mode = Mode::Normal;
                 } else {
                     actions.push(Action::Mouse(mouse));
@@ -137,14 +148,17 @@ impl Keys {
 
     fn start_paste(&mut self, actions: &mut Vec<Action>) {
         self.stop_browsing(actions);
-        // In scroll mode, as for unbound keys, nothing reaches the pane.
-        self.pasting = Some(if matches!(self.mode, Mode::Scroll | Mode::Search) {
-            Pasting::Nowhere
-        } else {
-            self.mode = Mode::Normal;
-            actions.push(Action::Paste(Paste::Start));
-            Pasting::Pane
-        });
+        // In scroll mode and at a prompt, as for unbound keys, nothing reaches
+        // the pane.
+        self.pasting = Some(
+            if matches!(self.mode, Mode::Scroll | Mode::Search | Mode::Rename(_)) {
+                Pasting::Nowhere
+            } else {
+                self.mode = Mode::Normal;
+                actions.push(Action::Paste(Paste::Start));
+                Pasting::Pane
+            },
+        );
     }
 
     /// Takes pasted text from `input` and returns what follows the paste.
@@ -255,6 +269,11 @@ impl Keys {
                 self.mode = Mode::Prefix;
                 1
             }
+            // There is no history to leave.
+            Mode::Rename(_) if first == prefix => {
+                self.mode = Mode::Prefix;
+                1
+            }
             Mode::Scroll if first == b'/' => {
                 self.mode = Mode::Search;
                 self.query.clear();
@@ -267,7 +286,7 @@ impl Keys {
                 }
                 None => key_len(input),
             },
-            Mode::Search => self.edit_query(actions, input),
+            Mode::Search | Mode::Rename(_) => self.edit_query(actions, input),
             Mode::Help => {
                 self.mode = Mode::Normal;
                 key_len(input)
@@ -276,23 +295,36 @@ impl Keys {
         }
     }
 
-    /// Takes the key at the start of `input` as typed at the search prompt, and
+    /// Takes the key at the start of `input` as typed at the open prompt, and
     /// returns its length.
     fn edit_query(&mut self, actions: &mut Vec<Action>, input: &[u8]) -> usize {
         let used = key_len(input);
+        let renaming = self.renaming();
+        // The search prompt is opened from scroll mode.
+        let left = match renaming {
+            Some(_) => Mode::Normal,
+            None => Mode::Scroll,
+        };
         match input {
             // With more after it, `Esc` starts another key.
-            [ESC] => self.mode = Mode::Scroll,
+            [ESC] => self.mode = left,
             [b'\r', ..] => {
-                self.mode = Mode::Scroll;
-                if !self.query.is_empty() {
-                    actions.push(Action::Search(std::mem::take(&mut self.query)));
+                self.mode = left;
+                match renaming {
+                    Some(target) => {
+                        let name = std::mem::take(&mut self.query);
+                        actions.push(Action::Rename(target, name));
+                    }
+                    None if !self.query.is_empty() => {
+                        actions.push(Action::Search(std::mem::take(&mut self.query)));
+                    }
+                    None => {}
                 }
             }
             // Backspace, as `DEL` or `Ctrl-h`.
             [0x7f | 0x08, ..] => {
                 if self.query.pop().is_none() {
-                    self.mode = Mode::Scroll;
+                    self.mode = left;
                 }
             }
             // `Ctrl-u`.
@@ -308,9 +340,17 @@ impl Keys {
         used
     }
 
-    /// The text typed at the search prompt, while it is open.
+    /// The text typed at the open prompt, for a search or a name.
     pub(super) fn prompt(&self) -> Option<&str> {
-        matches!(self.mode, Mode::Search).then_some(self.query.as_str())
+        matches!(self.mode, Mode::Search | Mode::Rename(_)).then_some(self.query.as_str())
+    }
+
+    /// What the open prompt names, unless it is closed or searches.
+    pub(super) fn renaming(&self) -> Option<Rename> {
+        match self.mode {
+            Mode::Rename(target) => Some(target),
+            _ => None,
+        }
     }
 
     /// Returns to live output if the mouse had moved away from it, before a key
@@ -341,7 +381,7 @@ impl Keys {
     pub(super) fn reads_keys(&self) -> bool {
         matches!(
             self.mode,
-            Mode::Prefix | Mode::Scroll | Mode::Search | Mode::Help
+            Mode::Prefix | Mode::Scroll | Mode::Search | Mode::Rename(_) | Mode::Help
         )
     }
 
@@ -353,7 +393,7 @@ impl Keys {
     /// How the next key is read, as the status bar tells it.
     pub(super) fn bar_mode(&self) -> BarMode {
         match self.mode {
-            Mode::Normal | Mode::Help => BarMode::Normal,
+            Mode::Normal | Mode::Rename(_) | Mode::Help => BarMode::Normal,
             Mode::Prefix => BarMode::Prefix,
             Mode::Repeat => BarMode::Repeat,
             Mode::Scroll | Mode::Search | Mode::Browse => BarMode::Scroll,
@@ -380,10 +420,13 @@ impl Keys {
         self.pasting.take() == Some(Pasting::Pane)
     }
 
-    /// Stops reading the history and drops the rest of a paste, for when the
-    /// pane they were for is no longer focused.
+    /// Stops reading the history, closes a rename and drops the rest of a
+    /// paste, for when the pane they were for is no longer focused.
     pub(super) fn focus_lost(&mut self) {
         self.stop_scrolling();
+        if self.renaming().is_some() {
+            self.mode = Mode::Normal;
+        }
         if self.pasting.is_some() {
             self.pasting = Some(Pasting::Nowhere);
         }
@@ -400,10 +443,18 @@ impl Keys {
             Command::Scroll(Scroll::Stop | Scroll::Copy) => Mode::Normal,
             Command::Scroll(_) => Mode::Scroll,
             Command::Help => Mode::Help,
+            Command::RenamePane => self.open_rename(Rename::Pane),
+            Command::RenameWorkspace => self.open_rename(Rename::Workspace),
             _ if command.repeats() => Mode::Repeat,
             _ => Mode::Normal,
         };
         actions.push(Action::Run(command));
+    }
+
+    /// The mode of an empty prompt for the name of `target`.
+    fn open_rename(&mut self, target: Rename) -> Mode {
+        self.query.clear();
+        Mode::Rename(target)
     }
 }
 
@@ -860,6 +911,97 @@ mod tests {
         let mut keys = searching();
         assert_eq!(keys.feed(b"\x1b[200~ab\r\x1b[201~"), []);
         assert_eq!(keys.prompt(), Some(""));
+    }
+
+    /// A parser with the prompt for a pane's name open.
+    fn naming() -> Keys {
+        let mut keys = Keys::default();
+        keys.feed(b"\x02,");
+        keys
+    }
+
+    fn renamed(target: Rename, text: &str) -> Action {
+        Action::Rename(target, text.to_string())
+    }
+
+    #[test]
+    fn a_name_is_read_in_one_read_with_its_command() {
+        assert_eq!(
+            parse(&[b"\x02,ab\rls"]),
+            [
+                Action::Run(RenamePane),
+                renamed(Rename::Pane, "ab"),
+                sent(b"ls")
+            ]
+        );
+        assert_eq!(
+            parse(&[b"\x02.q\r"]),
+            [
+                Action::Run(RenameWorkspace),
+                renamed(Rename::Workspace, "q")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_takes_utf8_and_starts_empty() {
+        let mut keys = naming();
+        assert_eq!(keys.renaming(), Some(Rename::Pane));
+        assert!(keys.reads_keys() && !keys.scrolling());
+        assert_eq!(keys.feed("é".as_bytes()), []);
+        assert_eq!(keys.feed("漢".as_bytes()), []);
+        assert_eq!(keys.prompt(), Some("é漢"));
+        assert_eq!(keys.feed(b"\r"), [renamed(Rename::Pane, "é漢")]);
+        assert_eq!((keys.prompt(), keys.renaming()), (None, None));
+        keys.feed(b"\x02,");
+        assert_eq!(keys.prompt(), Some(""));
+    }
+
+    #[test]
+    fn an_empty_name_is_given_only_by_enter() {
+        let mut keys = naming();
+        assert_eq!(keys.feed(b"\r"), [renamed(Rename::Pane, "")]);
+        for key in [b"\x1b".as_slice(), b"\x7f"] {
+            let mut keys = naming();
+            assert_eq!(keys.feed(key), [], "{key:?}");
+            assert_eq!(keys.prompt(), None, "{key:?}");
+            assert_eq!(keys.feed(b"k"), [sent(b"k")], "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_prefix_leaves_a_rename_for_its_command() {
+        let mut keys = naming();
+        assert_eq!(keys.feed(b"a\x02c"), [Action::Run(Open)]);
+        assert_eq!(keys.prompt(), None);
+    }
+
+    #[test]
+    fn a_press_or_the_wheel_closes_a_rename() {
+        for report in [b"\x1b[<0;1;1M".as_slice(), b"\x1b[<64;1;1M"] {
+            let mut keys = naming();
+            assert_eq!(keys.feed(report), [], "{report:?}");
+            assert_eq!(keys.prompt(), None, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_at_a_rename_is_dropped_and_lost_focus_closes_it() {
+        let mut keys = naming();
+        assert_eq!(keys.feed(b"\x1b[200~ab\r\x1b[201~"), []);
+        assert_eq!(keys.prompt(), Some(""));
+        keys.focus_lost();
+        assert_eq!(keys.feed(b"k"), [sent(b"k")]);
+    }
+
+    #[test]
+    fn enter_and_esc_work_at_a_rename_as_kitty_keys() {
+        let mut keys = naming();
+        keys.feed(b"\x1b[97u");
+        assert_eq!(keys.feed(b"\x1b[13u"), [renamed(Rename::Pane, "a")]);
+        keys.feed(b"\x02,");
+        assert_eq!(keys.feed(b"\x1b[27u"), []);
+        assert_eq!(keys.prompt(), None);
     }
 
     #[test]

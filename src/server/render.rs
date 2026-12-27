@@ -46,11 +46,18 @@ pub struct Scene {
     pub help: Option<Vec<HelpLine>>,
     /// What an empty workspace says; no lines while it has a pane.
     pub hint: Vec<String>,
-    /// The text at the search prompt, while it is open.
-    pub prompt: Option<String>,
+    /// The open prompt, if any.
+    pub prompt: Option<Prompt>,
     /// Whether keys must arrive in their legacy form, as emaki reads them
     /// itself.
     pub legacy_keys: bool,
+}
+
+/// A line of text being typed, and what it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub label: &'static str,
+    pub text: String,
 }
 
 /// What the status bar says.
@@ -58,8 +65,8 @@ pub struct Scene {
 pub struct Bar {
     /// The session's name, listed first, or `None` to leave it out.
     pub session: Option<String>,
-    /// The workspaces listed, top to bottom, by what each is marked with.
-    pub workspaces: Vec<Option<Mark>>,
+    /// The workspaces listed, top to bottom.
+    pub workspaces: Vec<BarWorkspace>,
     /// The index of the one shown, from 0.
     pub active: usize,
     /// Its panes, in the order of the layout.
@@ -71,6 +78,14 @@ pub struct Bar {
     pub help_key: Option<String>,
     /// Whether the focused pane fills the view, hiding the others.
     pub zoomed: bool,
+}
+
+/// A workspace, as the status bar lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BarWorkspace {
+    /// The name it was given, if any.
+    pub name: Option<String>,
+    pub mark: Option<Mark>,
 }
 
 /// A pane, as the status bar names it.

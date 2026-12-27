@@ -1,4 +1,4 @@
-//! Draws the status bar: the session's name, workspaces and named panes on the
+//! Draws the status bar: the session's name, workspaces and panes on the
 //! left, and the mode or how to get help on the right. After the prefix, key hints take the row.
 
 use unicode_width::UnicodeWidthChar;
@@ -32,7 +32,7 @@ pub enum BarTarget {
     Pane(PaneId),
 }
 
-/// How much the left end says of the panes.
+/// How much the left end says of the panes and of the named workspaces.
 #[derive(Clone, Copy)]
 enum Names {
     /// Numbers, and names of at most this many cells.
@@ -42,7 +42,7 @@ enum Names {
 }
 
 /// The left ends from the fullest to the barest: whether the session is named,
-/// whether the workspaces are called so, and what is said of the panes.
+/// whether the workspaces are called so, and how much `Names` says.
 const LEFT: [(bool, bool, Names); 6] = [
     (true, true, Names::Named(24)),
     (true, true, Names::Named(12)),
@@ -122,7 +122,7 @@ fn ends(bar: &Bar, theme: &Theme, cols: usize) -> (Vec<Span>, Vec<Span>) {
         if word && !left.is_empty() {
             left.push(plain(" "));
         }
-        left.extend(workspaces(bar, word, theme));
+        left.extend(workspaces(bar, word, names, theme));
         left.extend(panes(bar, names, theme));
         if width(&left) + end <= cols {
             break;
@@ -190,16 +190,24 @@ fn session(name: &str, theme: &Theme) -> Vec<Span> {
     ]
 }
 
-/// The workspaces by number, from 1. With `word`, they are called so.
-fn workspaces(bar: &Bar, word: bool, theme: &Theme) -> Vec<Span> {
+/// The workspaces by number, from 1, with the names they were given. With
+/// `word`, they are called so.
+fn workspaces(bar: &Bar, word: bool, names: Names, theme: &Theme) -> Vec<Span> {
+    let limit = match names {
+        Names::Named(limit) => Some(limit),
+        Names::Numbered | Names::Left => None,
+    };
     let mut spans = Vec::new();
     if word {
         spans.push(plain("Workspace "));
     }
-    for (index, &mark) in bar.workspaces.iter().enumerate() {
+    for (index, workspace) in bar.workspaces.iter().enumerate() {
+        let name = limit.zip(workspace.name.as_deref());
+        let name = name.map(|(limit, name)| cut(name, limit));
+        let name = name.unwrap_or_default();
         spans.push(Span {
             target: Some(BarTarget::Workspace(index)),
-            ..item(index + 1, mark, "", index == bar.active, theme)
+            ..item(index + 1, workspace.mark, &name, index == bar.active, theme)
         });
     }
     spans
@@ -343,7 +351,7 @@ pub(super) fn write(spans: &[Span], mut at: usize, row: &mut [Cell]) {
 mod tests {
     use super::*;
     use crate::server::core::Bindings;
-    use crate::server::render::BarPane;
+    use crate::server::render::{BarPane, BarWorkspace};
     use crate::term::Size;
 
     const ACCENT: Color = Color::Indexed(5);
@@ -368,6 +376,17 @@ mod tests {
         }
     }
 
+    fn marked(mark: Option<Mark>) -> BarWorkspace {
+        BarWorkspace { name: None, mark }
+    }
+
+    fn named(name: &str) -> BarWorkspace {
+        BarWorkspace {
+            name: Some(name.into()),
+            mark: None,
+        }
+    }
+
     /// Two workspaces and four panes, the third focused, with ids from 1.
     fn bar() -> Bar {
         let mut panes = vec![
@@ -381,7 +400,7 @@ mod tests {
         }
         Bar {
             session: None,
-            workspaces: vec![None; 2],
+            workspaces: vec![BarWorkspace::default(); 2],
             active: 0,
             panes,
             hints: Vec::new(),
@@ -442,7 +461,9 @@ mod tests {
     #[test]
     fn marks_follow_the_numbers_in_every_narrow_form() {
         let mut marked = Bar {
-            workspaces: vec![None, Some(Mark::Bell), Some(Mark::Activity)],
+            workspaces: [None, Some(Mark::Bell), Some(Mark::Activity)]
+                .map(marked)
+                .into(),
             ..bar()
         };
         marked.panes[0].mark = Some(Mark::Activity);
@@ -469,7 +490,7 @@ mod tests {
     #[test]
     fn an_active_item_keeps_its_mark_and_its_badge() {
         let mut marked = Bar {
-            workspaces: vec![Some(Mark::Bell)],
+            workspaces: vec![marked(Some(Mark::Bell))],
             ..bar()
         };
         marked.panes[2].mark = Some(Mark::Activity);
@@ -598,7 +619,7 @@ mod tests {
         assert_eq!(cut("abe\u{301}fg", 4), "abe\u{301}…");
 
         let long = Bar {
-            workspaces: vec![None],
+            workspaces: vec![BarWorkspace::default()],
             panes: vec![pane(&"x".repeat(30), true)],
             help_key: None,
             ..bar()
@@ -666,6 +687,48 @@ mod tests {
     }
 
     #[test]
+    fn a_named_workspace_shows_beside_an_unnamed_one() {
+        let bar = Bar {
+            workspaces: vec![named("web"), BarWorkspace::default()],
+            ..bar()
+        };
+        assert_eq!(
+            text(&bar, 80).trim_end(),
+            "Workspace  1 web  2 │ 1 sh  2 nvim  3 cargo test  4 top            ctrl-b ? help"
+        );
+        assert_eq!(filled(&draw(&bar, 80)), " 1 web  3 cargo test ");
+    }
+
+    #[test]
+    fn a_workspace_name_is_cut_and_dropped_with_the_pane_names() {
+        let long = Bar {
+            workspaces: vec![named(&"w".repeat(30))],
+            panes: vec![pane("sh", true)],
+            help_key: None,
+            ..bar()
+        };
+        let at = |cols| text(&long, cols).trim_end().to_string();
+        let name = |kept| format!("{}…", "w".repeat(kept));
+        assert_eq!(at(60), format!("Workspace  1 {} │ 1 sh", name(23)));
+        assert_eq!(at(40), format!("Workspace  1 {} │ 1 sh", name(11)));
+        assert_eq!(at(20), "Workspace  1 │ 1");
+    }
+
+    #[test]
+    fn a_named_workspace_is_clicked_on_all_of_its_text() {
+        let bar = Bar {
+            workspaces: vec![named("web"), BarWorkspace::default()],
+            panes: Vec::new(),
+            ..bar()
+        };
+        // "Workspace  1 web  2 "
+        assert_eq!(
+            targets(&bar, 80),
+            [(10, 16, workspace(0)), (17, 19, workspace(1))]
+        );
+    }
+
+    #[test]
     fn a_background_covers_both_cells_of_a_wide_character() {
         let span = Span {
             bg: ACCENT,
@@ -680,7 +743,7 @@ mod tests {
     #[test]
     fn wide_and_combining_characters_take_their_cells() {
         let wide = Bar {
-            workspaces: vec![None],
+            workspaces: vec![BarWorkspace::default()],
             panes: vec![pane("漢e\u{301}", true)],
             help_key: None,
             ..bar()
@@ -734,7 +797,7 @@ mod tests {
     #[test]
     fn targets_follow_every_narrow_form() {
         let long = Bar {
-            workspaces: vec![None],
+            workspaces: vec![BarWorkspace::default()],
             panes: vec![pane(&"x".repeat(30), true)],
             help_key: None,
             ..bar()
@@ -768,7 +831,7 @@ mod tests {
     #[test]
     fn a_wide_character_counts_both_its_cells() {
         let wide = Bar {
-            workspaces: vec![None],
+            workspaces: vec![BarWorkspace::default()],
             panes: vec![
                 pane("漢字", true),
                 BarPane {

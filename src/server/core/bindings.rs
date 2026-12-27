@@ -9,7 +9,7 @@ use crate::term::Scroll;
 const ESC: u8 = 0x1b;
 
 /// Commands that are named without a number.
-const NAMES: [(&str, Command); 21] = [
+const NAMES: [(&str, Command); 23] = [
     ("open", Command::Open),
     ("open-right", Command::OpenRight),
     ("open-below", Command::OpenBelow),
@@ -31,6 +31,8 @@ const NAMES: [(&str, Command); 21] = [
     ("scroll", Command::Scroll(Scroll::Start)),
     ("scroll-page-up", Command::Scroll(Scroll::PageUp)),
     ("help", Command::Help),
+    ("rename-pane", Command::RenamePane),
+    ("rename-workspace", Command::RenameWorkspace),
 ];
 
 /// A heading of the help and the lines under it, each naming its commands.
@@ -68,6 +70,7 @@ const HELP: [Group; 3] = [
                 &[Command::MovePaneUp, Command::MovePaneDown],
                 "move to the workspace above / below",
             ),
+            (&[Command::RenamePane], "rename"),
         ],
     },
     Group {
@@ -79,6 +82,7 @@ const HELP: [Group; 3] = [
                 "above / below",
             ),
             (&[Command::Workspace(0)], "go to"),
+            (&[Command::RenameWorkspace], "rename"),
         ],
     },
     Group {
@@ -261,6 +265,10 @@ pub enum Command {
     Scroll(Scroll),
     /// Lists the bound keys.
     Help,
+    /// Asks for the focused pane's name.
+    RenamePane,
+    /// Asks for the active workspace's name.
+    RenameWorkspace,
 }
 
 impl Command {
@@ -277,6 +285,8 @@ impl Command {
                 | Command::Detach
                 | Command::Scroll(_)
                 | Command::Help
+                | Command::RenamePane
+                | Command::RenameWorkspace
         )
     }
 }
@@ -465,6 +475,8 @@ fn defaults() -> BTreeMap<Key, Command> {
         ('d', Command::Detach),
         ('[', Command::Scroll(Scroll::Start)),
         ('?', Command::Help),
+        (',', Command::RenamePane),
+        ('.', Command::RenameWorkspace),
     ];
     let arrows = [
         (Key::Up, Command::FocusUp),

@@ -186,7 +186,7 @@ mod tests {
     use super::*;
     use crate::layout::{Workspace, Workspaces};
     use crate::server::render::diff;
-    use crate::server::render::{Bar, BarMode};
+    use crate::server::render::{Bar, BarMode, BarWorkspace};
     use crate::term::testing::Host;
     use crate::term::{Cell, Cursor, CursorShape, CursorStyle};
 
@@ -495,7 +495,7 @@ mod tests {
             let mut scene = Scene::from(self.all.active());
             scene.bar = Some(Bar {
                 session: None,
-                workspaces: vec![None; 3],
+                workspaces: vec![BarWorkspace::default(); 3],
                 active: self.all.position().0,
                 panes: Vec::new(),
                 hints: Vec::new(),

@@ -10,11 +10,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint};
-use keys::{Action, Keys};
+use keys::{Action, Keys, Rename};
 use mouse::{Kind, Mouse};
 
 use crate::layout::{Border, PaneId, Placement, Workspace, Workspaces};
-use crate::server::render::{Bar, BarMode, BarPane, BarTarget, Mark, Scene, Theme, bar_target};
+use crate::server::render::{
+    Bar, BarMode, BarPane, BarTarget, BarWorkspace, Mark, Prompt, Scene, Theme, bar_target,
+};
 use crate::term::{MouseModes, Paste, Reports, Scroll, Size};
 
 /// What the user can choose about a session.
@@ -143,6 +145,10 @@ pub struct State {
     mouse: HashMap<PaneId, MouseModes>,
     /// The titles programs have set, safe to draw.
     titles: HashMap<PaneId, String>,
+    /// The names the user gave, which show in place of titles.
+    pane_names: HashMap<PaneId, String>,
+    /// Those of workspaces, by [`Workspace::id`].
+    workspace_names: HashMap<u64, String>,
     /// What the button now held down is doing.
     grab: Option<Grab>,
     /// The session's name, if the bar is to show it.
@@ -171,7 +177,7 @@ pub struct State {
     told_focus: Option<PaneId>,
 }
 
-/// Characters of a title that are kept.
+/// Characters of a title or a name that are kept.
 const TITLE_LIMIT: usize = 256;
 
 /// Lines of history, or arrow keys, that one step of the wheel moves.
@@ -215,6 +221,8 @@ impl State {
             scene: Scene::default(),
             mouse: HashMap::new(),
             titles: HashMap::new(),
+            pane_names: HashMap::new(),
+            workspace_names: HashMap::new(),
             grab: None,
             marks: HashMap::new(),
             hidden: HashSet::new(),
@@ -283,6 +291,8 @@ impl State {
             Command::Detach => effects.push(Effect::Detach),
             // Showing the help is a mode of the keys, not a change to the state.
             Command::Help => {}
+            // `Keys` opens the prompt.
+            Command::RenamePane | Command::RenameWorkspace => {}
             Command::Scroll(scroll) => {
                 // The view a selection was being dragged over is gone.
                 if matches!(scroll, Scroll::Stop | Scroll::Copy)
@@ -317,11 +327,29 @@ impl State {
         });
     }
 
+    /// Gives the focused pane or the active workspace the name in `text`, or
+    /// takes its name away if that is blank.
+    fn rename(&mut self, target: Rename, text: &str) {
+        let name: String = text.trim().chars().take(TITLE_LIMIT).collect();
+        match target {
+            Rename::Pane => {
+                if let Some(pane) = self.workspaces.active().focused() {
+                    set_name(&mut self.pane_names, pane, name);
+                }
+            }
+            Rename::Workspace => {
+                let id = self.workspaces.active().id();
+                set_name(&mut self.workspace_names, id, name);
+            }
+        }
+    }
+
     /// Removes `pane`, resizing those that take its room and ending the session
     /// if it was the last.
     fn close(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
         self.mouse.remove(&pane);
         self.titles.remove(&pane);
+        self.pane_names.remove(&pane);
         self.marks.remove(&pane);
         self.hidden.remove(&pane);
         let mut closed = false;
@@ -652,6 +680,10 @@ impl State {
             }
         }
         self.hidden = hidden;
+        // A name goes with its workspace.
+        let workspaces = &self.workspaces;
+        self.workspace_names
+            .retain(|&id, _| workspaces.iter().any(|workspace| workspace.id() == id));
     }
 
     /// Ends `effects` with the new scene, if there is one to show.
@@ -666,7 +698,7 @@ impl State {
         }
     }
 
-    /// The active workspace, with the bar, the help, the hint and the search
+    /// The active workspace, with the bar, the help, the hint and the open
     /// prompt if they are shown.
     fn scene(&self) -> Scene {
         let mut scene = Scene::from(self.workspaces.active());
@@ -675,7 +707,9 @@ impl State {
             let panes = self.workspaces.active().panes();
             let panes = panes.map(|placed| BarPane {
                 pane: placed.pane,
-                name: (self.titles.get(&placed.pane)).map_or_else(|| "shell".into(), String::clone),
+                name: (self.pane_names.get(&placed.pane))
+                    .or_else(|| self.titles.get(&placed.pane))
+                    .map_or_else(|| "shell".into(), String::clone),
                 focused: placed.focused,
                 mark: self.marks.get(&placed.pane).copied(),
             });
@@ -686,9 +720,12 @@ impl State {
                     .map(|(at, workspace)| {
                         // The active one's panes are listed with their own.
                         let panes = workspace.panes().filter(|_| at != active);
-                        panes
-                            .filter_map(|at| self.marks.get(&at.pane).copied())
-                            .max()
+                        BarWorkspace {
+                            name: self.workspace_names.get(&workspace.id()).cloned(),
+                            mark: panes
+                                .filter_map(|at| self.marks.get(&at.pane).copied())
+                                .max(),
+                        }
                     })
                     .collect(),
                 active,
@@ -703,7 +740,14 @@ impl State {
             }
         });
         scene.legacy_keys = self.keys.reads_keys();
-        scene.prompt = self.keys.prompt().map(String::from);
+        scene.prompt = self.keys.prompt().map(|query| Prompt {
+            label: match self.keys.renaming() {
+                None => "/",
+                Some(Rename::Pane) => "Rename pane: ",
+                Some(Rename::Workspace) => "Rename workspace: ",
+            },
+            text: query.to_string(),
+        });
         scene.help = self.keys.helping().then(|| self.help.clone());
         if scene.panes.is_empty() {
             scene.hint = self.empty_hint.clone();
@@ -759,6 +803,15 @@ fn sizes(workspaces: &Workspaces) -> impl Iterator<Item = (PaneId, Size)> {
     })
 }
 
+/// Sets the name under `key`, or removes it if `name` is empty.
+fn set_name<K: std::hash::Hash + Eq>(names: &mut HashMap<K, String>, key: K, name: String) {
+    if name.is_empty() {
+        names.remove(&key);
+    } else {
+        names.insert(key, name);
+    }
+}
+
 /// Advances the session by one event. Nothing happens after [`Effect::Exit`].
 pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
     let mut effects = Vec::new();
@@ -782,6 +835,7 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                             effects.push(Effect::Search { pane, text });
                         }
                     }
+                    Action::Rename(target, name) => state.rename(target, &name),
                     Action::Paste(part) => {
                         if let Some(pane) = state.workspaces.active().focused() {
                             effects.push(Effect::Paste { pane, part });
@@ -1270,7 +1324,7 @@ mod tests {
             let (mut state, _) = after(b"\x02c\x02[");
             let effects = update(&mut state, Event::Input(b"/ab".to_vec()));
             assert!(
-                matches!(&effects[..], [Effect::Draw(scene)] if scene.prompt.as_deref() == Some("ab"))
+                matches!(&effects[..], [Effect::Draw(scene)] if scene.prompt.as_ref().is_some_and(|prompt| prompt.text == "ab"))
             );
             let effects = update(&mut state, Event::Input(b"\r".to_vec()));
             let search = Effect::Search {
@@ -1445,6 +1499,11 @@ mod tests {
                 .collect()
         }
 
+        fn workspace_marks(state: &State) -> Vec<Option<Mark>> {
+            let workspaces = bar(state).workspaces.iter();
+            workspaces.map(|workspace| workspace.mark).collect()
+        }
+
         /// Pane 0 in the first workspace, pane 1 in the second, which is shown.
         fn two_workspaces() -> State {
             let mut state = start();
@@ -1457,14 +1516,14 @@ mod tests {
         fn a_bell_beats_activity_in_another_workspace() {
             let mut state = two_workspaces();
             update(&mut state, Event::PaneActivity(PaneId(0)));
-            assert_eq!(bar(&state).workspaces, [Some(Mark::Activity), None]);
+            assert_eq!(workspace_marks(&state), [Some(Mark::Activity), None]);
             let effects = update(&mut state, Event::PaneBell(PaneId(0)));
             assert_eq!(effects, [Effect::Bell, Effect::Draw(state.scene.clone())]);
             update(&mut state, Event::PaneActivity(PaneId(0)));
-            assert_eq!(bar(&state).workspaces, [Some(Mark::Bell), None]);
+            assert_eq!(workspace_marks(&state), [Some(Mark::Bell), None]);
 
             read(&mut state, b"\x02K");
-            assert_eq!(bar(&state).workspaces, [None, None]);
+            assert_eq!(workspace_marks(&state), [None, None]);
             assert_eq!(pane_marks(&state), [None]);
         }
 
@@ -1516,7 +1575,7 @@ mod tests {
             update(&mut state, Event::PaneBell(PaneId(0)));
             // Takes the focused pane 1 down, leaving pane 0 behind.
             read(&mut state, b"\x02}");
-            assert_eq!(bar(&state).workspaces, [Some(Mark::Bell), None]);
+            assert_eq!(workspace_marks(&state), [Some(Mark::Bell), None]);
         }
 
         #[test]
@@ -2353,6 +2412,56 @@ mod tests {
             assert!(state.titles.is_empty());
             assert_eq!(titled(&mut state, 1, Some("late")), []);
             assert!(state.titles.is_empty());
+        }
+
+        #[test]
+        fn a_name_shows_in_place_of_titles_until_cleared() {
+            let (mut state, _) = started(VIEW);
+            titled(&mut state, 0, Some("vim"));
+            let effects = read(&mut state, b"\x02,");
+            let prompt = drawn(&effects).prompt.as_ref().unwrap();
+            assert_eq!((prompt.label, prompt.text.as_str()), ("Rename pane: ", ""));
+
+            assert_eq!(names(&read(&mut state, b" web \r")), ["*web"]);
+            assert_eq!(titled(&mut state, 0, Some("top")), []);
+            assert_eq!(names(&read(&mut state, b"\x02,\r")), ["*top"]);
+        }
+
+        #[test]
+        fn a_name_follows_its_pane_and_is_forgotten_with_it() {
+            let (mut state, _) = started(VIEW);
+            read(&mut state, b"\x02c\x02,web\r");
+            let effects = read(&mut state, b"\x02}");
+            assert_eq!(names(&effects), ["*web"]);
+            update(&mut state, Event::PaneExited(PaneId(1)));
+            assert!(state.pane_names.is_empty());
+        }
+
+        #[test]
+        fn a_workspace_name_goes_with_its_workspace() {
+            let (mut state, _) = started(VIEW);
+            let effects = read(&mut state, b"\x02J\x02c\x02.");
+            let prompt = drawn(&effects).prompt.as_ref().unwrap();
+            assert_eq!(prompt.label, "Rename workspace: ");
+            read(&mut state, b"logs\r");
+            assert_eq!(state.workspace_names.len(), 1);
+            // Emptied and then left, it is removed.
+            read(&mut state, b"\x02x");
+            assert_eq!(state.workspace_names.len(), 1);
+            read(&mut state, b"\x02K");
+            assert!(state.workspace_names.is_empty());
+        }
+
+        #[test]
+        fn a_workspace_name_survives_the_removal_of_another() {
+            let (mut state, _) = started(VIEW);
+            read(&mut state, b"\x02J\x02c\x02J\x02c\x02.logs\r");
+            // Empties the workspace above, which goes once it is left.
+            read(&mut state, b"\x02K\x02x");
+            let effects = read(&mut state, b"\x02K");
+            let bar = drawn(&effects).bar.as_ref().unwrap();
+            let names = bar.workspaces.iter().map(|at| at.name.as_deref());
+            assert_eq!(names.collect::<Vec<_>>(), [None, Some("logs")]);
         }
 
         #[test]

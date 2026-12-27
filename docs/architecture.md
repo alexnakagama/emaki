@@ -51,7 +51,9 @@ and below.
 [ADR 0013](decisions/0013-workspaces.md) how workspaces do, and
 [ADR 0014](decisions/0014-scrollback.md) scroll mode,
 [ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying, and
-[ADR 0023](decisions/0023-search.md) searching. The prefix and the keys
+[ADR 0023](decisions/0023-search.md) searching. `,` after the prefix names the focused pane and
+`.` the active workspace, typed at a prompt over the bar; a blank name clears it
+([ADR 0041](decisions/0041-names.md)). The prefix and the keys
 after it can be [configured](#configuration); the keys of scroll mode cannot.
 
 `?` after the prefix lists the bound keys over the panes. The next key or mouse press closes
@@ -122,7 +124,7 @@ is the older form of `theme.accent`, and setting both is an error
 The commands are `open`, `open-right`, `open-below`, `close`, `zoom`, `focus-left`, `focus-right`,
 `focus-up`, `focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
 `move-pane-up`, `move-pane-down`, `shrink`, `grow`, `shrink-height`, `grow-height`,
-`detach`, `scroll`, `scroll-page-up` and `help`.
+`detach`, `scroll`, `scroll-page-up`, `help`, `rename-pane` and `rename-workspace`.
 
 ## Server threads
 
@@ -247,8 +249,9 @@ Composing and diffing in `server::render` are pure
 - `compose` draws a scene and the panes' snapshots into a `Frame`, with the position of a
   scrolled pane. It dims the panes without the focus, then draws the hint of an empty
   workspace and the help over the panes, and the status bar in a row below it
-  ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the panes, and after the prefix
-  holds key hints instead ([ADR 0021](decisions/0021-readable-ui.md)). It marks the panes and
+  ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the panes and the named workspaces
+  ([ADR 0041](decisions/0041-names.md)), and after the prefix holds key hints instead
+  ([ADR 0021](decisions/0021-readable-ui.md)). The search or rename prompt covers the bar. It marks the panes and
   workspaces that rang or printed out of sight
   ([ADR 0029](decisions/0029-bell-and-activity.md)). It joins the lines
   where they meet, fills the bar's active items and colours all of this from the theme

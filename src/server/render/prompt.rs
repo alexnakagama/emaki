@@ -1,14 +1,14 @@
-//! Draws the search prompt over the last row of the frame.
+//! Draws the prompt over the last row of the frame.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::Frame;
 use super::bar::{colored, plain, write};
+use super::{Frame, Prompt};
 use crate::term::{Cell, Color, Cursor};
 
-/// Writes `/query` over the last row of `into` and puts the cursor after it. A
-/// query too long for the row shows its end.
-pub(super) fn draw_prompt(query: &str, accent: Color, into: &mut Frame) {
+/// Writes the label and text over the last row of `into` and puts the cursor
+/// after them. Text too long for the row shows its end.
+pub(super) fn draw_prompt(prompt: &Prompt, accent: Color, into: &mut Frame) {
     let cols = usize::from(into.size.cols);
     if cols == 0 {
         return;
@@ -17,18 +17,21 @@ pub(super) fn draw_prompt(query: &str, accent: Color, into: &mut Frame) {
         return;
     };
     row.fill(Cell::default());
-    // The `/` and the cursor take a cell each.
-    let mut room = cols.saturating_sub(2);
-    let mut start = query.len();
-    for (at, ch) in query.char_indices().rev() {
+    let Prompt { label, text } = prompt;
+    let label_width = label.width();
+    // The cursor takes a cell after the label and text.
+    let text_room = cols.saturating_sub(label_width + 1);
+    let mut room = text_room;
+    let mut start = text.len();
+    for (at, ch) in text.char_indices().rev() {
         let Some(left) = room.checked_sub(ch.width().unwrap_or(0)) else {
             break;
         };
         (room, start) = (left, at);
     }
-    let shown = &query[start..];
-    write(&[colored("/", accent), plain(shown)], 0, row);
-    let col = cols.saturating_sub(2) - room + 1;
+    let shown = &text[start..];
+    write(&[colored(label, accent), plain(shown)], 0, row);
+    let col = label_width + text_room - room;
     into.cursor = Some(Cursor {
         // Both are within the frame, whose sides are `u16`.
         col: col.min(cols - 1) as u16,
@@ -48,7 +51,18 @@ mod tests {
             ch: 'x',
             ..Cell::default()
         });
-        draw_prompt(query, Color::Default, &mut frame);
+        draw_labelled("/", query, &mut frame);
+        read(&frame)
+    }
+
+    fn draw_labelled(label: &'static str, text: &str, into: &mut Frame) {
+        let text = text.to_string();
+        draw_prompt(&Prompt { label, text }, Color::Default, into);
+    }
+
+    /// The last row and the cursor's column, checking the rows above are kept.
+    fn read(frame: &Frame) -> (String, u16) {
+        let cols = frame.size.cols;
         let (above, row) = frame.cells.split_at(usize::from(cols));
         assert!(above.iter().all(|cell| cell.ch == 'x'));
         let cursor = frame.cursor.unwrap();
@@ -73,10 +87,25 @@ mod tests {
     }
 
     #[test]
+    fn a_long_label_leaves_less_room_for_the_text() {
+        let draw = |cols| {
+            let mut frame = Frame::blank(Size { cols, rows: 2 });
+            frame.cells.fill(Cell {
+                ch: 'x',
+                ..Cell::default()
+            });
+            draw_labelled("Name: ", "abcdef", &mut frame);
+            read(&frame)
+        };
+        assert_eq!(draw(10), ("Name: def ".to_string(), 9));
+        assert_eq!(draw(4), ("Name".to_string(), 3));
+    }
+
+    #[test]
     fn a_frame_without_cells_is_left_alone() {
         for size in [Size { cols: 0, rows: 2 }, Size { cols: 4, rows: 0 }] {
             let mut frame = Frame::blank(size);
-            draw_prompt("a", Color::Default, &mut frame);
+            draw_labelled("/", "a", &mut frame);
             assert_eq!(frame.cursor, None, "{size:?}");
         }
     }
