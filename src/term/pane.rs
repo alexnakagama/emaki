@@ -360,9 +360,10 @@ mod tests {
     }
 
     /// What the program reads from a paste, in hex. `modes` is printed first.
+    /// `tr` evens out the spacing, which is wider in the `od` of macOS.
     fn pasted(modes: &str, count: usize, parts: &[Paste], wanted: &str) {
         let script = format!(
-            "stty raw -echo; printf '{modes}ready '; head -c {count} | od -An -tx1; sleep 60"
+            "stty raw -echo; printf '{modes}ready '; head -c {count} | od -An -tx1 | tr -s ' '; sleep 60"
         );
         let (mut input, mut screen, _events) = start(&script);
         wait_for(&mut screen, "ready");
@@ -400,7 +401,7 @@ mod tests {
     #[test]
     fn focus_is_told_to_a_program_that_asked() {
         let script = "stty raw -echo; printf '\\033[?1004hready '; \
-            head -c 6 | od -An -tx1; sleep 60";
+            head -c 6 | od -An -tx1 | tr -s ' '; sleep 60";
         let (mut input, mut screen, _events) = start(script);
         wait_for(&mut screen, "ready");
         input.focus(true);
@@ -410,7 +411,8 @@ mod tests {
 
     #[test]
     fn focus_is_not_told_to_a_program_that_did_not_ask() {
-        let script = "stty raw -echo; printf 'ready '; head -c 1 | od -An -tx1; sleep 60";
+        let script =
+            "stty raw -echo; printf 'ready '; head -c 1 | od -An -tx1 | tr -s ' '; sleep 60";
         let (mut input, mut screen, _events) = start(script);
         wait_for(&mut screen, "ready");
         input.focus(true);
@@ -422,7 +424,7 @@ mod tests {
     #[test]
     fn focus_waits_for_the_end_of_a_paste() {
         let script = "stty raw -echo; printf '\\033[?1004h\\033[?2004hready '; \
-            head -c 16 | od -An -tx1; sleep 60";
+            head -c 16 | od -An -tx1 | tr -s ' '; sleep 60";
         let (mut input, mut screen, _events) = start(script);
         wait_for(&mut screen, "ready");
         input.paste(Paste::Start);

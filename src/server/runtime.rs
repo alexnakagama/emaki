@@ -1124,8 +1124,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("emaki-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            // As `pwd` names it in a program started there.
-            Self(dir.canonicalize().unwrap())
+            Self(dir)
         }
 
         fn path(&self) -> &Path {
@@ -1140,8 +1139,10 @@ mod tests {
     }
 
     /// Says on its screen where it runs and how often `ran` has been
-    /// appended to, so each run shows something new.
-    const COUNTING: &str = r#"echo x >>ran; echo "run $(($(wc -l <ran))) in $(pwd)"; exit 3"#;
+    /// appended to, so each run shows something new. Only the directory's name
+    /// is shown, as a whole path may not fit on one line.
+    const COUNTING: &str =
+        r#"echo x >>ran; echo "run $(($(wc -l <ran))) in $(basename "$(pwd)")"; exit 3"#;
 
     /// A session with `argv` finished in a focused, kept pane started in `dir`.
     fn finished(argv: &[&str], dir: &Path) -> (Server, Term) {
@@ -1160,7 +1161,8 @@ mod tests {
     fn a_finished_program_runs_again_where_it_first_started() {
         let dir = TempDir::new("rerun");
         let (server, mut term) = finished(&["/bin/sh", "-c", COUNTING], dir.path());
-        let at = format!("in {}", dir.path().display());
+        let name = dir.path().file_name().unwrap();
+        let at = format!("in {}", name.display());
         term.wait_for(&format!("run 1 {at}"));
         for run in 2..=3 {
             assert_eq!(server.run("rerun".into(), None), Ok(()));
