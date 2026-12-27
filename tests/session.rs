@@ -644,7 +644,7 @@ fn the_bar_offers_the_help_which_the_next_key_closes() {
 
     host.type_in("\x02?");
     host.wait_for("Panes  splitting the screen");
-    host.wait_for("open right / below");
+    host.wait_for("open / right / below");
     // The last group, so the whole box fits.
     host.wait_for("Session  keeps running when detached");
     host.wait_for("detach");

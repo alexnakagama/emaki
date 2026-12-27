@@ -12,12 +12,14 @@
   the other, with a line between them.
 - Every pane of the workspace on screen is visible, unless one is zoomed to fill it. Only a
   terminal too small for the tree clips it.
-- Zoom leaves the tree as it is. Moving the focus, opening a pane or changing a size ends it
-  ([ADR 0028](decisions/0028-pane-zoom.md)).
+- Zoom leaves the tree as it is. Moving the focus, opening or swapping a pane or changing a
+  size ends it ([ADR 0028](decisions/0028-pane-zoom.md)).
 - A new pane takes half of the focused one, along its longer side unless told which.
 - A split keeps its sides' shares when the terminal resizes.
 - Opening a pane resizes only the pane it splits, closing one only the other side of its
   split, and focusing none, except that ending a zoom resizes the pane that was zoomed.
+  Swapping two panes resizes at most those two, and equalizing may resize any
+  ([ADR 0042](decisions/0042-last-swap-equalize.md)).
 
 [ADR 0024](decisions/0024-split-tree.md) has the reasons and the details.
 
@@ -39,16 +41,19 @@ Each session has a server process and a directory of its own.
 By default, after the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
 pane, `s` and `v` open one right of or below the focused one, `x` closes the focused pane,
 `z` zooms it or brings the splits back,
-`h`, `j`, `k` and `l` (or the arrows) move the focus, `-` and `=` change its width, `_` and
-`+` its height, and `d` detaches. `K` and `J` switch to the workspace above or below, `1` to
-`9` switch by position, and `{` and `}` move the focused pane up or down a workspace.
+`h`, `j`, `k` and `l` (or the arrows) move the focus and `;` returns it to the last pane,
+`-` and `=` change its width, `_` and `+` its height, `<` and `>` swap it with the previous
+or next pane, `e` gives the panes even shares, and `d` detaches. `K` and `J` switch to the
+workspace above or below, `1` to `9` switch by position, `Tab` returns to the last
+workspace, and `{` and `}` move the focused pane up or down a workspace.
 `[` enters scroll mode, which reads the focused
 pane's history, and `PageUp` enters it a page up. In the mode a cursor selects text
 and `y` copies it to the host clipboard.
 `/` searches the history upwards for literal text, and `n` and `N` go to the next match above
 and below.
 [ADR 0024](decisions/0024-split-tree.md) covers how panes behave,
-[ADR 0013](decisions/0013-workspaces.md) how workspaces do, and
+[ADR 0013](decisions/0013-workspaces.md) how workspaces do,
+[ADR 0042](decisions/0042-last-swap-equalize.md) going back, swapping and equalizing,
 [ADR 0014](decisions/0014-scrollback.md) scroll mode,
 [ADR 0017](decisions/0017-select-and-copy.md) its cursor, selection and copying, and
 [ADR 0023](decisions/0023-search.md) searching. `,` after the prefix names the focused pane and
@@ -122,7 +127,8 @@ is the older form of `theme.accent`, and setting both is an error
 ([ADR 0025](decisions/0025-theme.md)).
 
 The commands are `open`, `open-right`, `open-below`, `close`, `zoom`, `focus-left`, `focus-right`,
-`focus-up`, `focus-down`, `workspace-up`, `workspace-down`, `workspace-1` to `workspace-9`,
+`focus-up`, `focus-down`, `last-pane`, `swap-previous`, `swap-next`, `equalize`,
+`workspace-up`, `workspace-down`, `last-workspace`, `workspace-1` to `workspace-9`,
 `move-pane-up`, `move-pane-down`, `shrink`, `grow`, `shrink-height`, `grow-height`,
 `detach`, `scroll`, `scroll-page-up`, `help`, `rename-pane` and `rename-workspace`.
 

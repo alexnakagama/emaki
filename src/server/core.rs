@@ -274,10 +274,15 @@ impl State {
             Command::FocusUp => self.change(effects, Workspace::focus_up),
             Command::FocusDown => self.change(effects, Workspace::focus_down),
             Command::Zoom => self.change(effects, Workspace::toggle_zoom),
+            Command::LastPane => self.change(effects, Workspace::focus_last),
+            Command::SwapPrevious => self.change(effects, Workspace::swap_previous),
+            Command::SwapNext => self.change(effects, Workspace::swap_next),
+            Command::Equalize => self.change(effects, Workspace::equalize),
             // Switching changes no pane's size.
             Command::WorkspaceUp => _ = self.workspaces.switch_up(),
             Command::WorkspaceDown => _ = self.workspaces.switch_down(),
             Command::Workspace(at) => _ = self.workspaces.switch_to(at),
+            Command::LastWorkspace => _ = self.workspaces.switch_last(),
             Command::MovePaneUp => self.resize(effects, |workspaces| {
                 workspaces.move_pane_up();
             }),
@@ -1390,6 +1395,28 @@ mod tests {
         }
 
         #[test]
+        fn swap_and_equalize_resize_only_what_changes() {
+            // Two panes side by side, the left one narrower by a step.
+            let (mut state, _) = after(b"\x02s\x02-");
+            let resized = |effects: &[Effect]| -> Vec<PaneId> {
+                let pane = |effect: &Effect| match effect {
+                    Effect::Resize { pane, .. } => Some(*pane),
+                    _ => None,
+                };
+                let mut panes: Vec<PaneId> = effects.iter().filter_map(pane).collect();
+                panes.sort_by_key(|pane| pane.0);
+                panes
+            };
+            let mut read = |input: &[u8]| update(&mut state, Event::Input(input.to_vec()));
+            // The right pane is last, so there is nothing to swap it with.
+            assert_eq!(read(b"\x02>"), []);
+            assert_eq!(resized(&read(b"\x02<")), [PaneId(0), PaneId(1)]);
+            assert_eq!(resized(&read(b"\x02>")), [PaneId(0), PaneId(1)]);
+            assert_eq!(resized(&read(b"\x02e")), [PaneId(0), PaneId(1)]);
+            assert_eq!(read(b"\x02e"), []);
+        }
+
+        #[test]
         fn detach_leaves_the_panes_running() {
             let (state, effects) = after(b"\x02d");
             assert_eq!(effects, [Effect::Detach]);
@@ -1444,6 +1471,19 @@ mod tests {
             let mut state = split();
             read(&mut state, b"\x02z");
             let effects = read(&mut state, b"\x02h");
+            assert_eq!(
+                effects,
+                [resize(1, HALF), Effect::Draw(state.scene.clone())]
+            );
+            assert_eq!(state.workspaces.active().focused(), Some(PaneId(0)));
+            assert_eq!(shown(&state), [PaneId(0), PaneId(1)]);
+        }
+
+        #[test]
+        fn the_last_pane_ends_the_zoom() {
+            let mut state = split();
+            read(&mut state, b"\x02z");
+            let effects = read(&mut state, b"\x02;");
             assert_eq!(
                 effects,
                 [resize(1, HALF), Effect::Draw(state.scene.clone())]
@@ -1991,6 +2031,16 @@ mod tests {
             for input in [b"\x02K", b"\x02J", b"\x021"] {
                 let effects = read(&mut state, input);
                 assert_eq!(effects, [drawn(&state)], "{input:?}");
+            }
+        }
+
+        #[test]
+        fn the_last_workspace_only_draws() {
+            let mut state = two();
+            for active in [0, 1] {
+                let effects = read(&mut state, b"\x02\t");
+                assert_eq!(effects, [drawn(&state)]);
+                assert_eq!(state.workspaces.position().0, active);
             }
         }
 

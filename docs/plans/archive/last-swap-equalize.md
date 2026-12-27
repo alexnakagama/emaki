@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Last pane and workspace, swap, equalize
 **Goal:** After the prefix, `;` returns to the last pane, `Tab` to the last workspace, `<` and `>` swap the focused pane with the previous or next one, and `e` gives the workspace's panes even shares.
 **ADR:** to write, `docs/decisions/0042-last-swap-equalize.md`. Builds on 0013 (workspaces), 0024 (split tree), 0028 (zoom).

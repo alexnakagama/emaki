@@ -166,6 +166,40 @@ impl Tree {
         }
     }
 
+    /// Exchanges the places of `a` and `b`, the splits keeping their shares.
+    /// Returns `false` if they are the same pane or either is missing.
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.exchange(a, b);
+        true
+    }
+
+    fn exchange(&mut self, a: PaneId, b: PaneId) {
+        match self {
+            Self::Pane(id) if *id == a => *id = b,
+            Self::Pane(id) if *id == b => *id = a,
+            Self::Pane(_) => {}
+            Self::Split(split) => {
+                split.first.exchange(a, b);
+                split.second.exchange(a, b);
+            }
+        }
+    }
+
+    /// Shares every split out by the panes on each side along its axis.
+    pub fn equalize(&mut self) {
+        let Self::Split(split) = self else {
+            return;
+        };
+        let first = split.first.weight(split.side);
+        let second = split.second.weight(split.side);
+        (split.cells, split.of) = (first, first.saturating_add(second));
+        split.first.equalize();
+        split.second.equalize();
+    }
+
     /// Moves the nearest line on `side` around `pane`, making the pane `delta`
     /// cells longer across it, or shorter if negative. Returns `false` if there
     /// is no such line or it cannot move that way.
@@ -325,6 +359,22 @@ impl Tree {
                 let (first, second) = (split.first.need(axis), split.second.need(axis));
                 if split.side == axis {
                     first.saturating_add(second).saturating_add(1)
+                } else {
+                    first.max(second)
+                }
+            }
+        }
+    }
+
+    /// How many panes follow one another across lines on `axis`, a split on
+    /// the other axis counting as its larger side.
+    fn weight(&self, axis: Side) -> u16 {
+        match self {
+            Self::Pane(_) => 1,
+            Self::Split(split) => {
+                let (first, second) = (split.first.weight(axis), split.second.weight(axis));
+                if split.side == axis {
+                    first.saturating_add(second)
                 } else {
                     first.max(second)
                 }
@@ -538,5 +588,39 @@ mod tests {
         ];
         assert_eq!(tree.areas(view), areas);
         assert_eq!(Tree::new(A).areas(view), [(A, view)]);
+    }
+
+    #[test]
+    fn equalizing_gives_panes_in_a_row_even_shares() {
+        let mut tree = Tree::new(A);
+        assert!(tree.split(A, B, Side::Right));
+        assert!(tree.split(B, C, Side::Right));
+        tree.equalize();
+        assert_eq!(sizes(&tree, VIEW), [(26, 24), (26, 24), (26, 24)]);
+    }
+
+    #[test]
+    fn equalizing_counts_a_split_on_the_other_axis_once() {
+        let mut tree = three();
+        assert!(tree.resize(A, Side::Right, 7, VIEW));
+        assert!(tree.resize(B, Side::Below, -5, VIEW));
+        tree.equalize();
+        assert_eq!(sizes(&tree, VIEW), sizes(&three(), VIEW));
+    }
+
+    #[test]
+    fn swapping_across_depths_keeps_the_areas() {
+        let mut tree = three();
+        assert!(tree.swap(A, C));
+        let areas = [
+            (C, area(0, 0, 40, 24)),
+            (B, area(41, 0, 39, 12)),
+            (A, area(41, 13, 39, 11)),
+        ];
+        assert_eq!(tree.areas(VIEW), areas);
+        assert!(!tree.swap(A, A));
+        assert!(!tree.swap(A, PaneId(9)));
+        assert!(!tree.swap(PaneId(9), A));
+        assert_eq!(tree.areas(VIEW), areas);
     }
 }

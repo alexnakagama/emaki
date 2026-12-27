@@ -1,7 +1,7 @@
 # 0024: Split tree layout
 
-Status: accepted (2026-12-25); amended by [0028](0028-pane-zoom.md) and
-[0040](0040-drag-resize.md)
+Status: accepted (2026-12-25); amended by [0028](0028-pane-zoom.md),
+[0040](0040-drag-resize.md) and [0042](0042-last-swap-equalize.md)
 
 **Context.** A workspace was a strip of columns wider than the view, which scrolled to the
 focused one ([0006](0006-layout-behaviour.md), [0012](0012-stacked-panes.md)) and slid there
@@ -40,6 +40,7 @@ that hold the tree. In a smaller one, a close can give room to any pane held at 
 **Consequences.**
 
 - Opening a pane now resizes a running program.
-- Panes get small as they are added. There is no rotating a split, equalizing or
-  dragging a border, and the lines do not join at corners.
+- Panes get small as they are added. There is no rotating a split, equalizing
+  ([0042](0042-last-swap-equalize.md) adds it) or dragging a border, and the lines do not
+  join at corners.
 - Only panes of hidden workspaces are off screen.

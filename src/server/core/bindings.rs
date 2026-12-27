@@ -9,7 +9,7 @@ use crate::term::Scroll;
 const ESC: u8 = 0x1b;
 
 /// Commands that are named without a number.
-const NAMES: [(&str, Command); 23] = [
+const NAMES: [(&str, Command); 28] = [
     ("open", Command::Open),
     ("open-right", Command::OpenRight),
     ("open-below", Command::OpenBelow),
@@ -19,8 +19,13 @@ const NAMES: [(&str, Command); 23] = [
     ("focus-right", Command::FocusRight),
     ("focus-up", Command::FocusUp),
     ("focus-down", Command::FocusDown),
+    ("last-pane", Command::LastPane),
+    ("swap-previous", Command::SwapPrevious),
+    ("swap-next", Command::SwapNext),
+    ("equalize", Command::Equalize),
     ("workspace-up", Command::WorkspaceUp),
     ("workspace-down", Command::WorkspaceDown),
+    ("last-workspace", Command::LastWorkspace),
     ("move-pane-up", Command::MovePaneUp),
     ("move-pane-down", Command::MovePaneDown),
     ("shrink", Command::Shrink),
@@ -49,10 +54,9 @@ const HELP: [Group; 3] = [
         name: "Panes",
         what: "splitting the screen",
         lines: &[
-            (&[Command::Open], "open"),
             (
-                &[Command::OpenRight, Command::OpenBelow],
-                "open right / below",
+                &[Command::Open, Command::OpenRight, Command::OpenBelow],
+                "open / right / below",
             ),
             (&[Command::Close], "close"),
             (&[Command::Zoom], "zoom"),
@@ -60,12 +64,20 @@ const HELP: [Group; 3] = [
                 &[Command::FocusLeft, Command::FocusRight],
                 "focus left / right",
             ),
-            (&[Command::FocusUp, Command::FocusDown], "focus up / down"),
+            (
+                &[Command::FocusUp, Command::FocusDown, Command::LastPane],
+                "focus up / down / last",
+            ),
             (&[Command::Shrink, Command::Grow], "narrower / wider"),
             (
                 &[Command::ShrinkHeight, Command::GrowHeight],
                 "shorter / taller",
             ),
+            (
+                &[Command::SwapPrevious, Command::SwapNext],
+                "swap with the previous / next",
+            ),
+            (&[Command::Equalize], "even out sizes"),
             (
                 &[Command::MovePaneUp, Command::MovePaneDown],
                 "move to the workspace above / below",
@@ -78,8 +90,12 @@ const HELP: [Group; 3] = [
         what: "screens above and below",
         lines: &[
             (
-                &[Command::WorkspaceUp, Command::WorkspaceDown],
-                "above / below",
+                &[
+                    Command::WorkspaceUp,
+                    Command::WorkspaceDown,
+                    Command::LastWorkspace,
+                ],
+                "above / below / last",
             ),
             (&[Command::Workspace(0)], "go to"),
             (&[Command::RenameWorkspace], "rename"),
@@ -89,8 +105,13 @@ const HELP: [Group; 3] = [
         name: "Session",
         what: "keeps running when detached",
         lines: &[
-            (&[Command::Scroll(Scroll::Start)], "scroll mode"),
-            (&[Command::Scroll(Scroll::PageUp)], "scroll up a page"),
+            (
+                &[
+                    Command::Scroll(Scroll::Start),
+                    Command::Scroll(Scroll::PageUp),
+                ],
+                "scroll mode / up a page",
+            ),
             (&[Command::Detach], "detach"),
             (&[Command::Help], "help"),
         ],
@@ -249,8 +270,17 @@ pub enum Command {
     FocusRight,
     FocusUp,
     FocusDown,
+    /// Focuses the pane that had the focus before.
+    LastPane,
+    /// Swaps the focused pane with the one before it.
+    SwapPrevious,
+    SwapNext,
+    /// Gives the panes of the workspace even shares.
+    Equalize,
     WorkspaceUp,
     WorkspaceDown,
+    /// The workspace that was active before.
+    LastWorkspace,
     /// The workspace at this position, counting from 0 at the top.
     Workspace(usize),
     MovePaneUp,
@@ -281,6 +311,9 @@ impl Command {
                 | Command::OpenBelow
                 | Command::Close
                 | Command::Zoom
+                | Command::LastPane
+                | Command::LastWorkspace
+                | Command::Equalize
                 | Command::Workspace(_)
                 | Command::Detach
                 | Command::Scroll(_)
@@ -464,6 +497,11 @@ fn defaults() -> BTreeMap<Key, Command> {
         ('l', Command::FocusRight),
         ('k', Command::FocusUp),
         ('j', Command::FocusDown),
+        (';', Command::LastPane),
+        ('\t', Command::LastWorkspace),
+        ('<', Command::SwapPrevious),
+        ('>', Command::SwapNext),
+        ('e', Command::Equalize),
         ('K', Command::WorkspaceUp),
         ('J', Command::WorkspaceDown),
         ('{', Command::MovePaneUp),
@@ -630,7 +668,7 @@ mod tests {
         // The whole of the last group.
         assert!(!help.contains(&heading("Session", "keeps running when detached")));
         // One command of a line.
-        assert!(help.contains(&line("J", "above / below")));
+        assert!(help.contains(&line("J / tab", "above / below / last")));
         assert_eq!(bindings.help_key(), None);
         assert_eq!(Bindings::default().help_key().as_deref(), Some("ctrl-b ?"));
     }

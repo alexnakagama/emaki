@@ -10,6 +10,8 @@ pub struct Workspaces {
     /// From top to bottom; never empty.
     list: Vec<Workspace>,
     active: usize,
+    /// Id of the workspace left for the active one, while it is still listed.
+    last: Option<u64>,
     /// Id of the next workspace to be made.
     next_id: u64,
 }
@@ -20,6 +22,7 @@ impl Workspaces {
         Self {
             list: vec![Workspace::new(cols, rows)],
             active: 0,
+            last: None,
             next_id: 1,
         }
     }
@@ -97,9 +100,20 @@ impl Workspaces {
         if at >= self.list.len() || at == self.active {
             return false;
         }
+        self.last = Some(self.active().id);
         self.active = at;
         self.tidy();
         true
+    }
+
+    /// Switches back to the workspace switched or moved from. Returns `false`
+    /// if there is none or it has been removed.
+    pub fn switch_last(&mut self) -> bool {
+        let at = self
+            .list
+            .iter()
+            .position(|workspace| Some(workspace.id) == self.last);
+        at.is_some_and(|at| self.switch_to(at))
     }
 
     /// Moves the focused pane to the workspace above, splitting its focused
@@ -127,6 +141,7 @@ impl Workspaces {
             return false;
         }
         self.list[self.active].close(pane);
+        self.last = Some(self.active().id);
         self.active = to;
         self.tidy();
         true
@@ -149,6 +164,9 @@ impl Workspaces {
                     self.active -= 1;
                 }
             }
+        }
+        if self.list.iter().all(|ws| Some(ws.id) != self.last) {
+            self.last = None;
         }
     }
 }
@@ -360,6 +378,50 @@ mod tests {
         assert!(workspaces.active().is_zoomed());
     }
 
+    #[test]
+    fn switching_to_the_last_workspace_goes_there_and_back() {
+        let mut workspaces = Workspaces::new(80, 24);
+        open(&mut workspaces, A);
+        assert!(!workspaces.switch_last());
+        assert!(workspaces.switch_down());
+        open(&mut workspaces, B);
+        assert!(workspaces.switch_last());
+        assert_eq!(workspaces.active, 0);
+        assert!(workspaces.switch_last());
+        assert_eq!(workspaces.active, 1);
+    }
+
+    #[test]
+    fn the_last_workspace_is_followed_when_one_above_it_is_removed() {
+        let mut workspaces = two();
+        assert!(workspaces.switch_down());
+        open(&mut workspaces, C);
+        assert!(workspaces.switch_up());
+        assert!(workspaces.close(A));
+        assert!(workspaces.switch_last());
+        assert_eq!(state(&workspaces), (vec![vec![B], vec![C], vec![]], 1));
+    }
+
+    #[test]
+    fn an_emptied_last_workspace_is_forgotten() {
+        let mut workspaces = two();
+        assert!(workspaces.close(A));
+        assert!(!workspaces.switch_last());
+        let mut workspaces = two();
+        assert!(workspaces.close(B));
+        assert!(workspaces.switch_up());
+        assert!(!workspaces.switch_last());
+    }
+
+    #[test]
+    fn moving_a_pane_sets_the_last_workspace() {
+        let mut workspaces = two();
+        assert!(workspaces.change(|ws| ws.open_below(C)));
+        assert!(workspaces.move_pane_up());
+        assert!(workspaces.switch_last());
+        assert_eq!(workspaces.active().focused(), Some(B));
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Open,
@@ -369,12 +431,13 @@ mod tests {
         SwitchUp,
         SwitchDown,
         SwitchTo(usize),
+        SwitchLast,
         MoveUp,
         MoveDown,
         SetView(u16, u16),
     }
 
-    const OPS: [Op; 13] = [
+    const OPS: [Op; 14] = [
         Op::Open,
         Op::OpenBelow,
         Op::Close(PaneId(0)),
@@ -384,6 +447,7 @@ mod tests {
         Op::SwitchUp,
         Op::SwitchDown,
         Op::SwitchTo(2),
+        Op::SwitchLast,
         Op::MoveUp,
         Op::MoveDown,
         Op::SetView(20, 4),
@@ -401,6 +465,7 @@ mod tests {
             Op::SwitchUp => _ = workspaces.switch_up(),
             Op::SwitchDown => _ = workspaces.switch_down(),
             Op::SwitchTo(at) => _ = workspaces.switch_to(at),
+            Op::SwitchLast => _ = workspaces.switch_last(),
             Op::MoveUp => _ = workspaces.move_pane_up(),
             Op::MoveDown => _ = workspaces.move_pane_down(),
             Op::SetView(cols, rows) => workspaces.set_view(cols, rows),
@@ -429,6 +494,11 @@ mod tests {
         let ascending = after.list.windows(2).all(|w| w[0].id() < w[1].id());
         assert!(ascending, "{history:?}");
 
+        if let Some(last) = after.last {
+            let at = after.list.iter().position(|ws| ws.id() == last);
+            assert!(at.is_some_and(|at| at != after.active), "{history:?}");
+        }
+
         let ids = |workspaces: &Workspaces| {
             sizes(workspaces)
                 .into_iter()
@@ -449,7 +519,7 @@ mod tests {
 
         let switches = matches!(
             history.last(),
-            Some(Op::SwitchUp | Op::SwitchDown | Op::SwitchTo(_))
+            Some(Op::SwitchUp | Op::SwitchDown | Op::SwitchTo(_) | Op::SwitchLast)
         );
         if switches {
             assert_eq!(sizes(after), sizes(before), "{history:?}");

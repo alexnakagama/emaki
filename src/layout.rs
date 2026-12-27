@@ -170,6 +170,15 @@ impl Workspace {
         }
     }
 
+    /// Focuses the pane focused before this one. Returns `false` with fewer
+    /// than two panes.
+    pub fn focus_last(&mut self) -> bool {
+        let Some(&last) = self.recent.iter().rev().nth(1) else {
+            return false;
+        };
+        self.focus(last)
+    }
+
     /// Focuses the pane across the line left of the focused one; of several,
     /// the one focused most recently.
     pub fn focus_left(&mut self) -> bool {
@@ -231,6 +240,52 @@ impl Workspace {
             self.zoomed = false;
         }
         moved
+    }
+
+    /// Swaps the focused pane with the one before it in the order of `panes`,
+    /// the focus going with it, and ends a zoom. Returns `false` if it is the
+    /// first.
+    pub fn swap_previous(&mut self) -> bool {
+        self.swap(|at| at.checked_sub(1))
+    }
+
+    /// As `swap_previous`, with the one after it.
+    pub fn swap_next(&mut self) -> bool {
+        self.swap(|at| at.checked_add(1))
+    }
+
+    /// Swaps the focused pane with the one at the index `other` makes of its own.
+    fn swap(&mut self, other: impl Fn(usize) -> Option<usize>) -> bool {
+        let Some(focused) = self.focused() else {
+            return false;
+        };
+        let areas = self.areas();
+        let at = areas.iter().position(|&(pane, _)| pane == focused);
+        let Some(&(with, _)) = at.and_then(other).and_then(|at| areas.get(at)) else {
+            return false;
+        };
+        let swapped = self
+            .tree
+            .as_mut()
+            .is_some_and(|tree| tree.swap(focused, with));
+        if swapped {
+            self.zoomed = false;
+        }
+        swapped
+    }
+
+    /// Gives the panes even shares of the view, and ends a zoom. Returns `false`
+    /// if no pane moves or changes size.
+    pub fn equalize(&mut self) -> bool {
+        let before = self.areas();
+        if let Some(tree) = &mut self.tree {
+            tree.equalize();
+        }
+        let changed = self.areas() != before;
+        if changed {
+            self.zoomed = false;
+        }
+        changed
     }
 
     /// Makes the focused pane fill the view, or gives the splits back. Returns
@@ -665,6 +720,60 @@ mod tests {
         assert!(!ws.is_zoomed());
     }
 
+    #[test]
+    fn focus_last_goes_back_and_forth() {
+        let mut ws = workspace(&[A]);
+        assert!(!ws.focus_last());
+        assert!(ws.open(B));
+        assert!(ws.open(C));
+        ws.focus(A);
+        assert!(ws.toggle_zoom());
+        assert!(ws.focus_last());
+        assert_eq!(ws.focused(), Some(C));
+        assert!(!ws.is_zoomed());
+        assert!(ws.focus_last());
+        assert_eq!(ws.focused(), Some(A));
+        assert!(ws.close(A));
+        assert!(ws.focus_last());
+        assert_eq!(ws.focused(), Some(B));
+    }
+
+    #[test]
+    fn swapping_moves_the_focused_pane_and_stops_at_the_ends() {
+        let mut ws = workspace(&[A, B, C]);
+        let before = areas(&ws);
+        assert!(ws.toggle_zoom());
+        assert!(!ws.swap_next());
+        assert!(ws.is_zoomed());
+        assert!(ws.swap_previous());
+        assert!(!ws.is_zoomed());
+        assert_eq!(order(&ws), [A, C, B]);
+        assert!(ws.swap_previous());
+        assert_eq!(order(&ws), [C, A, B]);
+        assert!(!ws.swap_previous());
+        assert_eq!(ws.focused(), Some(C));
+        assert_eq!(areas(&ws), before);
+        assert!(ws.swap_next());
+        assert_eq!(order(&ws), [A, C, B]);
+        // The order of focus is that of the panes, not of their places.
+        assert!(ws.focus_last());
+        assert_eq!(ws.focused(), Some(B));
+    }
+
+    #[test]
+    fn equalizing_ends_a_zoom_only_if_it_changes_something() {
+        let mut ws = workspace(&[A, B]);
+        ws.equalize();
+        assert!(ws.toggle_zoom());
+        assert!(!ws.equalize());
+        assert!(ws.is_zoomed());
+        assert!(ws.adjust_width(5));
+        assert!(ws.toggle_zoom());
+        assert!(ws.equalize());
+        assert!(!ws.is_zoomed());
+        assert!(!workspace(&[]).equalize());
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Op {
         Open,
@@ -676,13 +785,16 @@ mod tests {
         FocusRight,
         FocusUp,
         FocusDown,
+        FocusLast,
+        SwapNext,
+        Equalize,
         AdjustWidth(i16),
         AdjustHeight(i16),
         SetView(u16, u16),
         ToggleZoom,
     }
 
-    const OPS: [Op; 20] = [
+    const OPS: [Op; 23] = [
         Op::Open,
         Op::OpenRight,
         Op::OpenBelow,
@@ -695,6 +807,9 @@ mod tests {
         Op::FocusRight,
         Op::FocusUp,
         Op::FocusDown,
+        Op::FocusLast,
+        Op::SwapNext,
+        Op::Equalize,
         Op::AdjustWidth(i16::MAX),
         Op::AdjustWidth(-7),
         Op::AdjustHeight(i16::MAX),
@@ -718,6 +833,9 @@ mod tests {
             Op::FocusRight => _ = ws.focus_right(),
             Op::FocusUp => _ = ws.focus_up(),
             Op::FocusDown => _ = ws.focus_down(),
+            Op::FocusLast => _ = ws.focus_last(),
+            Op::SwapNext => _ = ws.swap_next(),
+            Op::Equalize => _ = ws.equalize(),
             Op::AdjustWidth(delta) => _ = ws.adjust_width(delta),
             Op::AdjustHeight(delta) => _ = ws.adjust_height(delta),
             Op::SetView(cols, rows) => ws.set_view(cols, rows),
@@ -786,9 +904,22 @@ mod tests {
                     let sibling = before.tree.as_ref().map(|tree| tree.sibling(closed));
                     (same_cols && same_rows) || sibling.is_some_and(|s| s.contains(&old.pane))
                 }
-                Op::Focus(_) | Op::FocusLeft | Op::FocusRight | Op::FocusUp | Op::FocusDown => {
-                    same_cols && same_rows
+                Op::Focus(_)
+                | Op::FocusLeft
+                | Op::FocusRight
+                | Op::FocusUp
+                | Op::FocusDown
+                | Op::FocusLast => same_cols && same_rows,
+                Op::SwapNext => {
+                    let panes = order(before);
+                    let at = panes.iter().position(|&p| Some(p) == before.focused());
+                    let next = at.and_then(|at| panes.get(at + 1));
+                    (same_cols && same_rows)
+                        || next.is_some_and(|&next| {
+                            old.pane == next || before.focused() == Some(old.pane)
+                        })
                 }
+                Op::Equalize => true,
                 Op::AdjustWidth(_) => same_rows,
                 Op::AdjustHeight(_) => same_cols,
                 Op::SetView(..) => true,
