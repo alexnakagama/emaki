@@ -8,7 +8,7 @@ use super::painter::Painter;
 use super::viewer::Viewer;
 use super::{Scene, Theme};
 use crate::layout::PaneId;
-use crate::term::{Screen, Scroll, Size};
+use crate::term::{Highlight, Screen, Scroll, Size};
 
 /// The longest text forwarded to a clipboard. One much longer would not fit in
 /// a frame the client accepts.
@@ -42,6 +42,13 @@ pub(in crate::server) enum RenderMsg {
     /// A pane rang, for the clients' terminals to ring too.
     Bell,
     Scene(Box<Scene>),
+    /// The settings changed.
+    Configure {
+        mouse: bool,
+        theme: Theme,
+        animation: Duration,
+        highlight: Highlight,
+    },
     /// A client with a terminal of this size joined, and is the active one.
     Attach(ClientId, Size, Sender<ToClient>),
     /// A client's terminal changed size.
@@ -109,6 +116,15 @@ impl Worker {
             }
             RenderMsg::Scene(scene) => {
                 self.painter.set_scene(*scene);
+                self.request();
+            }
+            RenderMsg::Configure {
+                mouse,
+                theme,
+                animation,
+                highlight,
+            } => {
+                self.painter.configure(mouse, theme, animation, highlight);
                 self.request();
             }
             RenderMsg::Attach(id, size, sender) => {
@@ -313,6 +329,8 @@ mod tests {
         fn search(&mut self, text: &str) {
             self.letter = text.chars().next().unwrap_or(self.letter);
         }
+
+        fn set_highlight(&mut self, _: Highlight) {}
     }
 
     struct Rig {
@@ -487,6 +505,21 @@ mod tests {
         rig.send(RenderMsg::Ack(ClientId(1)));
         rig.send(RenderMsg::Search(PANE, "f".to_string()));
         assert!(frame(&client).contains("fffffffff"));
+    }
+
+    #[test]
+    fn new_settings_draw_a_frame() {
+        let rig = Rig::new();
+        let client = rig.attach(1);
+        frame(&client);
+        rig.send(RenderMsg::Ack(ClientId(1)));
+        rig.send(RenderMsg::Configure {
+            mouse: false,
+            theme: Theme::default(),
+            animation: Duration::ZERO,
+            highlight: Highlight::default(),
+        });
+        assert!(frame(&client).contains("\x1b[?1002l"));
     }
 
     #[test]

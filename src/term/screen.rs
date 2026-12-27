@@ -343,6 +343,10 @@ fn term_size(size: Size) -> TermSize {
 }
 
 impl Screen for PaneScreen {
+    fn set_highlight(&mut self, highlight: Highlight) {
+        self.highlight = highlight;
+    }
+
     fn snapshot(&mut self, into: &mut Snapshot) {
         // Cleared before locking, so output parsed after the copy wakes us again.
         self.listener.dirty().store(false, Ordering::Release);
@@ -1360,6 +1364,22 @@ mod tests {
         let selected = &snapshot(&mut screen).cells[0];
         assert_eq!(selected.bg, Color::Rgb(1, 2, 3));
         assert!(!selected.attrs.inverse);
+    }
+
+    #[test]
+    fn highlights_change_in_an_open_screen() {
+        let (mut screen, _rx) = screen(4, 1);
+        feed(&screen, "ab");
+        screen.search("ab");
+        snapshot(&mut screen);
+        screen.set_highlight(Highlight {
+            text: Color::Indexed(7),
+            background: Color::Indexed(4),
+            selection: None,
+        });
+        let got = snapshot(&mut screen);
+        let colors = (got.cells[0].fg, got.cells[0].bg);
+        assert_eq!(colors, (Color::Indexed(7), Color::Indexed(4)));
     }
 
     #[test]

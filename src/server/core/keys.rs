@@ -85,6 +85,11 @@ impl Keys {
         }
     }
 
+    /// Changes the keys, keeping what is being typed and the mode.
+    pub(super) fn rebind(&mut self, bindings: Bindings) {
+        self.bindings = bindings;
+    }
+
     /// What `input` asks for, in order. Adjacent bytes to send are merged.
     pub(super) fn feed(&mut self, input: &[u8]) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -573,8 +578,26 @@ mod tests {
     }
 
     #[test]
+    fn rebinding_keeps_what_was_under_way() {
+        let changes = [(Key::Char('n'), Some(Open))];
+        let bindings = Bindings::new(Key::Char('\x01'), changes).unwrap();
+        let mut keys = Keys::default();
+        // Waiting for the key after the prefix, then inside a paste.
+        assert_eq!(keys.feed(b"\x02"), []);
+        keys.rebind(bindings.clone());
+        assert_eq!(keys.feed(b"n"), [Action::Run(Open)]);
+        assert_eq!(keys.feed(b"\x01"), []);
+        keys.feed(b"\x1b[200~a");
+        keys.rebind(Bindings::default());
+        assert_eq!(
+            keys.feed(b"\x1b[201~n"),
+            [Action::Paste(Paste::End), sent(b"n")]
+        );
+    }
+
+    #[test]
     fn every_binding_runs_its_command() {
-        let bindings: [(&[u8], Command); 29] = [
+        let bindings: [(&[u8], Command); 30] = [
             (b"c", Open),
             (b"v", OpenBelow),
             (b"s", OpenRight),
@@ -596,6 +619,7 @@ mod tests {
             (b"_", ShrinkHeight),
             (b"+", GrowHeight),
             (b"d", Detach),
+            (b"r", Reload),
             (b"K", WorkspaceUp),
             (b"J", WorkspaceDown),
             (b"1", Workspace(0)),

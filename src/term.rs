@@ -318,4 +318,6 @@ pub trait Screen: Send {
     /// Searches the history for `text` as written, ignoring case unless it has
     /// an uppercase letter, and jumps to the nearest match above the cursor.
     fn search(&mut self, text: &str);
+    /// Sets the colours of scroll mode, from the next snapshot on.
+    fn set_highlight(&mut self, highlight: Highlight);
 }

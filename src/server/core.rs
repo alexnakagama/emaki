@@ -78,6 +78,8 @@ pub enum Event {
     PaneActivity(PaneId),
     /// Whether any client's terminal has the focus.
     HostFocus(bool),
+    /// The configuration file was read again, or why it could not be.
+    Reloaded(Result<Box<Settings>, String>),
 }
 
 /// Something to be done, in the order returned.
@@ -128,6 +130,8 @@ pub enum Effect {
     },
     Draw(Scene),
     Detach,
+    /// Asks for the configuration file to be read again.
+    Reload,
     /// The last pane is gone.
     Exit,
 }
@@ -175,6 +179,10 @@ pub struct State {
     host_focused: bool,
     /// The pane last said to have the focus.
     told_focus: Option<PaneId>,
+    /// The size of the client's view, the bar's row included.
+    size: Size,
+    /// The lines of the message shown until the next input.
+    notice: Vec<String>,
 }
 
 /// Characters of a title or a name that are kept.
@@ -230,6 +238,8 @@ impl State {
             activity: settings.activity,
             host_focused: false,
             told_focus: None,
+            size,
+            notice: Vec::new(),
         };
         let mut effects = Vec::new();
         state.open(&mut effects, Workspace::open);
@@ -296,6 +306,7 @@ impl State {
             Command::Detach => effects.push(Effect::Detach),
             // Showing the help is a mode of the keys, not a change to the state.
             Command::Help => {}
+            Command::Reload => effects.push(Effect::Reload),
             // `Keys` opens the prompt.
             Command::RenamePane | Command::RenameWorkspace => {}
             Command::Scroll(scroll) => {
@@ -366,11 +377,37 @@ impl State {
 
     /// Fits the session to a client of this size.
     fn set_view(&mut self, effects: &mut Vec<Effect>, size: Size) {
+        self.size = size;
         self.barred = barred(self.status_bar, size);
         let area = pane_area(size, self.barred);
         self.resize(effects, |workspaces| {
             workspaces.set_view(area.cols, area.rows);
         });
+    }
+
+    /// Takes up everything in `settings` but the session's name, which stays
+    /// that of the server.
+    fn apply(&mut self, effects: &mut Vec<Effect>, settings: Settings) {
+        self.help = settings.bindings.help();
+        self.help_key = settings.bindings.help_key();
+        self.hints = settings.bindings.hints();
+        self.empty_hint = settings.bindings.empty_hint();
+        self.keys.rebind(settings.bindings);
+        self.resize_step = settings.resize_step;
+        self.bell = settings.bell;
+        // A button held as the mouse is turned off reports no release.
+        if !settings.mouse {
+            self.grab = None;
+        }
+        if !settings.activity {
+            self.marks.retain(|_, mark| *mark != Mark::Activity);
+        } else if !self.activity {
+            // For `settle` to watch what is already out of sight.
+            self.hidden.clear();
+        }
+        self.activity = settings.activity;
+        self.status_bar = settings.status_bar;
+        self.set_view(effects, self.size);
     }
 
     /// Applies `change` and resizes the panes it gave another size.
@@ -754,6 +791,7 @@ impl State {
             text: query.to_string(),
         });
         scene.help = self.keys.helping().then(|| self.help.clone());
+        scene.notice = self.notice.clone();
         if scene.panes.is_empty() {
             scene.hint = self.empty_hint.clone();
         }
@@ -826,7 +864,13 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
     }
     match event {
         Event::Input(bytes) => {
-            for action in state.keys.feed(&bytes) {
+            let actions = state.keys.feed(&bytes);
+            // The pointer only passing over is not an answer to a notice.
+            let motion = |action: &Action| matches!(action, Action::Mouse(mouse) if mouse.kind() == Kind::Other);
+            if actions.is_empty() || !actions.iter().all(motion) {
+                state.notice.clear();
+            }
+            for action in actions {
                 match action {
                     Action::Send(bytes) => {
                         if let Some(pane) = state.workspaces.active().focused() {
@@ -907,11 +951,24 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::PaneActivity(pane) => {
-            if state.workspaces.panes().any(|at| at.pane == pane) {
+            // One may still be watched from before activity was turned off.
+            if state.activity && state.workspaces.panes().any(|at| at.pane == pane) {
                 state.marks.entry(pane).or_insert(Mark::Activity);
             }
         }
         Event::HostFocus(focused) => state.host_focused = focused,
+        Event::Reloaded(Ok(settings)) => {
+            state.apply(&mut effects, *settings);
+            state.notice = vec!["Settings reloaded".into()];
+        }
+        Event::Reloaded(Err(error)) => {
+            // It quotes the file, and is drawn as it is.
+            let printable = |c: char| if c.is_control() { ' ' } else { c };
+            let lines = error
+                .lines()
+                .map(|line| line.chars().map(printable).collect());
+            state.notice = lines.collect();
+        }
     }
     state.drop_lost_grab();
     state.tell_focus(&mut effects);
@@ -1506,6 +1563,129 @@ mod tests {
             assert_eq!(read(&mut state, b"\x1b[<0;6;1M\x1b[<0;6;1m"), []);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
             assert!(state.workspaces.active().is_zoomed());
+        }
+    }
+
+    mod reload {
+        use super::*;
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        fn reload(state: &mut State, settings: Settings) -> Vec<Effect> {
+            update(state, Event::Reloaded(Ok(Box::new(settings))))
+        }
+
+        fn has_activity(state: &State) -> bool {
+            state.marks.values().any(|&mark| mark == Mark::Activity)
+        }
+
+        #[test]
+        fn the_key_asks_for_the_file_again() {
+            let (mut state, _) = State::new(VIEW, settings());
+            assert_eq!(read(&mut state, b"\x02r"), [Effect::Reload]);
+        }
+
+        #[test]
+        fn new_settings_replace_the_old_but_the_session_name() {
+            let first = Settings {
+                session: Some("work".into()),
+                ..settings()
+            };
+            let (mut state, _) = State::new(VIEW, first);
+            let changes = [(Key::Char('n'), Some(Command::Open))];
+            let next = Settings {
+                bindings: Bindings::new(Key::Char('\x01'), changes).unwrap(),
+                status_bar: true,
+                ..Settings::default()
+            };
+            let effects = reload(&mut state, next);
+            let size = Size { rows: 23, ..VIEW };
+            let pane = PaneId(0);
+            assert_eq!(effects[0], Effect::Resize { pane, size });
+            assert_eq!(state.scene.notice, ["Settings reloaded"]);
+            let bar = state.scene.bar.as_ref().expect("no bar");
+            assert_eq!(bar.session.as_deref(), Some("work"));
+            assert_eq!(bar.help_key.as_deref(), Some("ctrl-a ?"));
+            let effects = read(&mut state, b"\x01n");
+            assert!(effects.iter().any(|e| matches!(e, Effect::Spawn { .. })));
+        }
+
+        #[test]
+        fn the_view_keeps_the_size_of_the_last_client() {
+            let (mut state, _) = State::new(VIEW, settings());
+            let size = Size {
+                cols: 100,
+                rows: 30,
+            };
+            update(&mut state, Event::Resize(size));
+            reload(&mut state, Settings::default());
+            assert_eq!(state.scene.view, Size { rows: 29, ..size });
+        }
+
+        #[test]
+        fn a_bad_file_only_shows_its_error() {
+            let (mut state, _) = State::new(VIEW, settings());
+            let error = "line 2\n\t^\x1b[31m".to_string();
+            let effects = update(&mut state, Event::Reloaded(Err(error)));
+            assert_eq!(effects, [Effect::Draw(state.scene.clone())]);
+            assert_eq!(state.scene.notice, ["line 2", " ^ [31m"]);
+            assert!(state.scene.bar.is_none());
+        }
+
+        #[test]
+        fn input_clears_the_notice_unless_the_pointer_only_moves() {
+            // Bare motion, a key, the prefix alone, and a click.
+            let cases: [(&[u8], bool); 4] = [
+                (b"\x1b[<35;2;2M", true),
+                (b"a", false),
+                (b"\x02", false),
+                (b"\x1b[<0;2;2M", false),
+            ];
+            for (input, kept) in cases {
+                let (mut state, _) = State::new(VIEW, settings());
+                reload(&mut state, settings());
+                read(&mut state, input);
+                assert_eq!(!state.scene.notice.is_empty(), kept, "{input:?}");
+            }
+        }
+
+        #[test]
+        fn turning_the_mouse_off_drops_what_is_held() {
+            let (mut state, _) = State::new(VIEW, settings());
+            read(&mut state, b"\x1b[<0;2;2M");
+            assert!(state.grab.is_some());
+            let next = Settings {
+                mouse: false,
+                ..settings()
+            };
+            reload(&mut state, next);
+            assert!(state.grab.is_none());
+        }
+
+        #[test]
+        fn activity_is_forgotten_when_off_and_watched_again_when_on() {
+            let on = Settings {
+                activity: true,
+                ..settings()
+            };
+            let (mut state, _) = State::new(VIEW, on.clone());
+            read(&mut state, b"\x02J");
+            read(&mut state, b"\x02c");
+            update(&mut state, Event::PaneActivity(PaneId(0)));
+            assert!(has_activity(&state));
+
+            reload(&mut state, settings());
+            assert!(!has_activity(&state));
+            update(&mut state, Event::PaneActivity(PaneId(0)));
+            assert!(!has_activity(&state));
+
+            let effects = reload(&mut state, on.clone());
+            assert!(effects.contains(&Effect::Watch(PaneId(0))));
+            // Already on, so it is still watched.
+            let effects = reload(&mut state, on);
+            assert!(!effects.contains(&Effect::Watch(PaneId(0))));
         }
     }
 
@@ -2220,7 +2400,7 @@ mod tests {
                     Effect::Watch(pane) | Effect::Focus { pane, .. } => {
                         assert!(self.panes.contains_key(&pane.0), "{history:?}");
                     }
-                    Effect::Bell | Effect::Detach => {}
+                    Effect::Bell | Effect::Detach | Effect::Reload => {}
                     Effect::Exit => self.exited = true,
                 }
             }

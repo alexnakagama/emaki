@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # Config reload
 **Goal:** A prefix key re-reads `config.toml` in the running server and applies it. A bad file changes nothing and its error is shown.
 **ADR:** extends [0015](../../decisions/0015-configuration.md) ("there is no reload"); new one is 0043.

@@ -5,6 +5,7 @@ use emaki::client::{self, End, control};
 use emaki::config;
 use emaki::protocol::dir::{runtime_dir, session_dir};
 use emaki::protocol::name::Name;
+use emaki::server::core::Settings;
 use emaki::server::daemon;
 use emaki::term::{PaneOptions, Size};
 
@@ -93,22 +94,28 @@ fn serve(name: &Name, size: Size) -> ExitCode {
     // Leaves the client's terminal, so closing it does not end the session. It
     // fails only for a process group leader, which was not started by a client.
     let _ = rustix::process::setsid();
-    let served = config::load().and_then(|config| {
-        let options = PaneOptions {
-            command: config.shell,
-            cwd: None,
-            env: Vec::new(),
-            scrollback: config.scrollback,
-            highlight: config.highlight,
-        };
-        let mut settings = config.settings;
+    let served = load().and_then(|(options, mut settings)| {
         settings.session = (!name.is_default()).then(|| name.to_string());
-        daemon::run(&session_dir(name)?, options, settings, size)
+        daemon::run(&session_dir(name)?, options, settings, size, load)
     });
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(error),
     }
+}
+
+/// Reads `config.toml`, when the server starts and at each reload. The session's
+/// name is not in it.
+fn load() -> io::Result<(PaneOptions, Settings)> {
+    let config = config::load()?;
+    let options = PaneOptions {
+        command: config.shell,
+        cwd: None,
+        env: Vec::new(),
+        scrollback: config.scrollback,
+        highlight: config.highlight,
+    };
+    Ok((options, config.settings))
 }
 
 fn fail(error: io::Error) -> ExitCode {

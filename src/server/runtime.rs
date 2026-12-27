@@ -30,8 +30,13 @@ enum CoreMsg {
     PaneTitle(PaneId, Option<String>),
     PaneBell(PaneId),
     PaneActivity(PaneId),
+    /// What [`Load`] returned, when asked to reload.
+    Reloaded(io::Result<Box<(PaneOptions, Settings)>>),
     Shutdown,
 }
+
+/// Reads the settings anew: how to start a pane, and what the user chose.
+pub type Load = fn() -> io::Result<(PaneOptions, Settings)>;
 
 /// A running session. Dropping it ends the session.
 pub struct Server {
@@ -156,8 +161,14 @@ impl Drop for ClientInput {
 }
 
 /// Starts a session with one pane in a view of `size`, set up by `settings`.
-/// Every pane is started with `options`.
-pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result<Server> {
+/// Every pane is started with `options`. A reload takes from `load` what can
+/// change in a running session.
+pub fn start(
+    options: PaneOptions,
+    settings: Settings,
+    size: Size,
+    load: Load,
+) -> io::Result<Server> {
     let (core, messages) = channel();
     let (render, render_messages) = channel();
     let (mouse, theme, animation) = (settings.mouse, settings.theme, settings.animation);
@@ -167,6 +178,7 @@ pub fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result
     let (state, effects) = State::new(size, settings);
     let session = Core {
         options,
+        load,
         state,
         panes: HashMap::new(),
         clients: Vec::new(),
@@ -209,6 +221,7 @@ struct Stop;
 
 struct Core {
     options: PaneOptions,
+    load: Load,
     state: State,
     panes: HashMap<PaneId, PaneInput>,
     /// The attached clients and their terminals' sizes, the least recently
@@ -295,6 +308,7 @@ impl Core {
                 self.apply(Event::PaneBell(pane))
             }
             CoreMsg::PaneActivity(pane) => self.apply(Event::PaneActivity(pane)),
+            CoreMsg::Reloaded(loaded) => self.reloaded(loaded),
             CoreMsg::Shutdown => Err(Stop),
         }
     }
@@ -546,6 +560,7 @@ impl Core {
                 Effect::Draw(scene) => self.render(RenderMsg::Scene(Box::new(scene)))?,
                 // Who takes over is seen to once all effects are carried out.
                 Effect::Detach => _ = self.drop_active()?,
+                Effect::Reload => self.reload(),
                 Effect::Exit => return Err(Stop),
             }
         }
@@ -586,6 +601,40 @@ impl Core {
         }
     }
 
+    /// Loads the settings on a thread of their own, as a disk may be slow.
+    fn reload(&self) {
+        let load = self.load;
+        let core = self.core.clone();
+        let started = thread::Builder::new()
+            .name("reload".into())
+            // Fails only once the session is ending.
+            .spawn(move || _ = core.send(CoreMsg::Reloaded(load().map(Box::new))));
+        if let Err(error) = started {
+            // It cannot fail: this thread holds the receiver.
+            let _ = self.core.send(CoreMsg::Reloaded(Err(error)));
+        }
+    }
+
+    /// Applies what was loaded. Of the pane options, the environment and the
+    /// directory stay as the session started with them.
+    fn reloaded(&mut self, loaded: io::Result<Box<(PaneOptions, Settings)>>) -> Result<(), Stop> {
+        let (options, settings) = match loaded {
+            Ok(loaded) => *loaded,
+            Err(error) => return self.apply(Event::Reloaded(Err(error.to_string()))),
+        };
+        self.options.command = options.command;
+        self.options.scrollback = options.scrollback;
+        self.options.highlight = options.highlight;
+        // Before the event, so that its scene is drawn with these.
+        self.render(RenderMsg::Configure {
+            mouse: settings.mouse,
+            theme: settings.theme,
+            animation: settings.animation,
+            highlight: options.highlight,
+        })?;
+        self.apply(Event::Reloaded(Ok(Box::new(settings))))
+    }
+
     /// Drops both handles of a pane.
     fn close(&mut self, pane: PaneId) -> Result<(), Stop> {
         self.panes.remove(&pane);
@@ -619,6 +668,13 @@ mod tests {
             status_bar: false,
             ..Settings::default()
         }
+    }
+
+    /// As [`super::start`], for a session that is not reloaded.
+    fn start(options: PaneOptions, settings: Settings, size: Size) -> io::Result<Server> {
+        super::start(options, settings, size, || {
+            Err(io::Error::other("no reload"))
+        })
     }
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1137,6 +1193,7 @@ mod tests {
         let (render, render_messages) = channel();
         let session = Core {
             options: options("/bin/sh", &[]),
+            load: || Err(io::Error::other("no reload")),
             state: State::new(VIEW, settings()).0,
             panes: HashMap::new(),
             clients: Vec::new(),
@@ -1156,6 +1213,37 @@ mod tests {
         });
         assert!(panicked.join().is_err());
         assert!(matches!(render_messages.try_recv(), Ok(RenderMsg::Exit)));
+    }
+
+    #[test]
+    fn a_reload_starts_new_panes_with_what_was_loaded() {
+        fn load() -> io::Result<(PaneOptions, Settings)> {
+            let script = "echo loaded; sleep 60";
+            Ok((options("/bin/sh", &["-c", script]), settings()))
+        }
+        let first = options("/bin/sh", &["-c", "echo first; sleep 60"]);
+        let server = super::start(first, settings(), VIEW, load).unwrap();
+        let mut term = Term::attach(&server);
+        term.wait_for("first");
+
+        term.send(b"\x02r");
+        term.wait_for("Settings reloaded");
+        term.send(b"\x02c");
+        term.wait_for("loaded");
+        assert!(term.text().contains("first"), "{}", term.text());
+    }
+
+    #[test]
+    fn a_reload_that_fails_says_why() {
+        let script = "echo ready; sleep 60";
+        let load: Load = || Err(io::Error::other("broken file"));
+        let options = options("/bin/sh", &["-c", script]);
+        let server = super::start(options, settings(), VIEW, load).unwrap();
+        let mut term = Term::attach(&server);
+        term.wait_for("ready");
+
+        term.send(b"\x02r");
+        term.wait_for("broken file");
     }
 
     #[test]

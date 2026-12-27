@@ -751,3 +751,37 @@ fn a_workspace_out_of_sight_is_marked_until_it_is_shown() {
         host.wait_until_gone(mark);
     }
 }
+
+#[test]
+fn reload_applies_the_file() {
+    let runtime = Runtime::new("reload");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    host.wait_for("ctrl-b ? help");
+
+    runtime.configure("prefix = \"ctrl-a\"\nstatus-bar = false\n");
+    host.type_in("\x02r");
+    host.wait_for("Settings reloaded");
+    // The row of the bar is the shell's now.
+    host.type_in("stty size\r");
+    host.wait_for("24 80");
+    host.type_in("\x01d");
+    host.wait_for_end("[detached]");
+}
+
+#[test]
+fn reload_keeps_the_settings_past_a_broken_file() {
+    let runtime = Runtime::new("reload-broken");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+
+    runtime.configure("nonsense");
+    host.type_in("\x02r");
+    host.wait_for("nonsense");
+    host.type_in("echo $((6 * 7))\r");
+    host.wait_until_gone("nonsense");
+    // The key that cleared the error reached the shell too.
+    host.wait_for("ready>echo $((6 * 7))\n42");
+    host.type_in("\x02d");
+    host.wait_for_end("[detached]");
+}

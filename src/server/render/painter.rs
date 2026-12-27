@@ -10,7 +10,7 @@ use super::compose::{draw_area, draw_overlays};
 use super::slide::{Slide, blend};
 use super::{Frame, Scene, Theme};
 use crate::layout::PaneId;
-use crate::term::{Screen, Scroll, Size, Snapshot};
+use crate::term::{Highlight, Screen, Scroll, Size, Snapshot};
 
 struct Pane {
     screen: Box<dyn Screen>,
@@ -47,6 +47,24 @@ impl Painter {
             theme,
             animation,
             ..Self::default()
+        }
+    }
+
+    /// Applies new settings to what is drawn and to the open panes, all of
+    /// which are copied again.
+    pub fn configure(
+        &mut self,
+        mouse: bool,
+        theme: Theme,
+        animation: Duration,
+        highlight: Highlight,
+    ) {
+        self.mouse = mouse;
+        self.theme = theme;
+        self.animation = animation;
+        for pane in self.panes.values_mut() {
+            pane.screen.set_highlight(highlight);
+            pane.stale = true;
         }
     }
 
@@ -221,6 +239,8 @@ mod tests {
         fn scroll(&mut self, _: Scroll) {}
 
         fn search(&mut self, _: &str) {}
+
+        fn set_highlight(&mut self, _: Highlight) {}
     }
 
     /// A pane showing what a program wrote.
@@ -236,6 +256,8 @@ mod tests {
         fn scroll(&mut self, _: Scroll) {}
 
         fn search(&mut self, _: &str) {}
+
+        fn set_highlight(&mut self, _: Highlight) {}
     }
 
     /// What takes a terminal from `shown` to the frame painted at `now`.
@@ -388,6 +410,20 @@ mod tests {
     }
 
     #[test]
+    fn new_settings_copy_every_pane_again() {
+        let mut rig = Rig::new();
+        rig.paint();
+        let highlight = Highlight::default();
+        let theme = Theme::default();
+        rig.painter
+            .configure(true, theme, Duration::ZERO, highlight);
+        let out = rig.paint();
+        assert!(out.windows(8).any(|bytes| bytes == b"\x1b[?1002h"));
+        // The one out of view waits until it is shown.
+        assert_eq!(rig.copies(), [2, 2, 0]);
+    }
+
+    #[test]
     fn frames_ask_for_the_mouse_only_if_set() {
         for mouse in [false, true] {
             let mut painter = Painter::new(mouse, Theme::default(), Duration::ZERO);
@@ -455,6 +491,8 @@ mod tests {
         fn scroll(&mut self, _: Scroll) {}
 
         fn search(&mut self, _: &str) {}
+
+        fn set_highlight(&mut self, _: Highlight) {}
     }
 
     const VIEW4: Size = Size { cols: 20, rows: 4 };

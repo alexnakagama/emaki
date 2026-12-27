@@ -16,7 +16,14 @@ const LOCK: &str = "lock";
 
 /// Runs a session in a view of `size`, listening in `dir` until it ends. Returns
 /// at once if another server is doing so. Panes find the socket in `EMAKI`.
-pub fn run(dir: &Path, mut options: PaneOptions, settings: Settings, size: Size) -> io::Result<()> {
+/// A reload reads the settings with `load`.
+pub fn run(
+    dir: &Path,
+    mut options: PaneOptions,
+    settings: Settings,
+    size: Size,
+    load: runtime::Load,
+) -> io::Result<()> {
     let lock = File::options()
         .write(true)
         .create(true)
@@ -36,7 +43,7 @@ pub fn run(dir: &Path, mut options: PaneOptions, settings: Settings, size: Size)
     let listener = UnixListener::bind(&path)?;
     let socket_variable = ("EMAKI".into(), path.to_string_lossy().into_owned());
     options.env.push(socket_variable);
-    let served = runtime::start(options, settings, size)
+    let served = runtime::start(options, settings, size, load)
         .and_then(|server| socket::serve(listener, Arc::new(server)));
     // Removed before the lock is released, so never another server's.
     let removed = fs::remove_file(&path);
@@ -57,6 +64,10 @@ mod tests {
 
     const VIEW: Size = Size { cols: 80, rows: 24 };
     const WAIT: Duration = Duration::from_secs(10);
+
+    fn no_reload() -> io::Result<(PaneOptions, Settings)> {
+        Err(io::Error::other("no reload"))
+    }
 
     fn options(script: &str) -> PaneOptions {
         PaneOptions {
@@ -93,7 +104,7 @@ mod tests {
         let script = r#"test -S "$EMAKI" && echo found; read line"#;
         thread::spawn(move || {
             let settings = Settings::default();
-            done.send(run(&served, options(script), settings, VIEW))
+            done.send(run(&served, options(script), settings, VIEW, no_reload))
         });
 
         let mut stream = connect(&path);
@@ -122,7 +133,8 @@ mod tests {
         }
 
         // A second server gives way and leaves the first alone.
-        run(&dir, options("exit 0"), Settings::default(), VIEW).unwrap();
+        let second = options("exit 0");
+        run(&dir, second, Settings::default(), VIEW, no_reload).unwrap();
         assert!(path.exists());
 
         ClientMsg::Input(b"\r".to_vec()).write(&mut stream).unwrap();

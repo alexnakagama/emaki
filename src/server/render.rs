@@ -7,6 +7,7 @@ mod diff;
 mod help;
 mod hint;
 mod link;
+mod notice;
 mod pacer;
 mod painter;
 mod prompt;
@@ -48,6 +49,8 @@ pub struct Scene {
     pub hint: Vec<String>,
     /// The open prompt, if any.
     pub prompt: Option<Prompt>,
+    /// The lines of a message for the user; none for no message.
+    pub notice: Vec<String>,
     /// Whether keys must arrive in their legacy form, as emaki reads them
     /// itself.
     pub legacy_keys: bool,
@@ -126,6 +129,7 @@ impl From<&Workspace> for Scene {
             help: None,
             hint: Vec::new(),
             prompt: None,
+            notice: Vec::new(),
             legacy_keys: false,
         }
     }

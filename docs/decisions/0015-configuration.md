@@ -31,7 +31,8 @@ configurable prefix.
 
 **Consequences.**
 
-- Changes to the file take effect with the next server; there is no reload.
+- Changes to the file take effect with the next server, or with a reload
+  ([ADR 0043](0043-config-reload.md)).
 - A running session is reached even if the file has since been broken.
 - A shell that exists but fails to run, such as a file without the execute bit, still ends
   the pane with no explanation.

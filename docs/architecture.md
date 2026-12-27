@@ -43,7 +43,8 @@ pane, `s` and `v` open one right of or below the focused one, `x` closes the foc
 `z` zooms it or brings the splits back,
 `h`, `j`, `k` and `l` (or the arrows) move the focus and `;` returns it to the last pane,
 `-` and `=` change its width, `_` and `+` its height, `<` and `>` swap it with the previous
-or next pane, `e` gives the panes even shares, and `d` detaches. `K` and `J` switch to the
+or next pane, `e` gives the panes even shares, `d` detaches and `r`
+[reloads the settings](#configuration). `K` and `J` switch to the
 workspace above or below, `1` to `9` switch by position, `Tab` returns to the last
 workspace, and `{` and `}` move the focused pane up or down a workspace.
 `[` enters scroll mode, which reads the focused
@@ -83,8 +84,11 @@ terminals use another modifier.
 ## Configuration
 
 A server reads `$XDG_CONFIG_HOME/emaki/config.toml`, else `~/.config/emaki/config.toml`,
-when it starts ([ADR 0015](decisions/0015-configuration.md)). A running session ignores
-edits, and an error in the file stops a new one from starting. Every field is optional:
+when it starts ([ADR 0015](decisions/0015-configuration.md)), and an error in the file stops
+a new one from starting. `r` after the prefix reads it again in the running session
+([ADR 0043](decisions/0043-config-reload.md)). All of it applies at once, but `shell` and
+`scrollback` only to new panes. A file with an error changes nothing, and the error is shown
+until the next input. Every field is optional:
 
 ```toml
 prefix = "ctrl-a"           # a ctrl- key; default "ctrl-b"
@@ -130,7 +134,7 @@ The commands are `open`, `open-right`, `open-below`, `close`, `zoom`, `focus-lef
 `focus-up`, `focus-down`, `last-pane`, `swap-previous`, `swap-next`, `equalize`,
 `workspace-up`, `workspace-down`, `last-workspace`, `workspace-1` to `workspace-9`,
 `move-pane-up`, `move-pane-down`, `shrink`, `grow`, `shrink-height`, `grow-height`,
-`detach`, `scroll`, `scroll-page-up`, `help`, `rename-pane` and `rename-workspace`.
+`detach`, `reload`, `scroll`, `scroll-page-up`, `help`, `rename-pane` and `rename-workspace`.
 
 ## Server threads
 
@@ -203,9 +207,10 @@ those sent directly and shown by placeholders.
 
 - Events are client input, a client attaching, a new view size, a pane's exit, a change
   of its mouse modes and of its title, its bell and its output while watched, and whether any
-  client's terminal has the focus. Mouse reports arrive in the input.
+  client's terminal has the focus, and the settings or their error after a reload. Mouse reports
+  arrive in the input.
 - Effects spawn, write to, paste into, resize, scroll, watch and close panes, tell a pane it
-  gained or lost the focus, ring the bell, draw a `Scene`, detach and exit.
+  gained or lost the focus, ring the bell, draw a `Scene`, detach, reload and exit.
 - A pane has the focus if it is the active workspace's focused one and a client's terminal
   has it. The state compares this after every action, so a pane is told before what is typed
   next ([ADR 0036](decisions/0036-focus-events.md)).
@@ -257,7 +262,7 @@ Composing and diffing in `server::render` are pure
   workspace and the help over the panes, and the status bar in a row below it
   ([ADR 0020](decisions/0020-visible-ui.md)). The bar names the panes and the named workspaces
   ([ADR 0041](decisions/0041-names.md)), and after the prefix holds key hints instead
-  ([ADR 0021](decisions/0021-readable-ui.md)). The search or rename prompt covers the bar. It marks the panes and
+  ([ADR 0021](decisions/0021-readable-ui.md)). A notice covers the last rows, and the search or rename prompt covers the bar. It marks the panes and
   workspaces that rang or printed out of sight
   ([ADR 0029](decisions/0029-bell-and-activity.md)). It joins the lines
   where they meet, fills the bar's active items and colours all of this from the theme

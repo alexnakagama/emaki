@@ -1,11 +1,12 @@
 //! Draws a scene's panes, borders, hint, help,
-//! status bar and prompt into a frame.
+//! status bar, notice and prompt into a frame.
 
 use std::ops::Range;
 
 use super::bar::draw_bar;
 use super::help::draw_help;
 use super::hint::draw_hint;
+use super::notice::draw_notice;
 use super::prompt::draw_prompt;
 use super::{Frame, Scene, Theme};
 use crate::layout::{Line, PaneId, Placement, Side};
@@ -50,7 +51,7 @@ pub(super) fn draw_area<'a>(
     draw_hint(&scene.hint, into);
 }
 
-/// Draws the help, status bar and prompt over the pane area. The bar
+/// Draws the help, status bar, notice and prompt over the pane area. The bar
 /// adds a row to the frame.
 pub(super) fn draw_overlays(scene: &Scene, theme: &Theme, into: &mut Frame) {
     if let Some(help) = &scene.help {
@@ -60,7 +61,8 @@ pub(super) fn draw_overlays(scene: &Scene, theme: &Theme, into: &mut Frame) {
     if let Some(bar) = &scene.bar {
         draw_bar(bar, theme, into);
     }
-    // Over the bar, or over the panes' last row without one.
+    // Over the bar, or over the panes' last rows without one.
+    draw_notice(&scene.notice, theme.accent, into);
     if let Some(prompt) = &scene.prompt {
         draw_prompt(prompt, theme.accent, into);
     }

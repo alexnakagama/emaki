@@ -162,7 +162,12 @@ mod tests {
                 scrollback: 100,
                 highlight: Default::default(),
             };
-            let server = Arc::new(start(options, Settings::default(), VIEW).unwrap());
+            let server = Arc::new(
+                start(options, Settings::default(), VIEW, || {
+                    Err(io::Error::other("no reload"))
+                })
+                .unwrap(),
+            );
             let (done, returned) = channel();
             thread::spawn(move || done.send(serve(listener, server)));
             Self { path, returned }

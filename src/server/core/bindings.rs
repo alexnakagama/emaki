@@ -9,7 +9,7 @@ use crate::term::Scroll;
 const ESC: u8 = 0x1b;
 
 /// Commands that are named without a number.
-const NAMES: [(&str, Command); 28] = [
+const NAMES: [(&str, Command); 29] = [
     ("open", Command::Open),
     ("open-right", Command::OpenRight),
     ("open-below", Command::OpenBelow),
@@ -33,6 +33,7 @@ const NAMES: [(&str, Command); 28] = [
     ("shrink-height", Command::ShrinkHeight),
     ("grow-height", Command::GrowHeight),
     ("detach", Command::Detach),
+    ("reload", Command::Reload),
     ("scroll", Command::Scroll(Scroll::Start)),
     ("scroll-page-up", Command::Scroll(Scroll::PageUp)),
     ("help", Command::Help),
@@ -112,7 +113,10 @@ const HELP: [Group; 3] = [
                 ],
                 "scroll mode / up a page",
             ),
-            (&[Command::Detach], "detach"),
+            (
+                &[Command::Detach, Command::Reload],
+                "detach / reload settings",
+            ),
             (&[Command::Help], "help"),
         ],
     },
@@ -291,6 +295,8 @@ pub enum Command {
     ShrinkHeight,
     GrowHeight,
     Detach,
+    /// Reads the configuration file again.
+    Reload,
     /// A step through the focused pane's history.
     Scroll(Scroll),
     /// Lists the bound keys.
@@ -316,6 +322,7 @@ impl Command {
                 | Command::Equalize
                 | Command::Workspace(_)
                 | Command::Detach
+                | Command::Reload
                 | Command::Scroll(_)
                 | Command::Help
                 | Command::RenamePane
@@ -511,6 +518,7 @@ fn defaults() -> BTreeMap<Key, Command> {
         ('_', Command::ShrinkHeight),
         ('+', Command::GrowHeight),
         ('d', Command::Detach),
+        ('r', Command::Reload),
         ('[', Command::Scroll(Scroll::Start)),
         ('?', Command::Help),
         (',', Command::RenamePane),
@@ -660,7 +668,7 @@ mod tests {
 
     #[test]
     fn help_leaves_out_what_has_no_key() {
-        let unbound = ['d', '?', '[', 'K'].map(|key| (Key::Char(key), None));
+        let unbound = ['d', 'r', '?', '[', 'K'].map(|key| (Key::Char(key), None));
         let page_up = (Key::PageUp, None);
         let changes = unbound.into_iter().chain([page_up]);
         let bindings = Bindings::new(Key::Char('\x01'), changes).unwrap();
