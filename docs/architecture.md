@@ -47,7 +47,8 @@ program ends, unless `--keep` asked for it to stay
 
 By default, after the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
 pane, `s` and `v` open one right of or below the focused one, `x` closes the focused pane,
-`z` zooms it or brings the splits back,
+`z` zooms it or brings the splits back, `a` runs a
+[finished program](#configuration) again,
 `h`, `j`, `k` and `l` (or the arrows) move the focus and `;` returns it to the last pane,
 `-` and `=` change its width, `_` and `+` its height, `<` and `>` swap it with the previous
 or next pane, `e` gives the panes even shares, `d` detaches and `r`
@@ -139,7 +140,7 @@ A colour is `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white
 is the older form of `theme.accent`, and setting both is an error
 ([ADR 0025](decisions/0025-theme.md)).
 
-The commands are `open`, `open-right`, `open-below`, `close`, `zoom`, `focus-left`, `focus-right`,
+The commands are `open`, `open-right`, `open-below`, `close`, `rerun`, `zoom`, `focus-left`, `focus-right`,
 `focus-up`, `focus-down`, `last-pane`, `swap-previous`, `swap-next`, `equalize`,
 `workspace-up`, `workspace-down`, `last-workspace`, `workspace-1` to `workspace-9`,
 `move-pane-up`, `move-pane-down`, `shrink`, `grow`, `shrink-height`, `grow-height`,
@@ -152,7 +153,9 @@ until the next input, as for the shell ([ADR 0045](decisions/0045-program-keys.m
 
 The pane closes when the program ends. With `keep = true` in the table it stays instead,
 showing its last output and exit status, until Enter or `x` after the prefix closes it
-([ADR 0046](decisions/0046-keep-panes.md)).
+([ADR 0046](decisions/0046-keep-panes.md)). Until then `a` after the prefix, or `rerun` from
+[outside](#processes), runs the program again in the same pane, on a new screen
+([ADR 0047](decisions/0047-rerun-pane.md)).
 
 ## Server threads
 
@@ -196,7 +199,9 @@ process id without locking. A new pane starts there when the pane was focused
 ([ADR 0022](decisions/0022-pane-directory.md)).
 
 When a kept program ends, the runtime drops its `PaneInput` and leaves the `PaneScreen`, so
-the output can still be read ([ADR 0046](decisions/0046-keep-panes.md)).
+the output can still be read ([ADR 0046](decisions/0046-keep-panes.md)). It also remembers how
+each kept pane was started, and a rerun replaces both handles under the same pane id
+([ADR 0047](decisions/0047-rerun-pane.md)).
 
 Pane events (`Dirty`, `Title`, `Bell`, `Activity`, `Copy`, `Mouse`, `Exited`) go to a callback
 that must not block. `Mouse` carries what the program wants of the mouse, when that changes.
@@ -230,10 +235,10 @@ those sent directly and shown by placeholders.
   kept pane's program, a change
   of its mouse modes and of its title, its bell and its output while watched, and whether any
   client's terminal has the focus, the settings or their error after a reload, why a pane
-  could not be started, and a command from outside the session. Mouse reports arrive in the
+  could not be started or run again, and a command from outside the session. Mouse reports arrive in the
   input.
 - Effects spawn, write to, paste into, resize, scroll, watch and close panes, tell a pane it
-  gained or lost the focus, ring the bell, draw a `Scene`, detach, reload and exit.
+  gained or lost the focus, run a finished pane's program again, ring the bell, draw a `Scene`, detach, reload and exit.
 - A spawn names the program of a program key, or none for the shell
   ([ADR 0045](decisions/0045-program-keys.md)), and whether to keep the pane.
 - A kept pane whose program ended stays in the layout. While it has the focus, Enter closes

@@ -1,3 +1,4 @@
+Status: done 2026-12-27
 # Rerun a finished pane
 **Goal:** a key, or `emaki run <session> rerun`, runs a finished kept pane's program again in the same pane, with the same arguments, start directory, place and size.
 **ADR:** new 0047; settles the "later feature" of [0046](../../decisions/0046-keep-panes.md).

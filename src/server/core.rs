@@ -86,6 +86,8 @@ pub enum Event {
     Reloaded(Result<Box<Settings>, String>),
     /// Why a pane opened by a key could not be started.
     SpawnFailed(String),
+    /// Why the program of a finished pane could not be run again.
+    RerunFailed(PaneId, String),
     /// A command from outside the session, not typed at it.
     Run(Command),
 }
@@ -121,6 +123,11 @@ pub enum Effect {
         size: Size,
     },
     Close(PaneId),
+    /// Runs the program of a finished kept pane again, on a new screen.
+    Rerun {
+        pane: PaneId,
+        size: Size,
+    },
     /// Moves through the pane's history.
     Scroll {
         pane: PaneId,
@@ -178,6 +185,8 @@ pub struct State {
     /// The lines of the help, and the keys that open it.
     help: Vec<HelpLine>,
     help_key: Option<String>,
+    /// The keys that run a finished program again.
+    rerun_key: Option<String>,
     /// The hints after the prefix, and what an empty workspace says.
     hints: Vec<KeyHint>,
     empty_hint: Vec<String>,
@@ -235,6 +244,7 @@ impl State {
             barred,
             help: settings.bindings.help(),
             help_key: settings.bindings.help_key(),
+            rerun_key: settings.bindings.rerun_key(),
             hints: settings.bindings.hints(),
             empty_hint: settings.bindings.empty_hint(),
             keys: Keys::new(settings.bindings),
@@ -311,6 +321,7 @@ impl State {
                     self.close(effects, pane);
                 }
             }
+            Command::Rerun => self.rerun(effects),
             // Moving the focus ends a zoom, which gives that pane its size back.
             Command::FocusLeft => self.change(effects, Workspace::focus_left),
             Command::FocusRight => self.change(effects, Workspace::focus_right),
@@ -427,6 +438,9 @@ impl State {
         self.mouse.remove(&pane);
         if self.workspaces.active().focused() == Some(pane) {
             self.notice = vec![format!("{status}; Enter closes the pane")];
+            let again = self.rerun_key.as_ref();
+            self.notice
+                .extend(again.map(|keys| format!("{keys} runs it again")));
         } else if self.activity {
             self.marks.entry(pane).or_insert(Mark::Activity);
         }
@@ -437,6 +451,31 @@ impl State {
     fn focused_ended(&self) -> bool {
         let focused = self.workspaces.active().focused();
         focused.is_some_and(|pane| self.ended.contains_key(&pane))
+    }
+
+    /// Asks for the focused pane's program to be run again, if it has ended.
+    fn rerun(&mut self, effects: &mut Vec<Effect>) {
+        if !self.focused_ended() {
+            return;
+        }
+        let focused = self.workspaces.active().focused();
+        let Some((pane, size)) = sizes(&self.workspaces).find(|&(id, _)| Some(id) == focused)
+        else {
+            return;
+        };
+        // Cleared now: the new program may end before anything says it started.
+        self.ended.remove(&pane);
+        self.titles.remove(&pane);
+        self.notice.clear();
+        // For the new program to hear that it has the focus.
+        self.told_focus = None;
+        // The screen a selection was being dragged over is gone, and so is
+        // the history that was being read.
+        if matches!(self.grab, Some(Grab::Select { .. })) {
+            self.grab = None;
+        }
+        self.keys.focus_lost();
+        effects.push(Effect::Rerun { pane, size });
     }
 
     /// Removes `pane`, resizing those that take its room and ending the session
@@ -470,6 +509,7 @@ impl State {
     fn apply(&mut self, effects: &mut Vec<Effect>, settings: Settings) {
         self.help = settings.bindings.help();
         self.help_key = settings.bindings.help_key();
+        self.rerun_key = settings.bindings.rerun_key();
         self.hints = settings.bindings.hints();
         self.empty_hint = settings.bindings.empty_hint();
         self.keys.rebind(settings.bindings);
@@ -1086,6 +1126,13 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
         // It quotes the file, or the program's name.
         Event::Reloaded(Err(error)) | Event::SpawnFailed(error) => {
             state.notice = printable(&error);
+        }
+        Event::RerunFailed(pane, error) => {
+            // The pane may have been closed while this was on its way.
+            if state.workspaces.panes().any(|at| at.pane == pane) {
+                state.ended.insert(pane, "not started".into());
+                state.notice = printable(&error);
+            }
         }
         Event::Run(command) => state.run_unasked(&mut effects, command),
     }
@@ -2603,6 +2650,9 @@ mod tests {
                     Effect::Close(pane) => {
                         assert!(self.panes.remove(&pane.0).is_some(), "{history:?}");
                     }
+                    Effect::Rerun { pane, size } => {
+                        assert_eq!(self.panes.get(&pane.0), Some(size), "{history:?}");
+                    }
                     Effect::Scroll { pane, .. } | Effect::Search { pane, .. } => {
                         assert!(self.panes.contains_key(&pane.0), "{history:?}");
                     }
@@ -2720,9 +2770,24 @@ mod tests {
             let mut state = two();
             end(&mut state, 1);
             assert_eq!(state.workspaces.panes().count(), 2);
-            assert_eq!(state.scene.notice, ["exited 1; Enter closes the pane"]);
+            assert_eq!(
+                state.scene.notice,
+                ["exited 1; Enter closes the pane", "ctrl-b a runs it again"]
+            );
             assert!(state.scene.legacy_keys);
             assert_eq!(names(&state), ["shell", "exited 1"]);
+        }
+
+        #[test]
+        fn the_notice_names_no_key_for_running_again_if_there_is_none() {
+            let bindings = Bindings::new(Key::Char('\x02'), [(Key::Char('a'), None)]);
+            let settings = Settings {
+                bindings: bindings.unwrap(),
+                ..Settings::default()
+            };
+            let (mut state, _) = State::new(VIEW, settings);
+            end(&mut state, 0);
+            assert_eq!(state.scene.notice, ["exited 1; Enter closes the pane"]);
         }
 
         #[test]
@@ -2794,6 +2859,58 @@ mod tests {
             read(&mut state, b"\x02x");
             assert_eq!(end(&mut state, 1), []);
             assert!(state.ended.is_empty());
+        }
+
+        #[test]
+        fn a_rerun_keeps_the_pane_and_its_name_but_not_its_title() {
+            let mut state = two();
+            update(&mut state, Event::HostFocus(true));
+            read(&mut state, b"\x02,build\r");
+            update(&mut state, Event::PaneTitle(PaneId(1), Some("make".into())));
+            let (_, size) = sizes(&state.workspaces).nth(1).unwrap();
+            end(&mut state, 1);
+            let effects = read(&mut state, b"\x02a");
+            let pane = PaneId(1);
+            let focused = true;
+            assert_eq!(
+                effects[..2],
+                [
+                    Effect::Rerun { pane, size },
+                    Effect::Focus { pane, focused }
+                ]
+            );
+            assert!(state.ended.is_empty());
+            assert!(state.titles.is_empty());
+            assert!(state.scene.notice.is_empty());
+            assert!(!state.scene.legacy_keys);
+            assert_eq!(names(&state), ["shell", "build"]);
+            let effects = read(&mut state, b"ls");
+            assert!(matches!(effects[0], Effect::Write { .. }), "{effects:?}");
+        }
+
+        #[test]
+        fn a_running_pane_is_not_run_again() {
+            let mut state = two();
+            let effects = read(&mut state, b"\x02a");
+            let rerun = |effect: &Effect| matches!(effect, Effect::Rerun { .. });
+            assert!(!effects.iter().any(rerun), "{effects:?}");
+        }
+
+        #[test]
+        fn a_rerun_that_fails_leaves_the_pane_ended() {
+            let mut state = two();
+            end(&mut state, 1);
+            read(&mut state, b"\x02a");
+            let error = "could not start `make`: gone".to_string();
+            update(&mut state, Event::RerunFailed(PaneId(1), error.clone()));
+            assert_eq!(state.scene.notice, [error]);
+            assert!(state.scene.legacy_keys);
+            assert_eq!(names(&state), ["shell", "not started"]);
+
+            read(&mut state, b"\x02x");
+            update(&mut state, Event::RerunFailed(PaneId(1), "late".into()));
+            assert!(state.ended.is_empty());
+            assert!(state.notice.is_empty());
         }
 
         #[test]

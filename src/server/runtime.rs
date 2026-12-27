@@ -39,6 +39,8 @@ enum CoreMsg {
     Reloaded(io::Result<Box<(PaneOptions, Settings)>>),
     /// Why a pane that no command from outside waits for could not be started.
     SpawnFailed(String),
+    /// Why a finished pane's program could not be run again.
+    RerunFailed(PaneId, String),
     /// A command from outside the session, and where to say what came of it.
     Run(String, Option<Launch>, Sender<Result<(), String>>),
     Shutdown,
@@ -202,7 +204,7 @@ pub fn start(
         load,
         state,
         panes: HashMap::new(),
-        kept_dirs: HashMap::new(),
+        kept: HashMap::new(),
         clients: Vec::new(),
         view: size,
         waiting: Vec::new(),
@@ -241,14 +243,22 @@ struct Host {
 /// The session has ended, or nothing can be drawn any more.
 struct Stop;
 
+/// How a kept pane was started.
+struct Kept {
+    /// The program and its arguments; `None` for the shell.
+    command: Option<(String, Vec<String>)>,
+    /// Where, if not in the session's own directory.
+    cwd: Option<PathBuf>,
+}
+
 struct Core {
     options: PaneOptions,
     load: Load,
     state: State,
     panes: HashMap<PaneId, PaneInput>,
-    /// Where each kept pane was started, for one opened from it once its
-    /// program has ended.
-    kept_dirs: HashMap<PaneId, PathBuf>,
+    /// How each kept pane was started. Once its program has ended, one opened
+    /// from it takes its directory.
+    kept: HashMap<PaneId, Kept>,
     /// The attached clients and their terminals' sizes, the least recently
     /// active first. The last one is the active one, whose size the view has.
     clients: Vec<(ClientId, Size)>,
@@ -342,6 +352,7 @@ impl Core {
             CoreMsg::PaneActivity(pane) => self.apply(Event::PaneActivity(pane)),
             CoreMsg::Reloaded(loaded) => self.reloaded(loaded),
             CoreMsg::SpawnFailed(error) => self.apply(Event::SpawnFailed(error)),
+            CoreMsg::RerunFailed(pane, error) => self.apply(Event::RerunFailed(pane, error)),
             CoreMsg::Run(command, launch, reply) => {
                 let (result, next) = match self.command(&command, launch) {
                     Ok(result) => (result, Ok(())),
@@ -584,6 +595,7 @@ impl Core {
         let (mut argv, mut cwd) = launch.map(|launch| (launch.argv, launch.cwd)).unzip();
         let program = argv.as_ref().and_then(|argv| argv.first().cloned());
         let mut opened = None;
+        let mut rerun = None;
         for effect in update(&mut self.state, Event::Run(command)) {
             match effect {
                 Effect::Spawn {
@@ -591,8 +603,13 @@ impl Core {
                 } => {
                     opened = Some(self.spawn(pane, size, from, argv.take(), cwd.take(), keep)?);
                 }
+                Effect::Rerun { pane, size } => rerun = Some(self.rerun(pane, size)?),
                 effect => self.carry_out(vec![effect])?,
             }
+        }
+        if command == Command::Rerun {
+            let none = || Err("the focused pane has no finished program to run again".into());
+            return Ok(rerun.unwrap_or_else(none));
         }
         Ok(match opened {
             Some(Ok(())) => Ok(()),
@@ -637,6 +654,8 @@ impl Core {
                 }
                 Effect::Resize { pane, size } => self.render(RenderMsg::Resize(pane, size))?,
                 Effect::Close(pane) => self.close(pane)?,
+                // Why it failed is said by `RerunFailed`.
+                Effect::Rerun { pane, size } => _ = self.rerun(pane, size)?,
                 Effect::Scroll { pane, scroll } => {
                     self.render(RenderMsg::Scroll(pane, scroll))?;
                 }
@@ -676,6 +695,41 @@ impl Core {
         cwd: Option<PathBuf>,
         keep: bool,
     ) -> Result<io::Result<()>, Stop> {
+        let mut options = self.options.clone();
+        let from_cwd = || {
+            let from = from?;
+            let live = self.panes.get(&from).and_then(|input| input.cwd());
+            // A finished program has no directory left to ask for.
+            live.or_else(|| self.kept.get(&from)?.cwd.clone())
+        };
+        if let Some(cwd) = cwd.or_else(from_cwd) {
+            options.cwd = Some(cwd);
+        }
+        if let Some(mut argv) = program
+            && !argv.is_empty()
+        {
+            let program = argv.remove(0);
+            options.command = Some((program, argv));
+        }
+        let started = self.start(pane, size, options, keep)?;
+        if started.is_err() {
+            // Queued, so the other effects are carried out first. It cannot
+            // fail: this thread holds the receiver.
+            let _ = self.core.send(CoreMsg::PaneExited(pane));
+        }
+        Ok(started)
+    }
+
+    /// Starts `pane` with `options`, giving it a new screen. With `keep`, the
+    /// pane stays after the program ends. The inner error is why it could not
+    /// be started.
+    fn start(
+        &mut self,
+        pane: PaneId,
+        size: Size,
+        options: PaneOptions,
+        keep: bool,
+    ) -> Result<io::Result<()>, Stop> {
         let core = self.core.clone();
         let render = self.render.clone();
         let on_event = move |event| match event {
@@ -691,42 +745,42 @@ impl Core {
             PaneEvent::Bell => _ = core.send(CoreMsg::PaneBell(pane)),
             PaneEvent::Activity => _ = core.send(CoreMsg::PaneActivity(pane)),
         };
-        let mut options = self.options.clone();
-        let from_cwd = || {
-            let from = from?;
-            let live = self.panes.get(&from).and_then(|input| input.cwd());
-            // A finished program has no directory left to ask for.
-            live.or_else(|| self.kept_dirs.get(&from).cloned())
-        };
-        if let Some(cwd) = cwd.or_else(from_cwd) {
-            options.cwd = Some(cwd);
-        }
-        if let Some(mut argv) = program
-            && !argv.is_empty()
-        {
-            let program = argv.remove(0);
-            options.command = Some((program, argv));
-        }
-        let kept_dir = options.cwd.clone().filter(|_| keep);
+        let kept = keep.then(|| Kept {
+            command: options.command.clone(),
+            cwd: options.cwd.clone(),
+        });
         match term::spawn(options, size, on_event) {
             Ok((input, screen)) => {
                 input.set_colours(&self.colours);
                 input.set_cell(self.cell);
                 input.set_graphics(self.graphics);
                 self.panes.insert(pane, input);
-                if let Some(dir) = kept_dir {
-                    self.kept_dirs.insert(pane, dir);
+                if let Some(kept) = kept {
+                    self.kept.insert(pane, kept);
                 }
                 self.render(RenderMsg::Open(pane, Box::new(screen)))?;
                 Ok(Ok(()))
             }
-            Err(error) => {
-                // Queued, so the other effects are carried out first. It
-                // cannot fail: this thread holds the receiver.
-                let _ = self.core.send(CoreMsg::PaneExited(pane));
-                Ok(Err(error))
-            }
+            Err(error) => Ok(Err(error)),
         }
+    }
+
+    /// Runs the program of the kept pane `pane` again, as it was first
+    /// started. The inner error says why it could not be.
+    fn rerun(&mut self, pane: PaneId, size: Size) -> Result<Result<(), String>, Stop> {
+        let mut options = self.options.clone();
+        if let Some(kept) = self.kept.get(&pane) {
+            options.command = kept.command.clone();
+            options.cwd = kept.cwd.clone();
+        }
+        let program = options.command.as_ref().map(|(program, _)| program.clone());
+        Ok(self.start(pane, size, options, true)?.map_err(|error| {
+            let error = could_not_start(program.as_deref(), &error);
+            // Queued, so the other effects are carried out first. It cannot
+            // fail: this thread holds the receiver.
+            let _ = self.core.send(CoreMsg::RerunFailed(pane, error.clone()));
+            error
+        }))
     }
 
     /// Loads the settings on a thread of their own, as a disk may be slow.
@@ -766,7 +820,7 @@ impl Core {
     /// Drops both handles of a pane.
     fn close(&mut self, pane: PaneId) -> Result<(), Stop> {
         self.panes.remove(&pane);
-        self.kept_dirs.remove(&pane);
+        self.kept.remove(&pane);
         self.render(RenderMsg::Close(pane))
     }
 
@@ -792,6 +846,9 @@ fn could_not_start(program: Option<&str>, error: &io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::time::Instant;
 
     use super::*;
@@ -1058,6 +1115,90 @@ mod tests {
         term.wait_until(|text| {
             text.contains("could not start `/nonexistent`: ") && !text.contains('│')
         });
+    }
+
+    /// A new directory, removed with all in it when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("emaki-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            // As `pwd` names it in a program started there.
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Says on its screen where it runs and how often `ran` has been
+    /// appended to, so each run shows something new.
+    const COUNTING: &str = r#"echo x >>ran; echo "run $(($(wc -l <ran))) in $(pwd)"; exit 3"#;
+
+    /// A session with `argv` finished in a focused, kept pane started in `dir`.
+    fn finished(argv: &[&str], dir: &Path) -> (Server, Term) {
+        let (server, mut term) = answering();
+        let launched = Launch {
+            argv: argv.iter().map(|&arg| arg.into()).collect(),
+            cwd: dir.into(),
+            keep: true,
+        };
+        server.run("open-below".into(), Some(launched)).unwrap();
+        term.wait_for("exited 3");
+        (server, term)
+    }
+
+    #[test]
+    fn a_finished_program_runs_again_where_it_first_started() {
+        let dir = TempDir::new("rerun");
+        let (server, mut term) = finished(&["/bin/sh", "-c", COUNTING], dir.path());
+        let at = format!("in {}", dir.path().display());
+        term.wait_for(&format!("run 1 {at}"));
+        for run in 2..=3 {
+            assert_eq!(server.run("rerun".into(), None), Ok(()));
+            term.wait_until(|text| {
+                text.contains(&format!("run {run} {at}")) && text.contains("exited 3")
+            });
+            let old = format!("run {} ", run - 1);
+            assert!(!term.text().contains(&old), "{}", term.text());
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_gone_leaves_its_pane_and_old_output() {
+        let dir = TempDir::new("rerun-gone");
+        let script = dir.path().join("once");
+        fs::write(&script, "#!/bin/sh\necho output; exit 3\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let program = script.to_str().unwrap();
+        let (server, mut term) = finished(&[program], dir.path());
+        term.wait_for("output");
+        fs::remove_file(&script).unwrap();
+
+        let error = server.run("rerun".into(), None).unwrap_err();
+        let wanted = format!("could not start `{program}`: ");
+        assert!(error.starts_with(&wanted), "{error}");
+        term.wait_until(|text| text.contains("could not start `") && text.contains("output"));
+    }
+
+    #[test]
+    fn a_rerun_is_refused_for_a_running_pane_or_with_a_program() {
+        let (server, _term) = answering();
+        let error = server.run("rerun".into(), None).unwrap_err();
+        assert_eq!(
+            error,
+            "the focused pane has no finished program to run again"
+        );
+        let error = server.run("rerun".into(), launch(&["true"], "/"));
+        assert_eq!(error.unwrap_err(), "`rerun` takes no program");
     }
 
     #[test]
@@ -1463,7 +1604,7 @@ mod tests {
             load: || Err(io::Error::other("no reload")),
             state: State::new(VIEW, settings()).0,
             panes: HashMap::new(),
-            kept_dirs: HashMap::new(),
+            kept: HashMap::new(),
             clients: Vec::new(),
             view: VIEW,
             waiting: Vec::new(),

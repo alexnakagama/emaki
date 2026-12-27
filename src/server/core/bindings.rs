@@ -15,11 +15,12 @@ const PROGRAM_WIDTH: usize = 40;
 const PREFIX_BOUND: &str = "the prefix cannot also be bound to a command";
 
 /// Commands that are named without a number.
-const NAMES: [(&str, Command); 29] = [
+const NAMES: [(&str, Command); 30] = [
     ("open", Command::Open),
     ("open-right", Command::OpenRight),
     ("open-below", Command::OpenBelow),
     ("close", Command::Close),
+    ("rerun", Command::Rerun),
     ("zoom", Command::Zoom),
     ("focus-left", Command::FocusLeft),
     ("focus-right", Command::FocusRight),
@@ -65,7 +66,7 @@ const HELP: [Group; 3] = [
                 &[Command::Open, Command::OpenRight, Command::OpenBelow],
                 "open / right / below",
             ),
-            (&[Command::Close], "close"),
+            (&[Command::Close, Command::Rerun], "close / run again"),
             (&[Command::Zoom], "zoom"),
             (
                 &[Command::FocusLeft, Command::FocusRight],
@@ -277,6 +278,8 @@ pub enum Command {
     OpenRight,
     OpenBelow,
     Close,
+    /// Runs a finished kept pane's program again.
+    Rerun,
     /// Makes the focused pane fill its workspace, or brings the splits back.
     Zoom,
     FocusLeft,
@@ -347,6 +350,7 @@ impl Command {
                 | Command::OpenRight
                 | Command::OpenBelow
                 | Command::Close
+                | Command::Rerun
                 | Command::Zoom
                 | Command::LastPane
                 | Command::LastWorkspace
@@ -549,6 +553,11 @@ impl Bindings {
         Some(format!("{prefix} {key}"))
     }
 
+    /// The keys that run a finished program again, or `None` if it has none.
+    pub fn rerun_key(&self) -> Option<String> {
+        self.after_prefix(Command::Rerun)
+    }
+
     /// The keys that open the help, as `ctrl-b ?`, or `None` if it has none.
     pub fn help_key(&self) -> Option<String> {
         self.after_prefix(Command::Help)
@@ -590,6 +599,7 @@ fn defaults() -> BTreeMap<Key, Command> {
         ('s', Command::OpenRight),
         ('v', Command::OpenBelow),
         ('x', Command::Close),
+        ('a', Command::Rerun),
         ('z', Command::Zoom),
         ('h', Command::FocusLeft),
         ('l', Command::FocusRight),

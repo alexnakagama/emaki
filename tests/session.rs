@@ -695,6 +695,49 @@ fn a_kept_program_stays_until_enter() {
 }
 
 #[test]
+fn a_finished_program_runs_again() {
+    let runtime = Runtime::new("rerun");
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+
+    // The exit status is the number of the run, so that the notice of one
+    // run is not taken for that of another.
+    let runs = runtime.0.join("runs");
+    let script = format!(
+        "echo >> '{0}'; n=$(($(wc -l < '{0}'))); echo ran-$n; exit $n",
+        runs.display()
+    );
+    let opened = runtime.run(&[
+        "run",
+        "--keep",
+        "main",
+        "open-right",
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+    ]);
+    assert!(opened.status.success(), "{opened:?}");
+    host.wait_for("ran-1");
+    host.wait_for("exited 1");
+
+    host.type_in("\x02a");
+    host.wait_for("ran-2");
+    host.wait_for("exited 2");
+
+    let rerun = runtime.run(&["run", "main", "rerun"]);
+    assert!(rerun.status.success(), "{rerun:?}");
+    host.wait_for("ran-3");
+    host.wait_for("exited 3");
+
+    host.type_in("\r");
+    host.wait_until_gone("ran-3");
+    host.wait_until_gone("exited 3");
+    host.type_in("echo after-$((2 * 3))\r");
+    host.wait_for("after-6");
+}
+
+#[test]
 fn a_bad_file_stops_the_server_from_starting() {
     let runtime = Runtime::new("bad-config");
     runtime.configure("prefix = \"a\"\n");
