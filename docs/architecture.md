@@ -64,7 +64,8 @@ and in scroll mode it is dropped ([ADR 0018](decisions/0018-host-modes.md)).
 
 A left click focuses a pane, dragging selects and copies, and the wheel reads history. A left
 click on a workspace or pane in the status bar goes to it
-([ADR 0039](decisions/0039-clickable-bar.md)).
+([ADR 0039](decisions/0039-clickable-bar.md)). Dragging the line between two panes moves it,
+and resizes them as it goes ([ADR 0040](decisions/0040-drag-resize.md)).
 Programs that ask for the mouse get it, and on the alternate screen the wheel otherwise sends
 arrow keys. After the wheel, the next key returns to live output and is handled as usual.
 While the mouse is on, the host terminal's own selection needs Shift

@@ -13,7 +13,7 @@ pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint};
 use keys::{Action, Keys};
 use mouse::{Kind, Mouse};
 
-use crate::layout::{PaneId, Placement, Workspace, Workspaces};
+use crate::layout::{Border, PaneId, Placement, Workspace, Workspaces};
 use crate::server::render::{Bar, BarMode, BarPane, BarTarget, Mark, Scene, Theme, bar_target};
 use crate::term::{MouseModes, Paste, Reports, Scroll, Size};
 
@@ -191,14 +191,8 @@ enum Grab {
         /// output before it.
         live: Option<bool>,
     },
-}
-
-impl Grab {
-    fn pane(self) -> PaneId {
-        match self {
-            Grab::Report(pane) | Grab::Select { pane, .. } => pane,
-        }
-    }
+    /// Dragging moves the line between two panes.
+    Border(Border),
 }
 
 impl State {
@@ -386,6 +380,10 @@ impl State {
             return;
         }
         let Some(at) = self.pane_under(mouse) else {
+            if button == 0 {
+                let border = self.workspaces.active().border_at(mouse.col, mouse.row);
+                self.grab = border.map(Grab::Border);
+            }
             return;
         };
         if button == 0 && self.workspaces.active().focused() != Some(at.pane) {
@@ -532,8 +530,8 @@ impl State {
         effects.push(Effect::Scroll { pane, scroll });
     }
 
-    /// The pointer moved with a button held, which belongs to the pane that was
-    /// pressed.
+    /// The pointer moved with a button held, which belongs to the pane or the
+    /// line that was pressed.
     fn follow(&mut self, effects: &mut Vec<Effect>, mouse: Mouse) {
         match self.grab {
             Some(Grab::Report(pane)) => {
@@ -566,6 +564,9 @@ impl State {
                     live: Some(live),
                 });
             }
+            Some(Grab::Border(border)) => self.resize(effects, |workspaces| {
+                workspaces.change(|workspace| workspace.drag(border, mouse.col, mouse.row));
+            }),
             None => {}
         }
     }
@@ -588,7 +589,7 @@ impl State {
                 };
                 effects.push(Effect::Scroll { pane, scroll });
             }
-            Some(Grab::Select { live: None, .. }) | None => {}
+            Some(Grab::Select { live: None, .. } | Grab::Border(_)) | None => {}
         }
         self.grab = None;
     }
@@ -615,10 +616,15 @@ impl State {
         (modes.reports != Reports::Off).then_some(modes)
     }
 
-    /// Lets go of a pane that was closed or is in another workspace now.
+    /// Lets go of a pane, or the line between two, once it is off screen: closed,
+    /// zoomed over, or in another workspace.
     fn drop_lost_grab(&mut self) {
+        let lost = |pane| self.placement(pane).is_none();
         if let Some(grab) = self.grab
-            && self.placement(grab.pane()).is_none()
+            && match grab {
+                Grab::Report(pane) | Grab::Select { pane, .. } => lost(pane),
+                Grab::Border(border) => lost(border.first) || lost(border.second),
+            }
         {
             self.grab = None;
         }
@@ -1658,6 +1664,47 @@ mod tests {
             assert_eq!(read(&mut state, &at(0, 0, 0)), []);
         }
 
+        fn resized(pane: u64, cols: u16) -> Effect {
+            Effect::Resize {
+                pane: PaneId(pane),
+                size: Size { cols, ..VIEW },
+            }
+        }
+
+        #[test]
+        fn dragging_a_line_resizes_the_panes_beside_it() {
+            let mut state = with_panes(2);
+            assert_eq!(read(&mut state, &at(0, 40, 0)), []);
+            let effects = read(&mut state, &at(32, 30, 5));
+            assert_eq!(effects, [resized(0, 30), resized(1, 49), drawn(&state)]);
+            assert_eq!(focused(&state), Some(PaneId(1)));
+            // The line is where the pointer is already.
+            assert_eq!(read(&mut state, &at(32, 30, 9)), []);
+            assert_eq!(read(&mut state, &release(30, 9)), []);
+            assert_eq!(read(&mut state, &at(32, 50, 9)), []);
+        }
+
+        #[test]
+        fn a_press_and_release_on_a_line_do_nothing() {
+            let mut state = with_panes(2);
+            assert_eq!(read(&mut state, &at(0, 40, 0)), []);
+            assert_eq!(read(&mut state, &release(40, 0)), []);
+            for button in [1, 2] {
+                assert_eq!(read(&mut state, &at(button, 40, 0)), []);
+                assert!(state.grab.is_none(), "{button}");
+            }
+        }
+
+        #[test]
+        fn dragging_a_line_keeps_scroll_mode() {
+            let mut state = with_panes(2);
+            read(&mut state, b"\x02[");
+            read(&mut state, &at(0, 40, 0));
+            read(&mut state, &at(32, 30, 0));
+            read(&mut state, &release(30, 0));
+            assert!(state.keys.scrolling());
+        }
+
         #[test]
         fn a_grab_ends_with_its_pane_its_workspace_or_its_client() {
             for event in [
@@ -1668,6 +1715,18 @@ mod tests {
                 let mut state = with_panes(2);
                 ask(&mut state, 1, Reports::Drags);
                 read(&mut state, &at(0, 45, 0));
+                assert!(state.grab.is_some());
+                update(&mut state, event.clone());
+                assert!(state.grab.is_none(), "{event:?}");
+            }
+            for event in [
+                Event::PaneExited(PaneId(1)),
+                Event::Input(b"\x02J".to_vec()),
+                Event::Input(b"\x02z".to_vec()),
+                Event::Attach(VIEW),
+            ] {
+                let mut state = with_panes(2);
+                read(&mut state, &at(0, 40, 0));
                 assert!(state.grab.is_some());
                 update(&mut state, event.clone());
                 assert!(state.grab.is_none(), "{event:?}");

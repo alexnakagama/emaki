@@ -1,6 +1,7 @@
 # 0024: Split tree layout
 
-Status: accepted (2026-12-25); amended by [0028](0028-pane-zoom.md)
+Status: accepted (2026-12-25); amended by [0028](0028-pane-zoom.md) and
+[0040](0040-drag-resize.md)
 
 **Context.** A workspace was a strip of columns wider than the view, which scrolled to the
 focused one ([0006](0006-layout-behaviour.md), [0012](0012-stacked-panes.md)) and slid there

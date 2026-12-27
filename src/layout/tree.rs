@@ -1,6 +1,6 @@
 //! The split tree: panes that share an area, each split in two by a line.
 
-use super::{Line, PaneId, Side};
+use super::{Border, Line, PaneId, Side};
 
 /// The fewest cells a pane is split down to.
 const MIN_COLS: u16 = 2;
@@ -92,6 +92,24 @@ impl Split {
         let first = share.min(free.saturating_sub(other)).max(low);
         (first, free.saturating_sub(first).max(other))
     }
+
+    /// Makes `first` `wanted` cells long in `area`, or as near as both subtrees
+    /// can bear. Returns `false` if the line does not move.
+    fn set_first(&mut self, wanted: i32, area: Area) -> bool {
+        let free = area.len(self.side).saturating_sub(1);
+        let low = i32::from(self.first.need(self.side));
+        let high = i32::from(free) - i32::from(self.second.need(self.side));
+        if high < low {
+            return false;
+        }
+        // Within `0..=free`, so it fits in `u16`.
+        let cells = wanted.clamp(low, high) as u16;
+        if cells == self.lengths(area).0 {
+            return false;
+        }
+        (self.cells, self.of) = (cells, free);
+        true
+    }
 }
 
 impl Tree {
@@ -175,21 +193,60 @@ impl Tree {
         if split.side != side || !split.contains(pane) {
             return None;
         }
-        let free = area.len(side).saturating_sub(1);
-        let low = i32::from(split.first.need(side));
-        let high = i32::from(free) - i32::from(split.second.need(side));
-        if high < low {
-            return Some(false);
-        }
         let delta = i32::from(delta);
         let wanted = i32::from(first) + if in_first { delta } else { -delta };
-        // Within `0..=free`, so it fits in `u16`.
-        let cells = wanted.clamp(low, high) as u16;
-        if cells == first {
-            return Some(false);
+        Some(split.set_first(wanted, area))
+    }
+
+    /// The split whose line holds the cell at `col` and `row` of `area`, named
+    /// by the first pane of each side. `None` off the lines.
+    pub fn border_at(&self, col: i32, row: i32, area: Area) -> Option<Border> {
+        let mut found = None;
+        self.walk(self.spread(area), &mut |_, _| {}, &mut |split, line| {
+            let (across, along, at, from) = match line.side {
+                Side::Right => (col, row, line.x, line.y),
+                Side::Below => (row, col, line.y, line.x),
+            };
+            if across == at && (from..from + i32::from(line.len)).contains(&along) {
+                found = Some(Border {
+                    first: split.first.first_pane(),
+                    second: split.second.first_pane(),
+                });
+            }
+        });
+        found
+    }
+
+    /// Moves the line of `border` to the pointer at `col` and `row` of `area`,
+    /// as near as both sides can bear. Returns `false` if it does not move or
+    /// either pane is missing.
+    pub fn drag(&mut self, border: Border, col: i32, row: i32, area: Area) -> bool {
+        let area = self.spread(area);
+        self.drag_in(border, col, row, area)
+    }
+
+    fn drag_in(&mut self, border: Border, col: i32, row: i32, area: Area) -> bool {
+        let Self::Split(split) = self else {
+            return false;
+        };
+        let (first, second) = split.lengths(area);
+        let (before, after) = area.halves(split.side, first, second);
+        let firsts = (
+            split.first.contains(border.first),
+            split.first.contains(border.second),
+        );
+        match firsts {
+            (true, true) => split.first.drag_in(border, col, row, before),
+            (true, false) if split.second.contains(border.second) => {
+                let wanted = match split.side {
+                    Side::Right => col - area.x,
+                    Side::Below => row - area.y,
+                };
+                split.set_first(wanted, area)
+            }
+            (false, false) => split.second.drag_in(border, col, row, after),
+            _ => false,
         }
-        (split.cells, split.of) = (cells, free);
-        Some(true)
     }
 
     /// Where each pane is in `area`, from the first side of every split to the
@@ -199,7 +256,7 @@ impl Tree {
         self.walk(
             self.spread(area),
             &mut |pane, at| areas.push((pane, at)),
-            &mut |_| {},
+            &mut |_, _| {},
         );
         areas
     }
@@ -207,19 +264,24 @@ impl Tree {
     /// The line of every split, each before those within its sides.
     pub fn lines(&self, area: Area) -> Vec<Line> {
         let mut lines = Vec::new();
-        self.walk(self.spread(area), &mut |_, _| {}, &mut |line| {
+        self.walk(self.spread(area), &mut |_, _| {}, &mut |_, line| {
             lines.push(line)
         });
         lines
     }
 
-    fn walk(&self, area: Area, pane: &mut impl FnMut(PaneId, Area), line: &mut impl FnMut(Line)) {
+    fn walk(
+        &self,
+        area: Area,
+        pane: &mut impl FnMut(PaneId, Area),
+        line: &mut impl FnMut(&Split, Line),
+    ) {
         match self {
             Self::Pane(id) => pane(*id, area),
             Self::Split(split) => {
                 let (first, second) = split.lengths(area);
                 let (before, after) = area.halves(split.side, first, second);
-                line(match split.side {
+                let between = match split.side {
                     Side::Right => Line {
                         side: split.side,
                         x: area.x + i32::from(first),
@@ -232,7 +294,8 @@ impl Tree {
                         y: area.y + i32::from(first),
                         len: area.cols,
                     },
-                });
+                };
+                line(split, between);
                 split.first.walk(before, pane, line);
                 split.second.walk(after, pane, line);
             }
@@ -288,6 +351,14 @@ impl Tree {
             (Self::Pane(id), other) | (other, Self::Pane(id)) if *id == pane => panes(other),
             (first, _) if first.contains(pane) => first.sibling(pane),
             (_, second) => second.sibling(pane),
+        }
+    }
+
+    /// The leftmost or topmost pane.
+    fn first_pane(&self) -> PaneId {
+        match self {
+            Self::Pane(id) => *id,
+            Self::Split(split) => split.first.first_pane(),
         }
     }
 
@@ -395,6 +466,56 @@ mod tests {
         assert!(!tree.resize(A, Side::Right, 1, VIEW));
         assert!(tree.resize(A, Side::Right, i16::MIN, VIEW));
         assert_eq!(sizes(&tree, VIEW), [(2, 24), (77, 12), (77, 11)]);
+    }
+
+    const fn border(first: PaneId, second: PaneId) -> Border {
+        Border { first, second }
+    }
+
+    #[test]
+    fn a_line_names_a_pane_from_each_side() {
+        let tree = three();
+        assert_eq!(tree.border_at(40, 0, VIEW), Some(border(A, B)));
+        assert_eq!(tree.border_at(40, 23, VIEW), Some(border(A, B)));
+        assert_eq!(tree.border_at(41, 12, VIEW), Some(border(B, C)));
+        assert_eq!(tree.border_at(79, 12, VIEW), Some(border(B, C)));
+        assert_eq!(tree.border_at(39, 0, VIEW), None);
+        assert_eq!(tree.border_at(40, 24, VIEW), None);
+        assert_eq!(tree.border_at(80, 12, VIEW), None);
+        assert_eq!(Tree::new(A).border_at(0, 0, VIEW), None);
+    }
+
+    #[test]
+    fn dragging_moves_a_line_to_the_pointer() {
+        let mut tree = three();
+        assert!(tree.drag(border(A, B), 30, 5, VIEW));
+        assert_eq!(sizes(&tree, VIEW), [(30, 24), (49, 12), (49, 11)]);
+        assert!(!tree.drag(border(A, B), 30, 9, VIEW));
+        assert!(tree.drag(border(B, C), 0, 4, VIEW));
+        assert_eq!(sizes(&tree, VIEW), [(30, 24), (49, 4), (49, 19)]);
+        assert!(!tree.drag(border(B, C), 70, 4, VIEW));
+    }
+
+    #[test]
+    fn dragging_stops_at_what_a_side_needs_and_comes_back() {
+        let mut tree = three();
+        assert!(tree.drag(border(A, B), 200, 0, VIEW));
+        assert_eq!(sizes(&tree, VIEW), [(77, 24), (2, 12), (2, 11)]);
+        assert!(!tree.drag(border(A, B), 79, 0, VIEW));
+        assert!(tree.drag(border(A, B), -5, 0, VIEW));
+        assert_eq!(sizes(&tree, VIEW), [(2, 24), (77, 12), (77, 11)]);
+        assert!(tree.drag(border(A, B), 40, 0, VIEW));
+        assert_eq!(sizes(&tree, VIEW), [(40, 24), (39, 12), (39, 11)]);
+    }
+
+    #[test]
+    fn dragging_needs_both_panes() {
+        let mut tree = three();
+        let unknown = PaneId(9);
+        for gone in [border(A, unknown), border(unknown, B), border(B, unknown)] {
+            assert!(!tree.drag(gone, 10, 10, VIEW));
+        }
+        assert_eq!(sizes(&tree, VIEW), sizes(&three(), VIEW));
     }
 
     #[test]

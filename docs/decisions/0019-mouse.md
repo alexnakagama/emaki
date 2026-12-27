@@ -1,6 +1,6 @@
 # 0019: Mouse support
 
-Status: accepted (2026-12-25)
+Status: accepted (2026-12-25); amended by [0040](0040-drag-resize.md)
 
 **Context.** The host terminal was never asked for the mouse, so there was no way to click a
 pane or scroll with the wheel, and programs that use the mouse got nothing. It closes what

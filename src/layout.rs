@@ -54,6 +54,14 @@ pub struct Line {
     pub len: u16,
 }
 
+/// The line of one split, named by a pane from each of its sides. It names the
+/// same line while both panes are open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Border {
+    pub first: PaneId,
+    pub second: PaneId,
+}
+
 /// One view and the panes that split it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -299,6 +307,27 @@ impl Workspace {
         })
     }
 
+    /// The line holding the cell at `col` and `row` of the view. `None` off the
+    /// lines, while zoomed, and outside the view.
+    pub fn border_at(&self, col: u16, row: u16) -> Option<Border> {
+        if self.zoomed || col >= self.view_cols || row >= self.view_rows {
+            return None;
+        }
+        let tree = self.tree.as_ref()?;
+        tree.border_at(col.into(), row.into(), self.view_area())
+    }
+
+    /// Moves the line of `border` to the pointer at `col` and `row` of the view,
+    /// as near as both sides can bear. Returns `false` if it does not move,
+    /// either pane is missing, or a pane is zoomed.
+    pub fn drag(&mut self, border: Border, col: u16, row: u16) -> bool {
+        let view = self.view_area();
+        match &mut self.tree {
+            Some(tree) if !self.zoomed => tree.drag(border, col.into(), row.into(), view),
+            _ => false,
+        }
+    }
+
     fn view_area(&self) -> Area {
         Area {
             x: 0,
@@ -499,6 +528,46 @@ mod tests {
         assert_eq!(at(79, 23), Some(C));
         assert_eq!(at(80, 0), None);
         assert_eq!(at(0, 24), None);
+    }
+
+    #[test]
+    fn border_at_finds_the_lines_between_panes() {
+        let mut ws = workspace(&[A, B, C]);
+        let outer = Border {
+            first: A,
+            second: B,
+        };
+        let inner = Border {
+            first: B,
+            second: C,
+        };
+        assert_eq!(ws.border_at(40, 0), Some(outer));
+        assert_eq!(ws.border_at(41, 12), Some(inner));
+        assert_eq!(ws.border_at(0, 0), None);
+        assert!(ws.drag(outer, 30, 0));
+        assert_eq!(
+            areas(&ws),
+            [(0, 0, 30, 24), (31, 0, 49, 12), (31, 13, 49, 11)]
+        );
+    }
+
+    #[test]
+    fn a_zoomed_pane_hides_the_lines_from_the_pointer() {
+        let mut ws = workspace(&[A, B]);
+        let border = ws.border_at(40, 0).unwrap();
+        ws.toggle_zoom();
+        assert_eq!(ws.border_at(40, 0), None);
+        assert!(!ws.drag(border, 30, 0));
+        assert!(ws.is_zoomed());
+    }
+
+    #[test]
+    fn border_at_finds_nothing_past_a_view_too_small() {
+        let mut ws = workspace(&[A, B, C]);
+        ws.set_view(1, 1);
+        assert!(ws.lines().any(|line| line.x == 2 && line.y == 0));
+        assert_eq!(ws.border_at(2, 0), None);
+        assert_eq!(ws.border_at(0, 1), None);
     }
 
     #[test]
