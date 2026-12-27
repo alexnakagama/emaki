@@ -224,8 +224,9 @@ impl<'de> Deserialize<'de> for KeyName {
     }
 }
 
-/// A command's name, `none` to unbind the key, or a table of one entry such
-/// as `{ open = ["lazygit"] }`, naming how to open a pane and what to run.
+/// A command's name, `none` to unbind the key, or a table such as
+/// `{ open = ["lazygit"] }`, naming how to open a pane and what to run, with
+/// an optional `keep`.
 enum Binding {
     Unbound,
     Command(Command),
@@ -255,21 +256,33 @@ impl<'de> Visitor<'de> for BindingVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Binding, A::Error> {
-        let one_entry =
+        let one_opener =
             || de::Error::custom("a program takes one of `open`, `open-right` or `open-below`");
-        let name: String = map.next_key()?.ok_or_else(one_entry)?;
-        let open: Command = name.parse().map_err(de::Error::custom)?;
-        if !open.opens() {
-            return Err(de::Error::custom(format!("`{name}` takes no program")));
+        let mut opener = None;
+        let mut keep = None;
+        while let Some(name) = map.next_key::<String>()? {
+            if name == "keep" {
+                if keep.replace(map.next_value()?).is_some() {
+                    return Err(de::Error::custom("`keep` is set twice"));
+                }
+                continue;
+            }
+            let open: Command = name.parse().map_err(de::Error::custom)?;
+            if !open.opens() {
+                return Err(de::Error::custom(format!("`{name}` takes no program")));
+            }
+            if opener.is_some() {
+                return Err(one_opener());
+            }
+            let argv: Vec<String> = map.next_value()?;
+            if argv.first().is_none_or(String::is_empty) {
+                return Err(de::Error::custom(format!("`{name}` needs a program")));
+            }
+            opener = Some((open, argv));
         }
-        let argv: Vec<String> = map.next_value()?;
-        if argv.first().is_none_or(String::is_empty) {
-            return Err(de::Error::custom(format!("`{name}` needs a program")));
-        }
-        if map.next_key::<de::IgnoredAny>()?.is_some() {
-            return Err(one_entry());
-        }
-        Ok(Binding::Program(Program { open, argv }))
+        let (open, argv) = opener.ok_or_else(one_opener)?;
+        let keep = keep.unwrap_or(false);
+        Ok(Binding::Program(Program { open, argv, keep }))
     }
 }
 
@@ -429,21 +442,27 @@ mod tests {
             r#"
             [keys]
             g = { open = ["lazygit"] }
-            c = { open-right = ["htop", "-d", "10"] }
+            c = { keep = true, open-right = ["htop", "-d", "10"] }
+            t = { open = ["make"], keep = false }
             [keys.m]
             open-below = ["man", ""]
             "#,
         )
         .unwrap();
-        let program = |open, argv: &[&str]| Program {
+        let program = |open, argv: &[&str], keep| Program {
             open,
             argv: argv.iter().map(|word| word.to_string()).collect(),
+            keep,
         };
         let bindings = config.settings.bindings;
         let expected = [
-            ('g', program(Command::Open, &["lazygit"])),
-            ('c', program(Command::OpenRight, &["htop", "-d", "10"])),
-            ('m', program(Command::OpenBelow, &["man", ""])),
+            ('g', program(Command::Open, &["lazygit"], false)),
+            (
+                'c',
+                program(Command::OpenRight, &["htop", "-d", "10"], true),
+            ),
+            ('t', program(Command::Open, &["make"], false)),
+            ('m', program(Command::OpenBelow, &["man", ""], false)),
         ];
         for (key, program) in expected {
             assert_eq!(bindings.program(Key::Char(key)), Some(&program), "{key}");
@@ -552,6 +571,17 @@ mod tests {
                 "\n[keys]\nn = { open = [\"a\"], open-right = [\"b\"] }",
                 3,
                 "a program takes one of",
+            ),
+            ("\n[keys]\nn = { keep = true }", 3, "a program takes one of"),
+            (
+                "\n[keys]\nn = { open = [\"a\"], keep = true, keep = true }",
+                3,
+                "duplicate",
+            ),
+            (
+                "\n[keys]\nn = { open = [\"a\"], keep = 1 }",
+                3,
+                "expected a boolean",
             ),
             ("\n\nscrolback = 1", 3, "unknown field `scrolback`"),
             ("\nprefix = \"alt-a\"", 2, "unknown key `alt-a`"),

@@ -332,6 +332,24 @@ mod tests {
         }
     }
 
+    /// Drawing while the program ends makes the reader wait for the terminal,
+    /// which is when its last output was once lost. Many runs, to hit that.
+    #[test]
+    fn the_last_output_survives_the_exit() {
+        let mut snapshot = Snapshot::default();
+        for run in 0..400 {
+            let (_input, mut screen, events) = start("echo last-words");
+            let deadline = Instant::now() + TIMEOUT;
+            while !matches!(events.try_recv(), Ok(PaneEvent::Exited(_))) {
+                assert!(Instant::now() < deadline, "no exit");
+                screen.snapshot(&mut snapshot);
+            }
+            screen.snapshot(&mut snapshot);
+            let text: String = snapshot.cells.iter().map(|cell| cell.ch).collect();
+            assert!(text.contains("last-words"), "lost on run {run}");
+        }
+    }
+
     #[test]
     fn input_reaches_the_program() {
         let (input, mut screen, _events) =

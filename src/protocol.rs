@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use crate::term::{CellSize, Size};
 
 /// The version of this protocol. Both ends must have the same one.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// The name of the server's socket in [`dir::runtime_dir`].
 pub const SOCKET: &str = "socket";
@@ -27,6 +27,8 @@ pub struct Launch {
     pub argv: Vec<String>,
     /// The directory it starts in.
     pub cwd: PathBuf,
+    /// Whether its pane stays once it has ended.
+    pub keep: bool,
 }
 
 /// What a client tells the server.
@@ -233,11 +235,13 @@ fn decode_cell([a, b, c, d]: [u8; 4]) -> CellSize {
 }
 
 /// The parts of a [`ClientMsg::Run`], each behind its `u32` little-endian
-/// length: the command, then with a launch the directory and each argument.
+/// length: the command, then with a launch the directory, a byte that is 1 to
+/// keep the pane and each argument.
 fn encode_run(command: &str, launch: Option<&Launch>) -> io::Result<Vec<u8>> {
     let mut parts = vec![command.as_bytes()];
     if let Some(launch) = launch {
         parts.push(launch.cwd.as_os_str().as_bytes());
+        parts.push(if launch.keep { &[1] } else { &[0] });
         parts.extend(launch.argv.iter().map(String::as_bytes));
     }
     let mut payload = Vec::new();
@@ -261,11 +265,17 @@ fn decode_run(mut payload: &[u8]) -> io::Result<ClientMsg> {
     }
     let (command, launch) = match parts.as_slice() {
         [command] => (command, None),
-        [command, cwd, argv @ ..] if !argv.is_empty() => {
+        [command, cwd, keep, argv @ ..] if !argv.is_empty() => {
+            let keep = match keep {
+                [0] => false,
+                [1] => true,
+                _ => return Err(invalid("not a flag")),
+            };
             let argv = argv.iter().map(|arg| decode_text(arg));
             let launch = Launch {
                 argv: argv.collect::<io::Result<_>>()?,
                 cwd: OsString::from_vec(cwd.to_vec()).into(),
+                keep,
             };
             (command, Some(launch))
         }
@@ -338,6 +348,15 @@ mod tests {
                     argv: vec!["printf".into(), String::new(), "año".into()],
                     // Not UTF-8, as a directory's name may be.
                     cwd: OsString::from_vec(b"/tmp/\xff".to_vec()).into(),
+                    keep: false,
+                }),
+            },
+            ClientMsg::Run {
+                command: "open".into(),
+                launch: Some(Launch {
+                    argv: vec!["true".into()],
+                    cwd: "/".into(),
+                    keep: true,
                 }),
             },
         ];
@@ -426,7 +445,12 @@ mod tests {
             vec![1, 0],
             vec![5, 0, 0, 0, b'o'],
             part(b"\xff"),
-            [part(b"open"), part(b"/"), part(b"\xff")].concat(),
+            // A flag and no program.
+            [part(b"open"), part(b"/"), part(&[1])].concat(),
+            // Not a flag.
+            [part(b"open"), part(b"/"), part(&[2]), part(b"sh")].concat(),
+            [part(b"open"), part(b"/"), part(b""), part(b"sh")].concat(),
+            [part(b"open"), part(b"/"), part(&[0]), part(b"\xff")].concat(),
         ];
         for payload in payloads {
             let mut stream = Vec::new();

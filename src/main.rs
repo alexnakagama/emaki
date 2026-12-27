@@ -11,7 +11,7 @@ use emaki::server::daemon;
 use emaki::term::{PaneOptions, Size};
 
 const USAGE: &str = "usage: emaki [-d | --detach-others] [<session>]
-       emaki run <session> <command> [-- <program> [<arg>...]]
+       emaki run [--keep] <session> <command> [-- <program> [<arg>...]]
        emaki ls | kill <session> | --version";
 
 fn main() -> ExitCode {
@@ -35,19 +35,23 @@ fn main() -> ExitCode {
         [Some("ls")] => list(),
         [Some("kill"), Some(name)] => named(name, kill),
         [Some("kill")] => usage(),
-        [Some("run"), Some(name), Some(command)] => named(name, |name| run(name, command, &[])),
-        [
-            Some("run"),
-            Some(name),
-            Some(command),
-            Some("--"),
-            ref argv @ ..,
-        ] if !argv.is_empty() => match argv.iter().copied().collect::<Option<Vec<_>>>() {
-            Some(argv) => named(name, |name| run(name, command, &argv)),
-            None => usage(),
-        },
-        [Some("run"), ..] => usage(),
+        [Some("run"), Some("--keep"), ref rest @ ..] => run_args(rest, true),
+        [Some("run"), ref rest @ ..] => run_args(rest, false),
         [Some(name)] => named(name, |name| attach(name, false)),
+        _ => usage(),
+    }
+}
+
+/// Reads what follows `run` and its `--keep`, which needs a program to keep.
+fn run_args(args: &[Option<&str>], keep: bool) -> ExitCode {
+    match *args {
+        [Some(name), Some(command)] if !keep => named(name, |name| run(name, command, &[], false)),
+        [Some(name), Some(command), Some("--"), ref argv @ ..] if !argv.is_empty() => {
+            match argv.iter().copied().collect::<Option<Vec<_>>>() {
+                Some(argv) => named(name, |name| run(name, command, &argv, keep)),
+                None => usage(),
+            }
+        }
         _ => usage(),
     }
 }
@@ -84,8 +88,8 @@ fn kill(name: &Name) -> ExitCode {
 }
 
 /// Has the session run `command`, giving it the program in `argv`, if any, to
-/// start here.
-fn run(name: &Name, command: &str, argv: &[&str]) -> ExitCode {
+/// start here. `keep` leaves its pane once it has ended.
+fn run(name: &Name, command: &str, argv: &[&str], keep: bool) -> ExitCode {
     let ran = runtime_dir().and_then(|dir| {
         let launch = if argv.is_empty() {
             None
@@ -93,6 +97,7 @@ fn run(name: &Name, command: &str, argv: &[&str]) -> ExitCode {
             Some(Launch {
                 argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
                 cwd: std::env::current_dir()?,
+                keep,
             })
         };
         control::run(&dir, name, command.to_owned(), launch)

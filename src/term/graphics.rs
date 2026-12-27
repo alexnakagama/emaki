@@ -7,6 +7,8 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rustix::io::Errno;
+
 use super::{Image, VirtualPlacement};
 
 /// The most bytes of image data a pane keeps.
@@ -151,6 +153,9 @@ impl<R: Read> Filter<R> {
 impl<R: Read> Read for Filter<R> {
     /// Fails with `Interrupted` when a read held only commands, as 0 would
     /// mean the end.
+    ///
+    /// Gives 0 for `EIO`, which Linux answers once the program has gone. The
+    /// event loop drops bytes not yet parsed on an error, and not on 0.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -158,7 +163,10 @@ impl<R: Read> Read for Filter<R> {
         if !self.out.is_empty() {
             return Ok(self.pass_on(buf));
         }
-        let len = self.inner.read(buf)?;
+        let len = match self.inner.read(buf) {
+            Err(error) if error.raw_os_error() == Some(Errno::IO.raw_os_error()) => 0,
+            read => read?,
+        };
         // Most output has no escape at all, and stays where it is.
         if matches!(self.state, State::Ground) && !buf[..len].contains(&ESC) {
             return Ok(len);

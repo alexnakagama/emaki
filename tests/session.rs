@@ -652,6 +652,49 @@ fn a_key_opens_its_program() {
 }
 
 #[test]
+fn a_kept_program_stays_until_enter() {
+    let runtime = Runtime::new("keep");
+    runtime.configure(
+        "[keys]\n\
+         g = { open = [\"/bin/sh\", \"-c\", \"echo key-$((6 * 7)); exit 3\"], keep = true }\n",
+    );
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+
+    let bare = runtime.run(&["run", "--keep", "main", "open"]);
+    assert_eq!(bare.status.code(), Some(2));
+
+    let script = "echo cli-$((6 * 7)); exit 3";
+    let opened = runtime.run(&[
+        "run",
+        "--keep",
+        "main",
+        "open-right",
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+    ]);
+    assert!(opened.status.success(), "{opened:?}");
+    host.wait_for("cli-42");
+    host.wait_for("exited 3");
+    host.type_in("\r");
+    host.wait_until_gone("cli-42");
+    host.wait_until_gone("exited 3");
+    host.type_in("echo first-$((2 * 3))\r");
+    host.wait_for("first-6");
+
+    host.type_in("\x02g");
+    host.wait_for("key-42");
+    host.wait_for("exited 3");
+    host.type_in("\r");
+    host.wait_until_gone("key-42");
+    host.wait_until_gone("exited 3");
+    host.type_in("echo second-$((2 * 4))\r");
+    host.wait_for("second-8");
+}
+
+#[test]
 fn a_bad_file_stops_the_server_from_starting() {
     let runtime = Runtime::new("bad-config");
     runtime.configure("prefix = \"a\"\n");

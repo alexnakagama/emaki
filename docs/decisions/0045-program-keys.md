@@ -1,7 +1,7 @@
 # 0045: Program keys
 
 Status: accepted (2026-12-27); amends [0009](0009-core-behaviour.md) (failed spawns) and
-[0015](0015-configuration.md) (key values)
+[0015](0015-configuration.md) (key values); amended by [0046](0046-keep-panes.md) (kept panes)
 
 **Context.** A key could run only a command, so a program used often, such as `lazygit`,
 had to be typed into a new pane's shell or started with `emaki run`
@@ -31,8 +31,8 @@ prefix open a pane running that program.
 
 **Consequences.**
 
-- The pane closes when its program ends, so `["ls"]` only flashes. Keeping it open would be
-  a later feature.
+- The pane closes when its program ends, so `["ls"]` only flashes. `keep = true` leaves
+  it open ([0046](0046-keep-panes.md)).
 - The program gets the server's environment and `PATH`
   ([0011](0011-client-and-socket.md)), so one on the shell's `PATH` alone is not found.
 - With no room for another pane, the key does nothing, as `open` does.

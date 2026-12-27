@@ -2,7 +2,8 @@
 
 Status: accepted (2026-12-26); amends [0009](0009-core-behaviour.md) (failed spawns),
 [0010](0010-server-runtime.md) (only render sends) and [0026](0026-named-sessions.md)
-(reserved names)
+(reserved names);
+amended by [0046](0046-keep-panes.md) (kept panes)
 
 **Context.** A running session could only be driven from an attached terminal, so a script
 could not open a pane or run a program in one.
@@ -42,7 +43,8 @@ mode. The runtime's check is `Core::command`, as `Core::run` is already the thre
 **Consequences.**
 
 - The pane closes when its program ends, so the output of `-- cargo test` is lost unless the
-  program is wrapped in a shell. Keeping it open would be a later feature.
+  program is wrapped in a shell. `--keep` leaves it open
+  ([0046](0046-keep-panes.md)).
 - From inside a pane, `run` acts on the focused pane, which may not be the caller's.
 - The program gets the server's environment and `PATH`, not the caller's
   ([0011](0011-client-and-socket.md)).

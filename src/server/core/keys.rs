@@ -1179,6 +1179,7 @@ mod tests {
         let program = Program {
             open: OpenRight,
             argv: vec!["lazygit".into()],
+            keep: false,
         };
         let bindings = Bindings::default()
             .with_programs([(Key::Char('g'), program.clone())])

@@ -383,6 +383,8 @@ pub struct Program {
     pub open: Command,
     /// The program and its arguments.
     pub argv: Vec<String>,
+    /// Whether the pane stays after the program ends.
+    pub keep: bool,
 }
 
 /// The prefix and the keys bound after it.
@@ -911,6 +913,7 @@ mod tests {
         Program {
             open: Command::Open,
             argv: vec![name.to_string()],
+            keep: false,
         }
     }
 

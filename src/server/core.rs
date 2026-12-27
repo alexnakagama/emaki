@@ -7,6 +7,8 @@ mod kitty;
 mod mouse;
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use std::time::Duration;
 
 pub use bindings::{Bindings, Command, HelpLine, Key, KeyHint, Program};
@@ -68,6 +70,8 @@ pub enum Event {
     Resize(Size),
     /// The pane's program ended, or could not be started.
     PaneExited(PaneId),
+    /// The program of a pane to be kept ended, with this status if known.
+    PaneEnded(PaneId, Option<ExitStatus>),
     /// What the pane's program wants of the mouse changed.
     PaneMouse(PaneId, MouseModes),
     /// The pane's program set its title, or reset it with `None`.
@@ -100,6 +104,8 @@ pub enum Effect {
         from: Option<PaneId>,
         /// What to run in place of the shell, with its arguments.
         program: Option<Vec<String>>,
+        /// Whether the pane stays after the program ends.
+        keep: bool,
     },
     Write {
         pane: PaneId,
@@ -157,6 +163,8 @@ pub struct State {
     titles: HashMap<PaneId, String>,
     /// The names the user gave, which show in place of titles.
     pane_names: HashMap<PaneId, String>,
+    /// The panes kept after their programs ended, with how each did.
+    ended: HashMap<PaneId, String>,
     /// Those of workspaces, by [`Workspace::id`].
     workspace_names: HashMap<u64, String>,
     /// What the button now held down is doing.
@@ -236,6 +244,7 @@ impl State {
             mouse: HashMap::new(),
             titles: HashMap::new(),
             pane_names: HashMap::new(),
+            ended: HashMap::new(),
             workspace_names: HashMap::new(),
             grab: None,
             marks: HashMap::new(),
@@ -273,6 +282,7 @@ impl State {
                 size,
                 from,
                 program: None,
+                keep: false,
             });
         }
     }
@@ -282,8 +292,9 @@ impl State {
         let before = effects.len();
         self.run(effects, launched.open);
         for effect in &mut effects[before..] {
-            if let Effect::Spawn { program, .. } = effect {
+            if let Effect::Spawn { program, keep, .. } = effect {
                 *program = Some(launched.argv.clone());
+                *keep = launched.keep;
             }
         }
     }
@@ -405,12 +416,36 @@ impl State {
         }
     }
 
+    /// Keeps `pane` on screen, though its program has ended.
+    fn end(&mut self, pane: PaneId, status: Option<ExitStatus>) {
+        // It may have been closed while this was on its way.
+        if !self.workspaces.panes().any(|at| at.pane == pane) {
+            return;
+        }
+        let status = described(status);
+        // Nothing is left to tell of the mouse.
+        self.mouse.remove(&pane);
+        if self.workspaces.active().focused() == Some(pane) {
+            self.notice = vec![format!("{status}; Enter closes the pane")];
+        } else if self.activity {
+            self.marks.entry(pane).or_insert(Mark::Activity);
+        }
+        self.ended.insert(pane, status);
+    }
+
+    /// Whether the focused pane was kept after its program ended.
+    fn focused_ended(&self) -> bool {
+        let focused = self.workspaces.active().focused();
+        focused.is_some_and(|pane| self.ended.contains_key(&pane))
+    }
+
     /// Removes `pane`, resizing those that take its room and ending the session
     /// if it was the last.
     fn close(&mut self, effects: &mut Vec<Effect>, pane: PaneId) {
         self.mouse.remove(&pane);
         self.titles.remove(&pane);
         self.pane_names.remove(&pane);
+        self.ended.remove(&pane);
         self.marks.remove(&pane);
         self.hidden.remove(&pane);
         let mut closed = false;
@@ -792,13 +827,22 @@ impl State {
         scene.bar = self.barred.then(|| {
             let (active, workspaces) = self.workspaces.position();
             let panes = self.workspaces.active().panes();
-            let panes = panes.map(|placed| BarPane {
-                pane: placed.pane,
-                name: (self.pane_names.get(&placed.pane))
-                    .or_else(|| self.titles.get(&placed.pane))
-                    .map_or_else(|| "shell".into(), String::clone),
-                focused: placed.focused,
-                mark: self.marks.get(&placed.pane).copied(),
+            let panes = panes.map(|placed| {
+                let name =
+                    (self.pane_names.get(&placed.pane)).or_else(|| self.titles.get(&placed.pane));
+                // The status goes first, so a long name is what gets cut.
+                let name = match (self.ended.get(&placed.pane), name) {
+                    (Some(status), Some(name)) => format!("{status}: {name}"),
+                    (Some(status), None) => status.clone(),
+                    (None, Some(name)) => name.clone(),
+                    (None, None) => "shell".into(),
+                };
+                BarPane {
+                    pane: placed.pane,
+                    name,
+                    focused: placed.focused,
+                    mark: self.marks.get(&placed.pane).copied(),
+                }
             });
             let mode = self.keys.bar_mode();
             Bar {
@@ -826,7 +870,8 @@ impl State {
                 zoomed: self.workspaces.active().is_zoomed(),
             }
         });
-        scene.legacy_keys = self.keys.reads_keys();
+        // Or Enter may arrive encoded, if the program left it asked for.
+        scene.legacy_keys = self.keys.reads_keys() || self.focused_ended();
         scene.prompt = self.keys.prompt().map(|query| Prompt {
             label: match self.keys.renaming() {
                 None => "/",
@@ -891,6 +936,17 @@ fn sizes(workspaces: &Workspaces) -> impl Iterator<Item = (PaneId, Size)> {
     })
 }
 
+/// How a program ended, as said of its pane.
+fn described(status: Option<ExitStatus>) -> String {
+    let code = status.and_then(|status| status.code());
+    let signal = status.and_then(|status| status.signal());
+    match (code, signal) {
+        (Some(code), _) => format!("exited {code}"),
+        (None, Some(signal)) => format!("killed by signal {signal}"),
+        (None, None) => "ended".into(),
+    }
+}
+
 /// Sets the name under `key`, or removes it if `name` is empty.
 fn set_name<K: std::hash::Hash + Eq>(names: &mut HashMap<K, String>, key: K, name: String) {
     if name.is_empty() {
@@ -926,6 +982,14 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
             }
             for action in actions {
                 match action {
+                    // A finished program reads nothing: Enter alone closes its
+                    // pane, and the rest is dropped.
+                    Action::Send(bytes) if state.focused_ended() => {
+                        if bytes == b"\r" {
+                            state.run(&mut effects, Command::Close);
+                        }
+                    }
+                    Action::Paste(_) if state.focused_ended() => {}
                     Action::Send(bytes) => {
                         if let Some(pane) = state.workspaces.active().focused() {
                             effects.push(Effect::Write { pane, bytes });
@@ -975,9 +1039,12 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                 state.keys.focus_lost();
             }
         }
+        Event::PaneEnded(pane, status) => state.end(pane, status),
         Event::PaneMouse(pane, modes) => {
-            // The pane may have been closed while this was on its way.
-            if state.workspaces.panes().any(|at| at.pane == pane) {
+            // The pane may have been closed, or its program ended, while this
+            // was on its way.
+            let open = state.workspaces.panes().any(|at| at.pane == pane);
+            if open && !state.ended.contains_key(&pane) {
                 state.mouse.insert(pane, modes);
             }
         }
@@ -1075,6 +1142,7 @@ mod tests {
                 size: VIEW,
                 from: None,
                 program: None,
+                keep: false,
             };
             assert_eq!(effects, [spawn, drawn(&state)]);
         }
@@ -1261,6 +1329,7 @@ mod tests {
                 size: HALF,
                 from: Some(PaneId(0)),
                 program: None,
+                keep: false,
             };
             assert_eq!(effects, [resize, spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(1)));
@@ -1333,6 +1402,7 @@ mod tests {
                 size: Size { rows: 11, ..HALF },
                 from: Some(PaneId(1)),
                 program: None,
+                keep: false,
             };
             assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(2)));
@@ -1345,6 +1415,7 @@ mod tests {
             let program = Program {
                 open: Command::OpenBelow,
                 argv: argv.clone(),
+                keep: false,
             };
             let bindings = Bindings::default()
                 .with_programs([(Key::Char('g'), program)])
@@ -1356,8 +1427,26 @@ mod tests {
                 size: Size { rows: 11, ..HALF },
                 from: Some(PaneId(1)),
                 program: Some(argv),
+                keep: false,
             };
             assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
+        }
+
+        #[test]
+        fn a_program_key_that_keeps_says_so() {
+            let (mut state, _) = State::new(VIEW, settings());
+            let program = Program {
+                open: Command::Open,
+                argv: vec!["make".into()],
+                keep: true,
+            };
+            let bindings = Bindings::default()
+                .with_programs([(Key::Char('g'), program)])
+                .unwrap();
+            state.keys.rebind(bindings);
+            let effects = update(&mut state, Event::Input(b"\x02g".to_vec()));
+            let kept = |effect: &Effect| matches!(effect, Effect::Spawn { keep: true, .. });
+            assert!(effects.iter().any(kept), "{effects:?}");
         }
 
         #[test]
@@ -1553,6 +1642,7 @@ mod tests {
                 size: VIEW,
                 from: None,
                 program: None,
+                keep: false,
             };
             assert_eq!(effects[0], spawn);
             update(&mut state, Event::Input(b"\x01c".to_vec()));
@@ -2588,6 +2678,134 @@ mod tests {
         explore(&state, &model, &events, 5, &mut Vec::new());
     }
 
+    mod ended {
+        use super::*;
+
+        fn status(code: i32) -> Option<ExitStatus> {
+            // A wait status, with the exit code above the signal.
+            Some(ExitStatus::from_raw(code << 8))
+        }
+
+        fn end(state: &mut State, pane: u64) -> Vec<Effect> {
+            update(state, Event::PaneEnded(PaneId(pane), status(1)))
+        }
+
+        fn read(state: &mut State, input: &[u8]) -> Vec<Effect> {
+            update(state, Event::Input(input.to_vec()))
+        }
+
+        /// A session with the bar, two panes, and the second focused.
+        fn two() -> State {
+            let (mut state, _) = State::new(VIEW, Settings::default());
+            read(&mut state, b"\x02c");
+            state
+        }
+
+        fn names(state: &State) -> Vec<String> {
+            let panes = &state.scene.bar.as_ref().unwrap().panes;
+            panes.iter().map(|pane| pane.name.clone()).collect()
+        }
+
+        #[test]
+        fn a_status_is_put_in_words() {
+            assert_eq!(described(status(0)), "exited 0");
+            assert_eq!(described(status(3)), "exited 3");
+            let killed = Some(ExitStatus::from_raw(9));
+            assert_eq!(described(killed), "killed by signal 9");
+            assert_eq!(described(None), "ended");
+        }
+
+        #[test]
+        fn a_focused_pane_stays_and_says_how_to_close_it() {
+            let mut state = two();
+            end(&mut state, 1);
+            assert_eq!(state.workspaces.panes().count(), 2);
+            assert_eq!(state.scene.notice, ["exited 1; Enter closes the pane"]);
+            assert!(state.scene.legacy_keys);
+            assert_eq!(names(&state), ["shell", "exited 1"]);
+        }
+
+        #[test]
+        fn the_status_goes_before_the_name() {
+            let mut state = two();
+            update(&mut state, Event::PaneTitle(PaneId(0), Some("make".into())));
+            end(&mut state, 0);
+            assert_eq!(names(&state), ["exited 1: make", "shell"]);
+        }
+
+        #[test]
+        fn enter_alone_closes_it_and_other_input_is_dropped() {
+            let mut state = two();
+            end(&mut state, 1);
+            for input in [&b"a"[..], b"ls\r", b"\x1b[200~b\r\x1b[201~"] {
+                let effects = read(&mut state, input);
+                let sent =
+                    |effect: &Effect| matches!(effect, Effect::Write { .. } | Effect::Paste { .. });
+                assert!(!effects.iter().any(sent), "{input:?}: {effects:?}");
+                assert_eq!(state.workspaces.panes().count(), 2, "{input:?}");
+            }
+            let effects = read(&mut state, b"\r");
+            assert_eq!(effects[0], Effect::Close(PaneId(1)));
+            assert!(state.ended.is_empty());
+            assert!(!state.scene.legacy_keys);
+        }
+
+        #[test]
+        fn the_prefix_keys_still_work() {
+            let mut state = two();
+            end(&mut state, 1);
+            read(&mut state, b"\x02h");
+            assert!(!state.scene.legacy_keys);
+            let effects = read(&mut state, b"\r");
+            assert!(matches!(effects[0], Effect::Write { .. }), "{effects:?}");
+            read(&mut state, b"\x02l\x02x");
+            assert_eq!(state.workspaces.panes().count(), 1);
+        }
+
+        #[test]
+        fn a_pane_behind_the_focus_is_marked() {
+            let mut state = two();
+            end(&mut state, 0);
+            assert!(state.notice.is_empty());
+            // It is in view, so only one out of sight keeps the mark.
+            assert!(state.marks.is_empty());
+
+            read(&mut state, b"\x02J");
+            end(&mut state, 1);
+            assert_eq!(state.marks.get(&PaneId(1)), Some(&Mark::Activity));
+        }
+
+        #[test]
+        fn what_it_said_of_the_mouse_is_forgotten() {
+            let mut state = two();
+            let modes = MouseModes {
+                sgr: true,
+                ..MouseModes::default()
+            };
+            update(&mut state, Event::PaneMouse(PaneId(1), modes));
+            end(&mut state, 1);
+            update(&mut state, Event::PaneMouse(PaneId(1), modes));
+            assert!(state.mouse.is_empty());
+        }
+
+        #[test]
+        fn a_closed_pane_is_ignored() {
+            let mut state = two();
+            read(&mut state, b"\x02x");
+            assert_eq!(end(&mut state, 1), []);
+            assert!(state.ended.is_empty());
+        }
+
+        #[test]
+        fn the_last_pane_keeps_the_session_alive() {
+            let (mut state, _) = State::new(VIEW, settings());
+            let effects = end(&mut state, 0);
+            assert!(!effects.contains(&Effect::Exit), "{effects:?}");
+            let effects = read(&mut state, b"\r");
+            assert_eq!(effects.last(), Some(&Effect::Exit));
+        }
+    }
+
     mod bar {
         use super::*;
         use crate::server::render::BarMode;
@@ -2634,6 +2852,7 @@ mod tests {
                 size,
                 from,
                 program,
+                keep: false,
             };
             assert_eq!(effects[0], spawn);
             let scene = drawn(&effects);
@@ -2662,6 +2881,7 @@ mod tests {
                 size,
                 from,
                 program,
+                keep: false,
             };
             assert_eq!(effects[0], spawn);
             assert_eq!(drawn(&effects).bar, None);

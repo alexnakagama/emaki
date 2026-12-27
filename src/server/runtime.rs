@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, PoisonError};
@@ -28,6 +29,8 @@ enum CoreMsg {
     Cell(ClientId, CellSize),
     Detach(ClientId),
     PaneExited(PaneId),
+    /// A pane to be kept, whose program ended.
+    PaneEnded(PaneId, Option<ExitStatus>),
     PaneMouse(PaneId, MouseModes),
     PaneTitle(PaneId, Option<String>),
     PaneBell(PaneId),
@@ -199,6 +202,7 @@ pub fn start(
         load,
         state,
         panes: HashMap::new(),
+        kept_dirs: HashMap::new(),
         clients: Vec::new(),
         view: size,
         waiting: Vec::new(),
@@ -242,6 +246,9 @@ struct Core {
     load: Load,
     state: State,
     panes: HashMap<PaneId, PaneInput>,
+    /// Where each kept pane was started, for one opened from it once its
+    /// program has ended.
+    kept_dirs: HashMap<PaneId, PathBuf>,
     /// The attached clients and their terminals' sizes, the least recently
     /// active first. The last one is the active one, whose size the view has.
     clients: Vec<(ClientId, Size)>,
@@ -315,6 +322,13 @@ impl Core {
                 self.apply(Event::PaneExited(pane))?;
                 // No `Close` effect follows a pane that ended by itself.
                 self.close(pane)
+            }
+            CoreMsg::PaneEnded(pane, status) => {
+                self.apply(Event::PaneEnded(pane, status))?;
+                // Its screen stays with the render thread; only the way to
+                // the program goes.
+                self.panes.remove(&pane);
+                Ok(())
             }
             CoreMsg::PaneMouse(pane, modes) => self.apply(Event::PaneMouse(pane, modes)),
             CoreMsg::PaneTitle(pane, title) => self.apply(Event::PaneTitle(pane, title)),
@@ -565,10 +579,9 @@ impl Core {
         if self.state.mid_input() {
             return Ok(Err("a paste is under way; try again".into()));
         }
-        let (mut argv, mut cwd) = launch
-            .filter(|launch| !launch.argv.is_empty())
-            .map(|launch| (launch.argv, launch.cwd))
-            .unzip();
+        let launch = launch.filter(|launch| !launch.argv.is_empty());
+        let keep = launch.as_ref().is_some_and(|launch| launch.keep);
+        let (mut argv, mut cwd) = launch.map(|launch| (launch.argv, launch.cwd)).unzip();
         let program = argv.as_ref().and_then(|argv| argv.first().cloned());
         let mut opened = None;
         for effect in update(&mut self.state, Event::Run(command)) {
@@ -576,7 +589,7 @@ impl Core {
                 Effect::Spawn {
                     pane, size, from, ..
                 } => {
-                    opened = Some(self.spawn(pane, size, from, argv.take(), cwd.take())?);
+                    opened = Some(self.spawn(pane, size, from, argv.take(), cwd.take(), keep)?);
                 }
                 effect => self.carry_out(vec![effect])?,
             }
@@ -603,9 +616,10 @@ impl Core {
                     size,
                     from,
                     program,
+                    keep,
                 } => {
                     let name = program.as_ref().and_then(|argv| argv.first().cloned());
-                    if let Err(error) = self.spawn(pane, size, from, program, None)? {
+                    if let Err(error) = self.spawn(pane, size, from, program, None, keep)? {
                         let error = could_not_start(name.as_deref(), &error);
                         // After the pane's exit, which `spawn` queued.
                         let _ = self.core.send(CoreMsg::SpawnFailed(error));
@@ -651,8 +665,8 @@ impl Core {
     }
 
     /// Starts the shell in `pane`, or `program` in its place, in `cwd` or
-    /// else the directory of `from`. The inner error is why it could not be
-    /// started.
+    /// else the directory of `from`. With `keep`, the pane stays after the
+    /// program ends. The inner error is why it could not be started.
     fn spawn(
         &mut self,
         pane: PaneId,
@@ -660,12 +674,16 @@ impl Core {
         from: Option<PaneId>,
         program: Option<Vec<String>>,
         cwd: Option<PathBuf>,
+        keep: bool,
     ) -> Result<io::Result<()>, Stop> {
         let core = self.core.clone();
         let render = self.render.clone();
         let on_event = move |event| match event {
             // Sends fail only once the session is ending.
             PaneEvent::Dirty => _ = render.send(RenderMsg::Dirty(pane)),
+            PaneEvent::Exited(status) if keep => {
+                _ = core.send(CoreMsg::PaneEnded(pane, status));
+            }
             PaneEvent::Exited(_) => _ = core.send(CoreMsg::PaneExited(pane)),
             PaneEvent::Copy(text) => _ = render.send(RenderMsg::Copy(text)),
             PaneEvent::Mouse(modes) => _ = core.send(CoreMsg::PaneMouse(pane, modes)),
@@ -674,7 +692,12 @@ impl Core {
             PaneEvent::Activity => _ = core.send(CoreMsg::PaneActivity(pane)),
         };
         let mut options = self.options.clone();
-        let from_cwd = || from.and_then(|from| self.panes.get(&from)?.cwd());
+        let from_cwd = || {
+            let from = from?;
+            let live = self.panes.get(&from).and_then(|input| input.cwd());
+            // A finished program has no directory left to ask for.
+            live.or_else(|| self.kept_dirs.get(&from).cloned())
+        };
         if let Some(cwd) = cwd.or_else(from_cwd) {
             options.cwd = Some(cwd);
         }
@@ -684,12 +707,16 @@ impl Core {
             let program = argv.remove(0);
             options.command = Some((program, argv));
         }
+        let kept_dir = options.cwd.clone().filter(|_| keep);
         match term::spawn(options, size, on_event) {
             Ok((input, screen)) => {
                 input.set_colours(&self.colours);
                 input.set_cell(self.cell);
                 input.set_graphics(self.graphics);
                 self.panes.insert(pane, input);
+                if let Some(dir) = kept_dir {
+                    self.kept_dirs.insert(pane, dir);
+                }
                 self.render(RenderMsg::Open(pane, Box::new(screen)))?;
                 Ok(Ok(()))
             }
@@ -739,6 +766,7 @@ impl Core {
     /// Drops both handles of a pane.
     fn close(&mut self, pane: PaneId) -> Result<(), Stop> {
         self.panes.remove(&pane);
+        self.kept_dirs.remove(&pane);
         self.render(RenderMsg::Close(pane))
     }
 
@@ -905,6 +933,7 @@ mod tests {
         Some(Launch {
             argv: argv.iter().map(|&arg| arg.into()).collect(),
             cwd: cwd.into(),
+            keep: false,
         })
     }
 
@@ -963,6 +992,7 @@ mod tests {
         let program = Program {
             open: Command::Open,
             argv: vec!["/nonexistent".into()],
+            keep: false,
         };
         let bindings = Bindings::default().with_programs([(Key::Char('g'), program)]);
         let settings = Settings {
@@ -974,6 +1004,60 @@ mod tests {
         let mut term = Term::attach_sized(&server, size);
         term.client.input(b"\x02g".to_vec());
         term.wait_for("could not start `/nonexistent`: ");
+    }
+
+    /// A session of `shell` whose `ctrl-b g` runs `argv` in a kept pane.
+    fn keeping(shell: &str, argv: &[&str]) -> (Server, Term) {
+        let program = Program {
+            open: Command::Open,
+            argv: argv.iter().map(|&arg| arg.into()).collect(),
+            keep: true,
+        };
+        let bindings = Bindings::default().with_programs([(Key::Char('g'), program)]);
+        let settings = Settings {
+            bindings: bindings.unwrap(),
+            ..settings()
+        };
+        let server = start(options("/bin/sh", &["-c", shell]), settings, VIEW).unwrap();
+        let term = Term::attach(&server);
+        (server, term)
+    }
+
+    #[test]
+    fn a_kept_pane_stays_after_its_program_until_enter() {
+        let shell = "echo ready; while read line; do echo got:$line; done";
+        let (_server, mut term) = keeping(shell, &["/bin/sh", "-c", "echo bye; exit 3"]);
+        term.wait_for("ready");
+        term.client.input(b"\x02g".to_vec());
+        term.wait_until(|text| text.contains("bye") && text.contains("exited 3"));
+
+        term.client.input(b"dropped".to_vec());
+        term.client.input(b"\r".to_vec());
+        term.wait_until(|text| !text.contains("bye"));
+        term.client.input(b"after\r".to_vec());
+        term.wait_for("got:after");
+    }
+
+    #[test]
+    fn a_pane_opened_from_a_finished_one_starts_in_its_directory() {
+        // The kept program starts where the first shell has gone to.
+        let shell = "echo at:$(pwd); cd /usr; echo ready; read line";
+        let (_server, mut term) = keeping(shell, &["true"]);
+        term.wait_for("ready");
+        term.client.input(b"\x02g".to_vec());
+        term.wait_for("exited 0");
+        term.client.input(b"\x02c".to_vec());
+        term.wait_for("at:/usr");
+    }
+
+    #[test]
+    fn a_kept_program_that_cannot_be_started_leaves_no_pane() {
+        let (_server, mut term) = keeping("echo ready; read line", &["/nonexistent"]);
+        term.wait_for("ready");
+        term.client.input(b"\x02g".to_vec());
+        term.wait_until(|text| {
+            text.contains("could not start `/nonexistent`: ") && !text.contains('│')
+        });
     }
 
     #[test]
@@ -1379,6 +1463,7 @@ mod tests {
             load: || Err(io::Error::other("no reload")),
             state: State::new(VIEW, settings()).0,
             panes: HashMap::new(),
+            kept_dirs: HashMap::new(),
             clients: Vec::new(),
             view: VIEW,
             waiting: Vec::new(),

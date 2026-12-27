@@ -1,3 +1,4 @@
+Status: done 2026-12-27
 # Keep finished panes
 **Goal:** a pane opened with `keep` stays after its program ends, showing its last output and exit status, until it is closed.
 **ADR:** new 0046; amends [0044](../../decisions/0044-cli-control.md) and [0045](../../decisions/0045-program-keys.md) (a pane closes when its program ends).

@@ -39,7 +39,9 @@ Each session has a server process and a directory of its own.
 `emaki run <session> <command> [-- <program> [<arg>...]]` runs a command in a running session
 without attaching to it. The command acts on the focused pane, as its key would, and one that
 opens a pane can be given a program to run there. Commands that need someone at the keys, and
-`reload`, are refused ([ADR 0044](decisions/0044-cli-control.md)).
+`reload`, are refused ([ADR 0044](decisions/0044-cli-control.md)). A pane closes when its
+program ends, unless `--keep` asked for it to stay
+([ADR 0046](decisions/0046-keep-panes.md)).
 
 ## Keys
 
@@ -113,6 +115,7 @@ H = "shrink"
 L = "grow"
 "|" = "open-right"
 g = { open = ["lazygit"] }  # opens a pane running a program
+t = { open = ["cargo", "test"], keep = true }  # and stays when it ends
 
 [theme]                     # colours; the values shown are the defaults
 accent = "green"            # marks the focus
@@ -146,6 +149,10 @@ A key can open a pane running a program instead: a table with one of `open`, `op
 `open-below`, and the program and its arguments. It starts in the focused pane's directory,
 and is looked for only when the key is pressed. If it cannot be started, a notice says why
 until the next input, as for the shell ([ADR 0045](decisions/0045-program-keys.md)).
+
+The pane closes when the program ends. With `keep = true` in the table it stays instead,
+showing its last output and exit status, until Enter or `x` after the prefix closes it
+([ADR 0046](decisions/0046-keep-panes.md)).
 
 ## Server threads
 
@@ -188,6 +195,9 @@ Rules:
 process id without locking. A new pane starts there when the pane was focused
 ([ADR 0022](decisions/0022-pane-directory.md)).
 
+When a kept program ends, the runtime drops its `PaneInput` and leaves the `PaneScreen`, so
+the output can still be read ([ADR 0046](decisions/0046-keep-panes.md)).
+
 Pane events (`Dirty`, `Title`, `Bell`, `Activity`, `Copy`, `Mouse`, `Exited`) go to a callback
 that must not block. `Mouse` carries what the program wants of the mouse, when that changes.
 `Bell` is sent once until `PaneInput` is told it was heard, and `Activity` once for each time
@@ -216,7 +226,8 @@ those sent directly and shown by placeholders.
 
 `server::core` is pure ([ADR 0009](decisions/0009-core-behaviour.md)):
 
-- Events are client input, a client attaching, a new view size, a pane's exit, a change
+- Events are client input, a client attaching, a new view size, a pane's exit, the end of a
+  kept pane's program, a change
   of its mouse modes and of its title, its bell and its output while watched, and whether any
   client's terminal has the focus, the settings or their error after a reload, why a pane
   could not be started, and a command from outside the session. Mouse reports arrive in the
@@ -224,7 +235,9 @@ those sent directly and shown by placeholders.
 - Effects spawn, write to, paste into, resize, scroll, watch and close panes, tell a pane it
   gained or lost the focus, ring the bell, draw a `Scene`, detach, reload and exit.
 - A spawn names the program of a program key, or none for the shell
-  ([ADR 0045](decisions/0045-program-keys.md)).
+  ([ADR 0045](decisions/0045-program-keys.md)), and whether to keep the pane.
+- A kept pane whose program ended stays in the layout. While it has the focus, Enter closes
+  it and other input is dropped ([ADR 0046](decisions/0046-keep-panes.md)).
 - A pane has the focus if it is the active workspace's focused one and a client's terminal
   has it. The state compares this after every action, so a pane is told before what is typed
   next ([ADR 0036](decisions/0036-focus-events.md)).
