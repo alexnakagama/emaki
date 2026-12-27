@@ -80,6 +80,8 @@ pub enum Event {
     HostFocus(bool),
     /// The configuration file was read again, or why it could not be.
     Reloaded(Result<Box<Settings>, String>),
+    /// A command from outside the session, not typed at it.
+    Run(Command),
 }
 
 /// Something to be done, in the order returned.
@@ -321,6 +323,29 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Runs a command no key was typed for, so the keys may be in a mode that
+    /// is about the pane it takes the focus from.
+    fn run_unasked(&mut self, effects: &mut Vec<Effect>, command: Command) {
+        let focused = self.workspaces.active().focused();
+        self.run(effects, command);
+        if self.workspaces.active().focused() == focused {
+            return;
+        }
+        // As `leave_history` does, unless the command closed the pane.
+        if self.keys.scrolling()
+            && let Some(pane) = focused
+            && self.workspaces.panes().any(|at| at.pane == pane)
+        {
+            let scroll = Scroll::Stop;
+            effects.push(Effect::Scroll { pane, scroll });
+        }
+        // Its release must not act on the view of the pane focused now.
+        if matches!(self.grab, Some(Grab::Select { .. })) {
+            self.grab = None;
+        }
+        self.keys.focus_lost();
     }
 
     /// Applies `change` to the active workspace and resizes as it asks.
@@ -969,6 +994,7 @@ pub fn update(state: &mut State, event: Event) -> Vec<Effect> {
                 .map(|line| line.chars().map(printable).collect());
             state.notice = lines.collect();
         }
+        Event::Run(command) => state.run_unasked(&mut effects, command),
     }
     state.drop_lost_grab();
     state.tell_focus(&mut effects);
@@ -1281,6 +1307,41 @@ mod tests {
             };
             assert_eq!(effects, [resized(1, 12), spawn, drawn(&state)]);
             assert_eq!(state.workspaces.active().focused(), Some(PaneId(2)));
+        }
+
+        #[test]
+        fn a_command_from_outside_does_what_its_key_does() {
+            for (keys, command) in [
+                (&b"\x02c"[..], Command::Open),
+                (b"\x02h", Command::FocusLeft),
+                (b"\x02x", Command::Close),
+            ] {
+                let (mut typed, _) = after(b"\x02c");
+                let mut run = typed.clone();
+                let by_key = update(&mut typed, Event::Input(keys.to_vec()));
+                let by_run = update(&mut run, Event::Run(command));
+                assert_eq!(by_run, by_key, "{command:?}");
+            }
+        }
+
+        #[test]
+        fn a_command_from_outside_ends_scroll_mode_if_the_focus_moves() {
+            let (mut state, _) = after(b"\x02c\x02[");
+            update(&mut state, Event::Run(Command::Equalize));
+            assert!(state.keys.scrolling());
+
+            let effects = update(&mut state, Event::Run(Command::FocusLeft));
+            assert!(!state.keys.scrolling());
+            assert!(effects.contains(&scrolled(1, Scroll::Stop)), "{effects:?}");
+            let typed = update(&mut state, Event::Input(b"a".to_vec()));
+            assert_eq!(typed[0], write(0, b"a"));
+
+            // A pane that is closed has no history to leave.
+            update(&mut state, Event::Input(b"\x02[".to_vec()));
+            let effects = update(&mut state, Event::Run(Command::Close));
+            assert!(!state.keys.scrolling());
+            let scrolls = |effect: &Effect| matches!(effect, Effect::Scroll { .. });
+            assert!(!effects.iter().any(scrolls), "{effects:?}");
         }
 
         #[test]

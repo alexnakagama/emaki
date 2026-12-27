@@ -4,18 +4,30 @@
 pub mod dir;
 pub mod name;
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 
 use crate::term::{CellSize, Size};
 
 /// The version of this protocol. Both ends must have the same one.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// The name of the server's socket in [`dir::runtime_dir`].
 pub const SOCKET: &str = "socket";
 
 /// The largest payload either end sends or accepts.
 const MAX_PAYLOAD: usize = 16 << 20;
+
+/// A program to run in the pane a command opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    /// The program and its arguments, so never empty.
+    pub argv: Vec<String>,
+    /// The directory it starts in.
+    pub cwd: PathBuf,
+}
 
 /// What a client tells the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +49,12 @@ pub enum ClientMsg {
     Kill,
     /// A cell of the client's terminal has this size now, in pixels.
     Cell(CellSize),
+    /// Run a command by name, answered by [`ServerMsg::Ran`]. Sent in place of
+    /// [`Self::Hello`].
+    Run {
+        command: String,
+        launch: Option<Launch>,
+    },
 }
 
 /// What the server tells a client.
@@ -50,6 +68,8 @@ pub enum ServerMsg {
     Detached,
     /// The session has ended.
     Exited,
+    /// What came of a [`ClientMsg::Run`], with why it failed.
+    Ran(Result<(), String>),
 }
 
 impl ClientMsg {
@@ -70,6 +90,9 @@ impl ClientMsg {
             Self::Ack => write_message(to, 3, &[]),
             Self::Kill => write_message(to, 4, &[]),
             Self::Cell(cell) => write_message(to, 5, &encode_cell(*cell)),
+            Self::Run { command, launch } => {
+                write_message(to, 6, &encode_run(command, launch.as_ref())?)
+            }
         }
     }
 
@@ -102,6 +125,7 @@ impl ClientMsg {
                 Self::Kill
             }
             5 => Self::Cell(decode_cell(exact(&payload)?)),
+            6 => decode_run(&payload)?,
             _ => return Err(invalid("unknown message tag")),
         };
         Ok(Some(message))
@@ -115,6 +139,8 @@ impl ServerMsg {
             Self::Frame(bytes) => write_message(to, 1, bytes),
             Self::Detached => write_message(to, 2, &[]),
             Self::Exited => write_message(to, 3, &[]),
+            Self::Ran(Ok(())) => write_message(to, 4, &[0]),
+            Self::Ran(Err(error)) => write_message(to, 4, &[&[1], error.as_bytes()].concat()),
         }
     }
 
@@ -134,6 +160,11 @@ impl ServerMsg {
                 let [] = exact(&payload)?;
                 Self::Exited
             }
+            4 => match payload.split_first() {
+                Some((0, [])) => Self::Ran(Ok(())),
+                Some((1, error)) => Self::Ran(Err(decode_text(error)?)),
+                _ => return Err(invalid("not a result")),
+            },
             _ => return Err(invalid("unknown message tag")),
         };
         Ok(Some(message))
@@ -201,6 +232,55 @@ fn decode_cell([a, b, c, d]: [u8; 4]) -> CellSize {
     }
 }
 
+/// The parts of a [`ClientMsg::Run`], each behind its `u32` little-endian
+/// length: the command, then with a launch the directory and each argument.
+fn encode_run(command: &str, launch: Option<&Launch>) -> io::Result<Vec<u8>> {
+    let mut parts = vec![command.as_bytes()];
+    if let Some(launch) = launch {
+        parts.push(launch.cwd.as_os_str().as_bytes());
+        parts.extend(launch.argv.iter().map(String::as_bytes));
+    }
+    let mut payload = Vec::new();
+    for part in parts {
+        let len = u32::try_from(part.len()).map_err(|_| invalid("message too long"))?;
+        payload.extend(len.to_le_bytes());
+        payload.extend_from_slice(part);
+    }
+    Ok(payload)
+}
+
+fn decode_run(mut payload: &[u8]) -> io::Result<ClientMsg> {
+    let mut parts = Vec::new();
+    while !payload.is_empty() {
+        let cut = || invalid("cut part");
+        let (len, rest) = payload.split_first_chunk().ok_or_else(cut)?;
+        let len = u32::from_le_bytes(*len) as usize;
+        let (part, rest) = rest.split_at_checked(len).ok_or_else(cut)?;
+        parts.push(part);
+        payload = rest;
+    }
+    let (command, launch) = match parts.as_slice() {
+        [command] => (command, None),
+        [command, cwd, argv @ ..] if !argv.is_empty() => {
+            let argv = argv.iter().map(|arg| decode_text(arg));
+            let launch = Launch {
+                argv: argv.collect::<io::Result<_>>()?,
+                cwd: OsString::from_vec(cwd.to_vec()).into(),
+            };
+            (command, Some(launch))
+        }
+        _ => return Err(invalid("wrong number of parts")),
+    };
+    Ok(ClientMsg::Run {
+        command: decode_text(command)?,
+        launch,
+    })
+}
+
+fn decode_text(bytes: &[u8]) -> io::Result<String> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| invalid("not UTF-8"))
+}
+
 /// The payload of a message whose length is fixed.
 fn exact<const N: usize>(payload: &[u8]) -> io::Result<[u8; N]> {
     payload
@@ -248,6 +328,18 @@ mod tests {
                 width: 300,
                 height: 20,
             }),
+            ClientMsg::Run {
+                command: "split-right".into(),
+                launch: None,
+            },
+            ClientMsg::Run {
+                command: "open".into(),
+                launch: Some(Launch {
+                    argv: vec!["printf".into(), String::new(), "año".into()],
+                    // Not UTF-8, as a directory's name may be.
+                    cwd: OsString::from_vec(b"/tmp/\xff".to_vec()).into(),
+                }),
+            },
         ];
         let mut stream = Vec::new();
         for message in &messages {
@@ -267,6 +359,9 @@ mod tests {
             ServerMsg::Frame(b"\x1b[H".to_vec()),
             ServerMsg::Detached,
             ServerMsg::Exited,
+            ServerMsg::Ran(Ok(())),
+            ServerMsg::Ran(Err("no room for another pane".into())),
+            ServerMsg::Ran(Err(String::new())),
         ];
         let mut stream = Vec::new();
         for message in &messages {
@@ -316,6 +411,35 @@ mod tests {
             kind(ClientMsg::read(&mut stream.as_slice())),
             ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn a_malformed_run_is_refused() {
+        fn part(bytes: &[u8]) -> Vec<u8> {
+            [&(bytes.len() as u32).to_le_bytes(), bytes].concat()
+        }
+        let payloads = [
+            Vec::new(),
+            // A directory and no program.
+            [part(b"open"), part(b"/")].concat(),
+            // Cut in a length and in a part.
+            vec![1, 0],
+            vec![5, 0, 0, 0, b'o'],
+            part(b"\xff"),
+            [part(b"open"), part(b"/"), part(b"\xff")].concat(),
+        ];
+        for payload in payloads {
+            let mut stream = Vec::new();
+            write_message(&mut stream, 6, &payload).unwrap();
+            let read = ClientMsg::read(&mut stream.as_slice());
+            assert_eq!(kind(read), ErrorKind::InvalidData, "{payload:?}");
+        }
+        for payload in [&[][..], &[0, 0], &[2], &[1, 0xff]] {
+            let mut stream = Vec::new();
+            write_message(&mut stream, 4, payload).unwrap();
+            let read = ServerMsg::read(&mut stream.as_slice());
+            assert_eq!(kind(read), ErrorKind::InvalidData, "{payload:?}");
+        }
     }
 
     #[test]

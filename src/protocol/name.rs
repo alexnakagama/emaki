@@ -7,7 +7,7 @@ use std::str::FromStr;
 const MAX_LEN: usize = 32;
 
 /// Names that would be taken for a command.
-const RESERVED: [&str; 3] = ["ls", "kill", "server"];
+const RESERVED: [&str; 4] = ["ls", "kill", "run", "server"];
 
 /// A session's name: safe as a path component and as an argument.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,6 +86,7 @@ mod tests {
             "é",
             "ls",
             "kill",
+            "run",
             "server",
         ];
         for name in names.into_iter().chain([long.as_str()]) {

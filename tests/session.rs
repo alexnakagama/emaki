@@ -339,6 +339,30 @@ fn sessions_are_listed_and_killed() {
 }
 
 #[test]
+fn a_session_is_controlled_from_outside() {
+    let runtime = Runtime::new("control");
+    let absent = runtime.run(&["run", "main", "open"]);
+    assert_eq!(absent.status.code(), Some(1));
+    let error = String::from_utf8(absent.stderr).unwrap();
+    assert!(error.contains("no session named main"), "{error}");
+
+    let mut host = runtime.attach();
+    host.wait_for(PROMPT);
+    // It stays, so that its output does.
+    let script = "echo out-$((6 * 7)); sleep 60";
+    let opened = runtime.run(&["run", "main", "open-right", "--", "/bin/sh", "-c", script]);
+    assert!(opened.status.success(), "{opened:?}");
+    assert!(opened.stdout.is_empty() && opened.stderr.is_empty());
+    host.wait_for("out-42");
+
+    let unknown = runtime.run(&["run", "main", "fly"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(!unknown.stderr.is_empty(), "{unknown:?}");
+    let bare = runtime.run(&["run", "main", "open", "--"]);
+    assert_eq!(bare.status.code(), Some(2));
+}
+
+#[test]
 fn pastes_are_text_and_the_host_has_the_panes_modes_until_it_is_left() {
     let runtime = Runtime::new("modes");
     let mut host = runtime.attach();

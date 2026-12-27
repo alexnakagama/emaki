@@ -88,6 +88,10 @@ fn connect(stream: UnixStream, server: &Arc<Server>) -> io::Result<()> {
             server.end();
             return Ok(());
         }
+        // Nothing is attached, so the view and the active client stay.
+        Some(ClientMsg::Run { command, launch }) => {
+            return ServerMsg::Ran(server.run(command, launch)).write(&mut &stream);
+        }
         // The client has our version and reports the mismatch itself.
         _ => return Ok(()),
     };
@@ -124,7 +128,7 @@ fn read(mut from: UnixStream, input: ClientInput, server: &Server) {
             ClientMsg::Ack => input.ack(),
             // Returning here would detach before the client is told of the end.
             ClientMsg::Kill => server.end(),
-            ClientMsg::Hello { .. } => return,
+            ClientMsg::Hello { .. } | ClientMsg::Run { .. } => return,
         }
     }
 }
@@ -332,6 +336,30 @@ mod tests {
         // The attached client was not replaced, so it hears of the end.
         assert_eq!(attached.last_message(), ServerMsg::Exited);
         served.returned.recv_timeout(WAIT).unwrap().unwrap();
+    }
+
+    #[test]
+    fn run_in_place_of_hello_is_answered() {
+        let served = Served::new("run");
+        let mut attached = served.attach();
+        attached.wait_for("ready");
+        let run = |command: &str| {
+            let mut stream = served.connect();
+            assert_eq!(receive(&stream), Some(ServerMsg::Version(VERSION)));
+            let run = ClientMsg::Run {
+                command: command.into(),
+                launch: None,
+            };
+            run.write(&mut stream).unwrap();
+            let reply = receive(&stream);
+            assert_eq!(receive(&stream), None);
+            reply
+        };
+        assert_eq!(run("zoom"), Some(ServerMsg::Ran(Ok(()))));
+        let refused = Err("unknown command `nothing`".into());
+        assert_eq!(run("nothing"), Some(ServerMsg::Ran(refused)));
+        attached.send(ClientMsg::Input(b"hello\r".to_vec()));
+        attached.wait_for("got:hello");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+Status: done 2026-12-26
 # CLI control
 **Goal:** `emaki run <session> <command> [-- <program> [args…]]` acts on a running session from the shell: it runs a bindable command, or opens a pane running a program.
 **ADR:** new 0044; amends [0009](../../decisions/0009-core-behaviour.md) (failed spawns), [0010](../../decisions/0010-server-runtime.md) (render alone sends), [0026](../../decisions/0026-named-sessions.md) (reserved names).

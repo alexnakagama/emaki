@@ -3,14 +3,16 @@ use std::process::ExitCode;
 
 use emaki::client::{self, End, control};
 use emaki::config;
+use emaki::protocol::Launch;
 use emaki::protocol::dir::{runtime_dir, session_dir};
 use emaki::protocol::name::Name;
 use emaki::server::core::Settings;
 use emaki::server::daemon;
 use emaki::term::{PaneOptions, Size};
 
-const USAGE: &str =
-    "usage: emaki [-d | --detach-others] [<session>]\n       emaki ls | kill <session> | --version";
+const USAGE: &str = "usage: emaki [-d | --detach-others] [<session>]
+       emaki run <session> <command> [-- <program> [<arg>...]]
+       emaki ls | kill <session> | --version";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -33,6 +35,18 @@ fn main() -> ExitCode {
         [Some("ls")] => list(),
         [Some("kill"), Some(name)] => named(name, kill),
         [Some("kill")] => usage(),
+        [Some("run"), Some(name), Some(command)] => named(name, |name| run(name, command, &[])),
+        [
+            Some("run"),
+            Some(name),
+            Some(command),
+            Some("--"),
+            ref argv @ ..,
+        ] if !argv.is_empty() => match argv.iter().copied().collect::<Option<Vec<_>>>() {
+            Some(argv) => named(name, |name| run(name, command, &argv)),
+            None => usage(),
+        },
+        [Some("run"), ..] => usage(),
         [Some(name)] => named(name, |name| attach(name, false)),
         _ => usage(),
     }
@@ -64,6 +78,26 @@ fn list() -> ExitCode {
 
 fn kill(name: &Name) -> ExitCode {
     match runtime_dir().and_then(|dir| control::kill(&dir, name)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(error),
+    }
+}
+
+/// Has the session run `command`, giving it the program in `argv`, if any, to
+/// start here.
+fn run(name: &Name, command: &str, argv: &[&str]) -> ExitCode {
+    let ran = runtime_dir().and_then(|dir| {
+        let launch = if argv.is_empty() {
+            None
+        } else {
+            Some(Launch {
+                argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
+                cwd: std::env::current_dir()?,
+            })
+        };
+        control::run(&dir, name, command.to_owned(), launch)
+    });
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(error),
     }

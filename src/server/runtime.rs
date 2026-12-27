@@ -11,7 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::layout::PaneId;
-use crate::server::core::{Effect, Event, Settings, State, update};
+use crate::protocol::Launch;
+use crate::server::core::{Command, Effect, Event, Settings, State, update};
 use crate::server::host::{GraphicsReplies, Replies, take_focus};
 use crate::server::render::{self, ClientId, RenderMsg, ToClient};
 use crate::term::{self, CellSize, Colours, MouseModes, PaneEvent, PaneInput, PaneOptions, Size};
@@ -32,6 +33,8 @@ enum CoreMsg {
     PaneActivity(PaneId),
     /// What [`Load`] returned, when asked to reload.
     Reloaded(io::Result<Box<(PaneOptions, Settings)>>),
+    /// A command from outside the session, and where to say what came of it.
+    Run(String, Option<Launch>, Sender<Result<(), String>>),
     Shutdown,
 }
 
@@ -64,6 +67,18 @@ impl Server {
             },
             messages,
         }
+    }
+
+    /// Runs the command named `command` on the focused pane, as its key would,
+    /// starting `launch` in the pane it opens. Blocks until it is done, or
+    /// returns why it was not.
+    pub fn run(&self, command: String, launch: Option<Launch>) -> Result<(), String> {
+        let (reply, result) = channel();
+        // Fails only if the session has ended, which drops `reply`.
+        let _ = self.core.send(CoreMsg::Run(command, launch, reply));
+        result
+            .recv()
+            .unwrap_or_else(|_| Err("the session has ended".into()))
     }
 
     /// Ends the session. An attached client is told that it has exited.
@@ -309,6 +324,16 @@ impl Core {
             }
             CoreMsg::PaneActivity(pane) => self.apply(Event::PaneActivity(pane)),
             CoreMsg::Reloaded(loaded) => self.reloaded(loaded),
+            CoreMsg::Run(command, launch, reply) => {
+                let (result, next) = match self.command(&command, launch) {
+                    Ok(result) => (result, Ok(())),
+                    // It was done, and ended the session.
+                    Err(Stop) => (Ok(()), Err(Stop)),
+                };
+                // Fails only if who asked has gone.
+                let _ = reply.send(result);
+                next
+            }
             CoreMsg::Shutdown => Err(Stop),
         }
     }
@@ -519,6 +544,49 @@ impl Core {
         self.clients.iter().position(|&(client, _)| client == id)
     }
 
+    /// Runs a command asked for from outside. The inner error says why it was
+    /// refused or did not work.
+    fn command(
+        &mut self,
+        name: &str,
+        mut launch: Option<Launch>,
+    ) -> Result<Result<(), String>, Stop> {
+        let command: Command = match name.parse() {
+            Ok(command) => command,
+            Err(error) => return Ok(Err(error)),
+        };
+        if !command.scriptable() {
+            return Ok(Err(format!("`{name}` can't be run from outside")));
+        }
+        if launch.is_some() && !command.opens() {
+            return Ok(Err(format!("`{name}` takes no program")));
+        }
+        // Moving the focus would split the paste between two panes.
+        if self.state.mid_input() {
+            return Ok(Err("a paste is under way; try again".into()));
+        }
+        let program = launch.as_ref().and_then(|launch| launch.argv.first());
+        let program = program.cloned();
+        let mut opened = None;
+        for effect in update(&mut self.state, Event::Run(command)) {
+            match effect {
+                Effect::Spawn { pane, size, from } => {
+                    opened = Some(self.spawn(pane, size, from, launch.take())?);
+                }
+                effect => self.carry_out(vec![effect])?,
+            }
+        }
+        Ok(match opened {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => {
+                let program = program.map_or("the shell".into(), |name| format!("`{name}`"));
+                Err(format!("could not start {program}: {error}"))
+            }
+            None if command.opens() => Err("no room for another pane".into()),
+            None => Ok(()),
+        })
+    }
+
     fn apply(&mut self, event: Event) -> Result<(), Stop> {
         let effects = update(&mut self.state, event);
         self.carry_out(effects)
@@ -527,7 +595,8 @@ impl Core {
     fn carry_out(&mut self, effects: Vec<Effect>) -> Result<(), Stop> {
         for effect in effects {
             match effect {
-                Effect::Spawn { pane, size, from } => self.spawn(pane, size, from)?,
+                // A pane that could not be started is closed like any other.
+                Effect::Spawn { pane, size, from } => _ = self.spawn(pane, size, from, None)?,
                 Effect::Write { pane, bytes } => {
                     if let Some(input) = self.panes.get(&pane) {
                         input.write(bytes);
@@ -567,7 +636,15 @@ impl Core {
         Ok(())
     }
 
-    fn spawn(&mut self, pane: PaneId, size: Size, from: Option<PaneId>) -> Result<(), Stop> {
+    /// Starts the program of `pane`, or `launch` in its place. The inner error
+    /// is why it could not be started.
+    fn spawn(
+        &mut self,
+        pane: PaneId,
+        size: Size,
+        from: Option<PaneId>,
+        launch: Option<Launch>,
+    ) -> Result<io::Result<()>, Stop> {
         let core = self.core.clone();
         let render = self.render.clone();
         let on_event = move |event| match event {
@@ -584,19 +661,27 @@ impl Core {
         if let Some(cwd) = from.and_then(|from| self.panes.get(&from)?.cwd()) {
             options.cwd = Some(cwd);
         }
+        if let Some(Launch { mut argv, cwd }) = launch
+            && !argv.is_empty()
+        {
+            let program = argv.remove(0);
+            options.command = Some((program, argv));
+            options.cwd = Some(cwd);
+        }
         match term::spawn(options, size, on_event) {
             Ok((input, screen)) => {
                 input.set_colours(&self.colours);
                 input.set_cell(self.cell);
                 input.set_graphics(self.graphics);
                 self.panes.insert(pane, input);
-                self.render(RenderMsg::Open(pane, Box::new(screen)))
+                self.render(RenderMsg::Open(pane, Box::new(screen)))?;
+                Ok(Ok(()))
             }
-            Err(_) => {
+            Err(error) => {
                 // Queued, so the other effects are carried out first. It
                 // cannot fail: this thread holds the receiver.
                 let _ = self.core.send(CoreMsg::PaneExited(pane));
-                Ok(())
+                Ok(Err(error))
             }
         }
     }
@@ -791,6 +876,63 @@ mod tests {
         let (_server, mut term) = answering();
         term.client.input(b"hello\r".to_vec());
         term.wait_for("got:hello");
+    }
+
+    fn launch(argv: &[&str], cwd: &str) -> Option<Launch> {
+        Some(Launch {
+            argv: argv.iter().map(|&arg| arg.into()).collect(),
+            cwd: cwd.into(),
+        })
+    }
+
+    #[test]
+    fn a_launched_program_shows_its_output_from_its_directory() {
+        let (server, mut term) = answering();
+        let script = "echo in:$(pwd):$0; read line";
+        let launched = launch(&["/bin/sh", "-c", script, "arg"], "/");
+        server.run("open-below".into(), launched).unwrap();
+        term.wait_for("in:/:arg");
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_run_says_why() {
+        let (server, mut term) = answering();
+        let run = |command: &str, launched| server.run(command.into(), launched).unwrap_err();
+        assert_eq!(run("nothing", None), "unknown command `nothing`");
+        assert_eq!(run("detach", None), "`detach` can't be run from outside");
+        let launched = launch(&["true"], "/");
+        assert_eq!(run("zoom", launched), "`zoom` takes no program");
+        let launched = launch(&["/nonexistent"], "/");
+        let error = run("open", launched);
+        assert!(
+            error.starts_with("could not start `/nonexistent`: "),
+            "{error}"
+        );
+        // The pane it was to run in is closed, and the session goes on.
+        term.send(b"still\r");
+        term.wait_for("got:still");
+
+        // Half a paste.
+        term.send(b"\x1b[200~half");
+        assert_eq!(run("open", None), "a paste is under way; try again");
+    }
+
+    #[test]
+    fn opening_without_room_says_so() {
+        let size = Size { cols: 80, rows: 2 };
+        let server = start(options("/bin/sh", &["-c", "read line"]), settings(), size).unwrap();
+        let error = server.run("open-below".into(), None).unwrap_err();
+        assert_eq!(error, "no room for another pane");
+    }
+
+    #[test]
+    fn closing_the_last_pane_from_outside_succeeds() {
+        let (server, term) = answering();
+        assert_eq!(server.run("close".into(), None), Ok(()));
+        assert_eq!(term.last_message(), ToClient::Exited);
+        let error = server.run("close".into(), None).unwrap_err();
+        assert_eq!(error, "the session has ended");
+        wait(server);
     }
 
     #[test]

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::client::check_version;
 use crate::protocol::name::Name;
-use crate::protocol::{ClientMsg, SOCKET, dir};
+use crate::protocol::{ClientMsg, Launch, SOCKET, ServerMsg, dir};
 
-/// How long a server may take to end.
+/// How long a server may take to end, or to answer a command.
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// The pause between two attempts to connect.
 const RETRY: Duration = Duration::from_millis(10);
@@ -25,13 +25,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Name>> {
 /// Ends the session `name` in `dir`, returning once it takes no more clients.
 pub fn kill(dir: &Path, name: &Name) -> io::Result<()> {
     let path = socket(dir, name);
-    let mut stream = UnixStream::connect(&path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            io::Error::new(error.kind(), format!("no session named {name}"))
-        }
-        _ => error,
-    })?;
-    check_version(&stream)?;
+    let mut stream = connect(&path, name)?;
     ClientMsg::Kill.write(&mut stream)?;
     let deadline = Instant::now() + TIMEOUT;
     while UnixStream::connect(&path).is_ok() {
@@ -44,6 +38,29 @@ pub fn kill(dir: &Path, name: &Name) -> io::Result<()> {
     Ok(())
 }
 
+/// Has the session `name` in `dir` run `command`, returning once it has.
+pub fn run(dir: &Path, name: &Name, command: String, launch: Option<Launch>) -> io::Result<()> {
+    let mut stream = connect(&socket(dir, name), name)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    ClientMsg::Run { command, launch }.write(&mut stream)?;
+    match ServerMsg::read(&mut stream) {
+        Ok(Some(ServerMsg::Ran(ran))) => ran.map_err(io::Error::other),
+        _ => Err(io::Error::other("the server did not answer")),
+    }
+}
+
+/// Connects to the server of the session `name`, at `path`.
+fn connect(path: &Path, name: &Name) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(path).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            io::Error::new(error.kind(), format!("no session named {name}"))
+        }
+        _ => error,
+    })?;
+    check_version(&stream)?;
+    Ok(stream)
+}
+
 fn socket(dir: &Path, name: &Name) -> PathBuf {
     dir.join(name.as_str()).join(SOCKET)
 }
@@ -54,7 +71,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use super::*;
-    use crate::protocol::{ServerMsg, VERSION};
+    use crate::protocol::VERSION;
 
     /// A new runtime directory, removed on drop.
     struct Scratch(PathBuf);
@@ -132,5 +149,59 @@ mod tests {
         let (killed, told) = killed("control-version", VERSION + 1);
         assert!(killed.unwrap_err().to_string().contains("protocol"));
         assert_eq!(told, None);
+    }
+
+    /// Runs a command on a server that answers with `answer`, or closes without
+    /// one, and returns what it was sent.
+    fn ran(scratch: &str, answer: Option<ServerMsg>) -> (io::Result<()>, Option<ClientMsg>) {
+        let scratch = Scratch::new(scratch);
+        let listener = scratch.serve("work");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            ServerMsg::Version(VERSION).write(&mut stream).unwrap();
+            let sent = ClientMsg::read(&mut stream).unwrap();
+            if let Some(answer) = answer {
+                answer.write(&mut stream).unwrap();
+            }
+            sent
+        });
+        let ran = run(&scratch.0, &name("work"), "open".into(), None);
+        (ran, server.join().unwrap())
+    }
+
+    #[test]
+    fn the_server_is_told_to_run_a_command() {
+        let (ran, sent) = ran("control-run", Some(ServerMsg::Ran(Ok(()))));
+        ran.unwrap();
+        let command = "open".into();
+        assert_eq!(
+            sent,
+            Some(ClientMsg::Run {
+                command,
+                launch: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_command_that_failed_or_was_not_answered_is_an_error() {
+        let refused = Some(ServerMsg::Ran(Err("no room for another pane".into())));
+        let (failed, _) = ran("control-refused", refused);
+        assert_eq!(failed.unwrap_err().to_string(), "no room for another pane");
+        for (scratch, answer) in [
+            ("control-silent", None),
+            ("control-other", Some(ServerMsg::Version(VERSION))),
+        ] {
+            let (failed, _) = ran(scratch, answer);
+            let error = failed.unwrap_err().to_string();
+            assert_eq!(error, "the server did not answer");
+        }
+    }
+
+    #[test]
+    fn running_on_what_is_not_running_fails() {
+        let scratch = Scratch::new("control-run-absent");
+        let error = run(&scratch.0, &name("never"), "open".into(), None).unwrap_err();
+        assert_eq!(error.to_string(), "no session named never");
     }
 }

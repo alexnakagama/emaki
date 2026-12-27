@@ -308,6 +308,28 @@ pub enum Command {
 }
 
 impl Command {
+    /// Whether it can be run from outside the session: the others need someone
+    /// at the keys, and settings are not reloaded on request.
+    pub fn scriptable(self) -> bool {
+        !matches!(
+            self,
+            Command::Detach
+                | Command::Reload
+                | Command::Help
+                | Command::RenamePane
+                | Command::RenameWorkspace
+                | Command::Scroll(_)
+        )
+    }
+
+    /// Whether it opens a pane, which a program can then be run in.
+    pub fn opens(self) -> bool {
+        matches!(
+            self,
+            Command::Open | Command::OpenRight | Command::OpenBelow
+        )
+    }
+
     /// Whether the command's key works again without the prefix.
     pub(super) fn repeats(self) -> bool {
         !matches!(

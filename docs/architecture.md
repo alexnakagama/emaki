@@ -36,6 +36,11 @@ server, where the socket is and how they talk.
 Each session has a server process and a directory of its own.
 [ADR 0026](decisions/0026-named-sessions.md) covers naming, listing and ending them.
 
+`emaki run <session> <command> [-- <program> [<arg>...]]` runs a command in a running session
+without attaching to it. The command acts on the focused pane, as its key would, and one that
+opens a pane can be given a program to run there. Commands that need someone at the keys, and
+`reload`, are refused ([ADR 0044](decisions/0044-cli-control.md)).
+
 ## Keys
 
 By default, after the `Ctrl-b` prefix ([ADR 0004](decisions/0004-prefix-keybindings.md)): `c` opens a
@@ -207,8 +212,8 @@ those sent directly and shown by placeholders.
 
 - Events are client input, a client attaching, a new view size, a pane's exit, a change
   of its mouse modes and of its title, its bell and its output while watched, and whether any
-  client's terminal has the focus, and the settings or their error after a reload. Mouse reports
-  arrive in the input.
+  client's terminal has the focus, the settings or their error after a reload, and a command
+  from outside the session. Mouse reports arrive in the input.
 - Effects spawn, write to, paste into, resize, scroll, watch and close panes, tell a pane it
   gained or lost the focus, ring the bell, draw a `Scene`, detach, reload and exit.
 - A pane has the focus if it is the active workspace's focused one and a client's terminal
@@ -231,6 +236,10 @@ those sent directly and shown by placeholders.
 effects ([ADR 0010](decisions/0010-server-runtime.md)). `start` returns a `Server`, and
 `Server::attach` an in-memory `Client`, which `server::socket` connects to a client
 process. `server::daemon` is the server process.
+
+A connection may ask for a command in place of attaching. `Server::run` hands it to the core
+thread and waits for what came of it, which the socket thread sends back
+([ADR 0044](decisions/0044-cli-control.md)).
 
 The runtime takes a host terminal's replies about its colours out of the client's input, with
 `server::host`, before the core sees it, and tells the panes
